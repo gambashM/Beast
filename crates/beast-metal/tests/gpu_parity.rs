@@ -1,0 +1,414 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+//! GPU parity tests: every kernel vs its in-crate CPU reference.
+//! Gate (NOTES_N3_4.md): `max_rel <= 1e-5`, `cosine >= 0.999999`, and
+//! exact greedy argmax / top-k index order on the synthetic vocab test.
+//! Tests skip (with a message) when no Metal device is available.
+
+use beast_metal::error::MetalError;
+use beast_metal::fp16::f32_to_fp16;
+use beast_metal::hc::{build_hc_mixes, hc_mixes_from_row, hc_post, hc_pre};
+use beast_metal::kernels;
+use beast_metal::ops::{
+    argmax, histogram_64, rms_norm_row, rms_norm_weighted, swiglu_clamp, top_k_indices,
+};
+use beast_metal::parity::assert_parity;
+use beast_metal::quant::{gemm_cpu, QuantType};
+use beast_metal::{MetalContext, QuantType as QT};
+
+fn ctx() -> Option<MetalContext> {
+    match MetalContext::new() {
+        Ok(c) => {
+            if let Err(e) = c.warmup() {
+                eprintln!("warmup failed, skipping GPU tests: {e}");
+                return None;
+            }
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("no Metal device, skipping GPU tests: {e}");
+            None
+        }
+    }
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * ((self.next_u64() % 10_000) as f32 / 10_000.0)
+    }
+    fn fill_bytes(&mut self, buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            *b = self.next_u64() as u8;
+        }
+    }
+}
+
+fn set_half(buf: &mut [u8], off: usize, v: f32) {
+    buf[off..off + 2].copy_from_slice(&f32_to_fp16(v).to_le_bytes());
+}
+
+fn gemm_ref(wt: QT, w: &[u8], n_rows: usize, n_cols: usize, x: &[f32], m: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; m * n_rows];
+    gemm_cpu(wt, w, n_rows, n_cols, x, m, &mut y).unwrap();
+    y
+}
+
+#[test]
+fn gemm_f32_parity() {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (3, 8, 32);
+    let mut rng = Lcg(0xF32_0000_0000_0001);
+    let w: Vec<f32> = (0..n_rows * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0))
+        .collect();
+    let x: Vec<f32> = (0..m * n_cols).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+    let wb: Vec<u8> = w.iter().flat_map(|&f| f.to_le_bytes()).collect();
+    let got = kernels::gemm(&c, QuantType::F32, &wb, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::F32, &wb, n_rows, n_cols, &x, m),
+        "gemm_f32",
+    );
+}
+
+#[test]
+fn gemm_bf16_parity() {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2, 5, 16);
+    let mut rng = Lcg(0xB16_0000_0000_0002);
+    let w: Vec<u8> = (0..n_rows * n_cols)
+        .flat_map(|_| beast_metal::fp16::f32_to_bf16_bits(rng.next_f32(-1.0, 1.0)).to_le_bytes())
+        .collect();
+    let x: Vec<f32> = (0..m * n_cols).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+    let got = kernels::gemm(&c, QuantType::BF16, &w, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::BF16, &w, n_rows, n_cols, &x, m),
+        "gemm_bf16",
+    );
+}
+
+#[test]
+fn gemm_q8_0_parity() {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2, 4, 64);
+    let mut rng = Lcg(0x808_0000_0000_0003);
+    let mut w = vec![0u8; n_rows * (n_cols / 32) * 34];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(34) {
+        set_half(blk, 0, 0.5);
+    }
+    let x: Vec<f32> = (0..m * n_cols).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+    let got = kernels::gemm(&c, QuantType::Q8_0, &w, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::Q8_0, &w, n_rows, n_cols, &x, m),
+        "gemm_q8_0",
+    );
+}
+
+#[test]
+fn gemm_q6_k_parity() {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2, 3, 512);
+    let mut rng = Lcg(0x606_0000_0000_0004);
+    let mut w = vec![0u8; n_rows * (n_cols / 256) * 210];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(210) {
+        set_half(blk, 208, 0.5);
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let got = kernels::gemm(&c, QuantType::Q6_K, &w, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::Q6_K, &w, n_rows, n_cols, &x, m),
+        "gemm_q6_k",
+    );
+}
+
+#[test]
+fn gemm_q5_k_parity() {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2, 3, 512);
+    let mut rng = Lcg(0x505_0000_0000_0005);
+    let mut w = vec![0u8; n_rows * (n_cols / 256) * 176];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(176) {
+        set_half(blk, 0, 0.5);
+        set_half(blk, 2, 0.25);
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let got = kernels::gemm(&c, QuantType::Q5_K, &w, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::Q5_K, &w, n_rows, n_cols, &x, m),
+        "gemm_q5_k",
+    );
+}
+
+#[test]
+fn gemm_q6_k_synthetic_vocab_argmax() {
+    // Full 129,280-row Q6_K projection (one 256-wide block per row,
+    // 27.1 MiB), mirroring `output.weight`'s format at full vocab width.
+    let Some(c) = ctx() else { return };
+    let (n_rows, n_cols, m) = (129_280usize, 256usize, 1usize);
+    let mut rng = Lcg(0x1292_8000_0000_0006);
+    let mut w = vec![0u8; n_rows * 210];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(210) {
+        set_half(blk, 208, 0.25);
+    }
+    let x: Vec<f32> = (0..n_cols).map(|_| rng.next_f32(-1.0, 1.0) * 0.2).collect();
+    let got = kernels::gemm(&c, QuantType::Q6_K, &w, n_rows, n_cols, &x, m).unwrap();
+    let want = gemm_ref(QuantType::Q6_K, &w, n_rows, n_cols, &x, m);
+    assert_parity(&got, &want, "gemm_q6_k vocab 129280");
+    assert_eq!(
+        argmax(&got),
+        argmax(&want),
+        "greedy argmax must match exactly"
+    );
+    let (ids, vals) = kernels::topk(&c, &got, 8).unwrap();
+    assert_eq!(ids, top_k_indices(&got, 8), "GPU top-k order vs CPU");
+    for (&gi, want_v) in vals.iter().zip(ids.iter().map(|&i| got[i as usize])) {
+        assert!((gi - want_v).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn rmsnorm_and_weighted_parity() {
+    let Some(c) = ctx() else { return };
+    let (rows, n) = (4usize, 5120usize);
+    let mut rng = Lcg(0x5120_0000_0000_0007);
+    let x: Vec<f32> = (0..rows * n).map(|_| rng.next_f32(-2.0, 2.0)).collect();
+    let w: Vec<f32> = (0..n).map(|_| rng.next_f32(0.5, 1.5)).collect();
+    let got = kernels::rmsnorm(&c, &x, n, 1e-20).unwrap();
+    let mut want = vec![0.0f32; x.len()];
+    for r in 0..rows {
+        rms_norm_row(&x[r * n..(r + 1) * n], 1e-20, &mut want[r * n..(r + 1) * n]);
+    }
+    assert_parity(&got, &want, "rmsnorm");
+    let got = kernels::rmsnorm_weighted(&c, &x, &w, n, 1e-20).unwrap();
+    let mut want = vec![0.0f32; x.len()];
+    for r in 0..rows {
+        rms_norm_weighted(
+            &x[r * n..(r + 1) * n],
+            &w,
+            1e-20,
+            &mut want[r * n..(r + 1) * n],
+        );
+    }
+    assert_parity(&got, &want, "rmsnorm_weighted");
+}
+
+#[test]
+fn swiglu_clamp_parity() {
+    let Some(c) = ctx() else { return };
+    let mut rng = Lcg(0x5100_0000_0000_0008);
+    let gate: Vec<f32> = (0..4096).map(|_| rng.next_f32(-15.0, 15.0)).collect();
+    let up: Vec<f32> = (0..4096).map(|_| rng.next_f32(-15.0, 15.0)).collect();
+    let got = kernels::swiglu_clamp(&c, &gate, &up, 10.0).unwrap();
+    let want: Vec<f32> = gate
+        .iter()
+        .zip(&up)
+        .map(|(&g, &u)| swiglu_clamp(g, u, 10.0))
+        .collect();
+    assert_parity(&got, &want, "swiglu_clamp");
+}
+
+#[test]
+fn hc_pre_post_parity_hc_1_to_8() {
+    let Some(c) = ctx() else { return };
+    let (n_embd, nt) = (64usize, 3usize);
+    for hc in 1..=8usize {
+        let mut rng = Lcg(0x6C0_0000_0000_0000 + hc as u64);
+        let x: Vec<f32> = (0..hc * n_embd * nt)
+            .map(|_| rng.next_f32(-1.0, 1.0))
+            .collect();
+        let w: Vec<f32> = (0..hc * nt).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+        let mut want = vec![0.0f32; n_embd * nt];
+        hc_pre(&x, n_embd, hc, nt, &w, &mut want);
+        assert_parity(
+            &kernels::hc_pre(&c, &x, n_embd, hc, nt, &w).unwrap(),
+            &want,
+            "hc_pre",
+        );
+        let x1: Vec<f32> = (0..n_embd * nt).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+        let post: Vec<f32> = (0..hc * nt).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+        let mut comb = vec![0.0f32; hc * hc * nt];
+        for v in comb.iter_mut() {
+            *v = rng.next_f32(-1.0, 1.0);
+        }
+        let mut want = vec![0.0f32; hc * n_embd * nt];
+        hc_post(&x1, &x, &post, &comb, n_embd, hc, nt, &mut want);
+        assert_parity(
+            &kernels::hc_post(&c, &x1, &x, &post, &comb, n_embd, hc, nt).unwrap(),
+            &want,
+            "hc_post",
+        );
+    }
+}
+
+#[test]
+fn hc_mixes_gpu_hc_fn_then_cpu_affine() {
+    // GPU covers the hc_fn GEMM; affine/sinkhorn stay CPU (4x4 tiny).
+    // Compare against the full CPU build_hc_mixes (F32 hc_fn).
+    let Some(c) = ctx() else { return };
+    let (n_embd, hc, nt) = (16usize, 4usize, 2usize);
+    let mut rng = Lcg(0x6C4_0000_0000_0009);
+    let x: Vec<f32> = (0..hc * n_embd * nt)
+        .map(|_| rng.next_f32(-1.0, 1.0))
+        .collect();
+    let dim = beast_metal::hc::hc_mix_dim(hc);
+    let fn_w: Vec<f32> = (0..dim * hc * n_embd)
+        .map(|_| rng.next_f32(-0.2, 0.2))
+        .collect();
+    let fn_bytes: Vec<u8> = fn_w.iter().flat_map(|&f| f.to_le_bytes()).collect();
+    let scale = [1.0f32, 1.0, 1.0];
+    let base = vec![0.0f32; dim];
+    let cpu = build_hc_mixes(
+        &x,
+        n_embd,
+        hc,
+        nt,
+        QuantType::F32,
+        &fn_bytes,
+        &scale,
+        &base,
+        1e-20,
+        1e-6,
+        20,
+    )
+    .unwrap();
+    // Per-token GPU path.
+    let mut pre = vec![0.0f32; hc * nt];
+    let mut post = vec![0.0f32; hc * nt];
+    let mut comb = vec![0.0f32; hc * hc * nt];
+    for t in 0..nt {
+        let mut normed = vec![0.0f32; hc * n_embd];
+        rms_norm_row(
+            &x[t * hc * n_embd..(t + 1) * hc * n_embd],
+            1e-20,
+            &mut normed,
+        );
+        let row =
+            kernels::gemm(&c, QuantType::F32, &fn_bytes, dim, hc * n_embd, &normed, 1).unwrap();
+        let mixes = hc_mixes_from_row(&row, hc, &scale, &base, 1e-6, 20).unwrap();
+        for h in 0..hc {
+            pre[h * nt + t] = mixes.pre[h];
+            post[h * nt + t] = mixes.post[h];
+        }
+        for dst in 0..hc {
+            for src in 0..hc {
+                comb[(dst * hc + src) * nt + t] = mixes.comb[dst * hc + src];
+            }
+        }
+    }
+    assert_parity(&pre, &cpu.pre, "hc_mixes pre");
+    assert_parity(&post, &cpu.post, "hc_mixes post");
+    assert_parity(&comb, &cpu.comb, "hc_mixes comb");
+}
+
+#[test]
+fn topk_and_minmax_and_histogram_parity() {
+    let Some(c) = ctx() else { return };
+    let mut rng = Lcg(0x1292_8000_0000_0010);
+    let mut logits: Vec<f32> = (0..129_280).map(|_| rng.next_f32(-5.0, 5.0)).collect();
+    // Injected exact ties for the top value (lowest index must win).
+    logits[10] = 9.0;
+    logits[999] = 9.0;
+    logits[129_279] = 9.0;
+    let (ids, vals) = kernels::topk(&c, &logits, 16).unwrap();
+    assert_eq!(ids, top_k_indices(&logits, 16));
+    assert_eq!(ids[0], 10);
+    for (i, &id) in ids.iter().enumerate() {
+        assert_eq!(vals[i], logits[id as usize]);
+    }
+    let (lo, hi) = kernels::logits_minmax(&c, &logits).unwrap();
+    let flo = logits.iter().cloned().fold(f32::INFINITY, f32::min);
+    let fhi = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!((lo, hi), (flo, fhi));
+    let mut want = [0u32; 64];
+    histogram_64(&logits, flo, fhi, &mut want);
+    assert_eq!(kernels::histogram_64(&c, &logits, flo, fhi).unwrap(), want);
+}
+
+#[test]
+fn dispatch_split_event_and_memory_guard() {
+    use beast_metal::ffi;
+    let Some(c) = ctx() else { return };
+    // Stage A: gemm_f32 1x2. Stage B: rmsnorm on its own 2-wide row.
+    let w = c.make_buffer(&f32_bytes(&[1.0, 2.0])).unwrap();
+    let x = c.make_buffer(&f32_bytes(&[3.0, 4.0])).unwrap();
+    let y = c.make_buffer_len(4).unwrap();
+    let xn = c.make_buffer(&f32_bytes(&[3.0, 4.0])).unwrap();
+    let yn = c.make_buffer_len(8).unwrap();
+    let pso_g = c.pso("gemm_f32").unwrap();
+    let pso_r = c.pso("rmsnorm").unwrap();
+    let y2 = y.clone();
+    let signaled = c
+        .dispatch_split(
+            move |enc| {
+                ffi::encoder_set_pso(enc, &pso_g);
+                ffi::encoder_set_buffer(enc, &w, 0, 0);
+                ffi::encoder_set_buffer(enc, &x, 0, 1);
+                ffi::encoder_set_buffer(enc, &y2, 0, 2);
+                ffi::encoder_set_bytes(enc, &beast_metal::context::u32_bytes(&[1, 1, 2]), 3);
+                ffi::encoder_dispatch_threads(enc, (1, 1, 1), (1, 1, 1));
+            },
+            move |enc| {
+                ffi::encoder_set_pso(enc, &pso_r);
+                ffi::encoder_set_buffer(enc, &xn, 0, 0);
+                ffi::encoder_set_buffer(enc, &yn, 0, 1);
+                ffi::encoder_set_bytes(
+                    enc,
+                    &beast_metal::context::u32_bytes(&[2, (1e-20f32).to_bits()]),
+                    2,
+                );
+                ffi::encoder_dispatch_threads(enc, (1, 1, 1), (1, 1, 1));
+            },
+        )
+        .unwrap();
+    assert_eq!(signaled, 1);
+    let mut out = [0u8; 4];
+    c.buffer_read(&y, &mut out, 0).unwrap();
+    assert_eq!(f32::from_bits(u32::from_le_bytes(out)), 11.0);
+    let snap = c.memory_snapshot();
+    assert!(snap.recommended_max_working_set > 0);
+    assert!(snap.phys_footprint.is_some());
+    assert!(snap.apple8 || snap.apple9);
+    c.check_phys_footprint_budget(u64::MAX).unwrap();
+    assert!(c.check_phys_footprint_budget(0).is_err());
+    eprintln!(
+        "device: {} phys_footprint={:?} metal_allocated={} recommended={} apple9={}",
+        c.device_name(),
+        snap.phys_footprint,
+        snap.metal_allocated,
+        snap.recommended_max_working_set,
+        snap.apple9
+    );
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|&f| f.to_le_bytes()).collect()
+}
+
+#[test]
+fn error_paths() {
+    let Some(c) = ctx() else { return };
+    assert!(kernels::gemm(&c, QuantType::F32, &[0u8; 4], 1, 2, &[1.0, 2.0], 1).is_err());
+    assert!(kernels::topk(&c, &[1.0, 2.0], 17).is_err());
+    assert!(kernels::topk(&c, &[1.0, 2.0], 0).is_err());
+    let _ = MetalError::invalid("unused");
+}
