@@ -1,0 +1,65 @@
+TASK (medium, coding): You are reviewing a pull request that adds a small
+in-memory key-value store with persistence. Read the implementation below,
+identify correctness, concurrency and durability problems, then propose a
+patch-level fix list ordered by severity. Do not rewrite the whole module.
+
+```python
+import threading
+import json
+import os
+import time
+
+class KVStore:
+    def __init__(self, path):
+        self.path = path
+        self.data = {}
+        self.lock = threading.Lock()
+        self._restore()
+
+    def _restore(self):
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                self.data = json.load(f)
+
+    def _flush(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.data, f)
+        os.replace(tmp, self.path)
+
+    def get(self, key, default=None):
+        with self.lock:
+            return self.data.get(key, default)
+
+    def set(self, key, value, ttl=None):
+        with self.lock:
+            self.data[key] = {"v": value, "exp": time.time() + ttl if ttl else None}
+            self._flush()
+
+    def delete(self, key):
+        with self.lock:
+            self.data.pop(key, None)
+            self._flush()
+
+    def cleanup(self):
+        now = time.time()
+        expired = [k for k, v in self.data.items()
+                   if v["exp"] is not None and v["exp"] < now]
+        for k in expired:
+            del self.data[k]
+        self._flush()
+
+    def snapshot(self):
+        return dict(self.data)
+```
+
+Answer format:
+1. List every defect you find, each with: severity (critical/major/minor),
+   the exact line or construct, why it is wrong, and a concrete failure
+   scenario (interleaving, crash point, or input).
+2. For each critical defect, give a minimal patch (diff-style).
+3. List anything you would add to the test suite, naming the test case.
+
+Pay particular attention to: lock scope vs _flush durability, the cleanup
+iteration, snapshot consistency, TTL semantics, crash between tmp write and
+os.replace, and what happens when the JSON file is truncated or corrupt.

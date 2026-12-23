@@ -1,0 +1,10 @@
+file size 49955898528
+buf 0000022C48A20000
+A off=0 len=4096                           ReadFile=0 err=997 -> done 19.7 ms got=4096 rok=1 err=0
+B off=1MiB len=1MiB                        ReadFile=0 err=997 -> done 19.9 ms got=1048576 rok=1 err=0
+C off=2879754240 len=2310144 (hang case)   ReadFile=0 err=997 -> done 18.7 ms got=2310144 rok=1 err=0
+D off=2879389696(2.68GiB,1MiB-aligned) len=1MiB ReadFile=0 err=997 -> done 19.8 ms got=1048576 rok=1 err=0
+E off=2879754240 len=4096                  ReadFile=0 err=997 -> done 18.3 ms got=4096 rok=1 err=0
+F off=3221225472(3GiB) len=1MiB            ReadFile=0 err=997 -> done 18.6 ms got=1048576 rok=1 err=0
+G off=2879754240 len=2310144 again         ReadFile=0 err=997 -> done 14.7 ms got=2310144 rok=1 err=0
+buffered read off=2879757472 len=2304000: ok=1 got=2304000 1.1 ms err=0

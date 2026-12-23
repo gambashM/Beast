@@ -1,0 +1,21 @@
+io_lib_g1b: n3-1-fast-default(dp4a+bsums)+bitexact-debug sm_75 nvcc13.5 | trials=9 (median of 8, cold dropped) | L2-FLUSHED (64 MiB memset before every timed kernel) | mode=FAST (default, G1v2)
+anchor: N2-0 device-read 431 GB/s; gate >= 320 GB/s (75%)
+
+Q6_K output-head [129280x5120]     w=517.8 MiB  ctrl=421.5 GB/s  CAND=258.2 GB/s [160.4..258.3]  GATE MISS (<320)
+    checksums: ctrl_sum=2609515269714692457 (nonzero=1)  y_nonzero=1  n=8
+Q8_0 [16384x5120] (gated)          w=85.0 MiB  ctrl=407.6 GB/s  CAND=252.0 GB/s [251.0..253.0]  GATE MISS (<320)
+    checksums: ctrl_sum=416449191901220910 (nonzero=1)  y_nonzero=1  n=8
+Q8_0 attn_output_b [8192x5120]     w=42.5 MiB  ctrl=388.5 GB/s  CAND=244.5 GB/s [244.5..246.7]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=208259096770001052 (nonzero=1)  y_nonzero=1  n=8
+Q6_K [5120x5120]                   w=20.5 MiB  ctrl=352.3 GB/s  CAND=224.9 GB/s [214.5..228.3]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=103328699587263009 (nonzero=1)  y_nonzero=1  n=8
+Q5_K [20480x5120] (gated)          w=68.8 MiB  ctrl=403.2 GB/s  CAND=297.6 GB/s [295.8..298.7]  GATE MISS (<320)
+    checksums: ctrl_sum=343321604723815713 (nonzero=1)  y_nonzero=1  n=8
+Q5_K shexp [5120x2304]             w=7.7 MiB  ctrl=281.1 GB/s  CAND=219.2 GB/s [213.0..220.0]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=38640185470200537 (nonzero=1)  y_nonzero=1  n=8
+BF16 [8192x5120] (gated)           w=80.0 MiB  ctrl=406.9 GB/s  CAND=409.6 GB/s [401.4..412.1]  GATE PASS (>=320)
+    checksums: ctrl_sum=401329826667304236 (nonzero=1)  y_nonzero=1  n=8
+F32 [4096x5120] (gated)            w=80.0 MiB  ctrl=405.5 GB/s  CAND=411.0 GB/s [403.7..413.3]  GATE PASS (>=320)
+    checksums: ctrl_sum=14227804115981877875 (nonzero=1)  y_nonzero=1  n=8
+F32 router [384x5120] (small)      w=7.5 MiB  ctrl=275.4 GB/s  CAND=273.1 GB/s [264.3..274.3]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=13866296530716305371 (nonzero=1)  y_nonzero=1  n=8

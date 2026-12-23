@@ -1,0 +1,70 @@
+{
+  "name": "phase-d-arm1-all-experts-windows",
+  "engine": "llama-completion",
+  "binary": null,
+  "model_manifest": "../../manifests/deepseek-1214-ud-iq2-xxs.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "--rpc",
+    "192.168.50.193:50052",
+    "--device",
+    "CUDA0,RPC0",
+    "-sm",
+    "layer",
+    "-ts",
+    "1,5",
+    "-ngl",
+    "40",
+    "-ncmoe",
+    "40",
+    "-lzm",
+    "on",
+    "--load-mode",
+    "mmap",
+    "-c",
+    "2048",
+    "-b",
+    "128",
+    "-ub",
+    "32",
+    "-t",
+    "8",
+    "-n",
+    "32",
+    "--temp",
+    "0",
+    "-no-cnv",
+    "--no-warmup",
+    "-f",
+    "PROMPT_FILE_PLACEHOLDER"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 0,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 3600,
+  "env": {},
+  "monitor": {
+    "proc": "llama-completion",
+    "csv": "MONITOR_CSV_PLACEHOLDER",
+    "max_minutes": 60
+  },
+  "owned_pids_file": "OWNED_PID_PLACEHOLDER",
+  "projection_gate": {
+    "device": "CUDA0",
+    "vram_total_mib": 8191,
+    "existing_usage_mib": 1037,
+    "projected_mib": {
+      "weights": 1371,
+      "compute": 3038,
+      "kv": 3
+    },
+    "allowance_mib": 900,
+    "min_headroom_mib": 1024
+  },
+  "notes": "Phase D controlled arm (40 -ncmoe), CUDA:RPC 1:5 tensor split. Device order --device CUDA0,RPC0 (user order respected, llama.cpp:180-184); ts 1,5 -> i_gpu_start=1, upper_bound split (llama-model.cpp:1962-1971): CUDA0 layers 1-7, RPC0 layers 8-39 + output. -ncmoe 40 keeps zero-based layers 0..39 MoE on CPU (common.h:1314-1329); all routed experts on Windows CPU. Gate projections from the REAL-TOPOLOGY llama-fit-params --fit-print probe (2026-12-17, allocation-free, owner-run, exit 0): CUDA0 model 1371 + context 3 + compute 3038 MiB (RPC0 model 5808/26564 + context 13 + compute 239). The real-topology compute already includes RPC staging; the earlier emulated 1374 MiB delta is NOT added again. Headroom = 8191 - 1037 - 4412 - 900 = 1842 MiB >= 1024 (owner-confirmed). Update existing_usage_mib from nvidia-smi before each run. Run configs are generated per run by beast-check gen-run-config (typed patching, validated, UTF-8 no BOM) - never by textual substitution."
+}

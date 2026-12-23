@@ -1,0 +1,40 @@
+== ddr5_bench: physical-core topology ==
+core 0: mask=0x0003 (2 logical)
+core 1: mask=0x000c (2 logical)
+core 2: mask=0x0030 (2 logical)
+core 3: mask=0x00c0 (2 logical)
+core 4: mask=0x0300 (2 logical)
+core 5: mask=0x0c00 (2 logical)
+core 6: mask=0x3000 (2 logical)
+core 7: mask=0xc000 (2 logical)
+pinning 8 threads, thread t -> physical core t mask
+thread 0 -> core 0 (LP bits: 0 1 )
+thread 1 -> core 1 (LP bits: 2 3 )
+thread 2 -> core 2 (LP bits: 4 5 )
+thread 3 -> core 3 (LP bits: 6 7 )
+thread 4 -> core 4 (LP bits: 8 9 )
+thread 5 -> core 5 (LP bits: 10 11 )
+thread 6 -> core 6 (LP bits: 12 13 )
+thread 7 -> core 7 (LP bits: 14 15 )
+buffers: src=000002052C880000 dst=00000205AC880000 each 2048 MiB (page-aligned)
+TRIAL read  1    35.37 ms    60.71 GB/s
+TRIAL copy  1    70.74 ms    30.36 GB/s
+TRIAL read  2    36.63 ms    58.63 GB/s
+TRIAL copy  2    71.02 ms    30.24 GB/s
+TRIAL read  3    37.92 ms    56.63 GB/s
+TRIAL copy  3    70.41 ms    30.50 GB/s
+TRIAL read  4    36.39 ms    59.01 GB/s
+TRIAL copy  4    72.26 ms    29.72 GB/s
+TRIAL read  5    37.35 ms    57.50 GB/s
+TRIAL copy  5    70.97 ms    30.26 GB/s
+TRIAL read  6    35.49 ms    60.50 GB/s
+TRIAL copy  6    71.35 ms    30.10 GB/s
+TRIAL read  7    36.48 ms    58.87 GB/s
+TRIAL copy  7    69.79 ms    30.77 GB/s
+TRIAL read  8    36.32 ms    59.12 GB/s
+TRIAL copy  8    70.40 ms    30.51 GB/s
+TRIAL read  9    36.71 ms    58.50 GB/s
+TRIAL copy  9    70.60 ms    30.42 GB/s
+SUMMARY ddr5-read      trials=9 used=8 median=58.75 GB/s min=56.63 max=60.50
+SUMMARY ddr5-copy      trials=9 used=8 median=30.34 GB/s min=29.72 max=30.77
+checksum=10416984888673566720 (nonzero => reads were real)

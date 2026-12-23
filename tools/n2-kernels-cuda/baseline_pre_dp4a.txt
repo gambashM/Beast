@@ -1,0 +1,13 @@
+io_lib_g1b: n2-2-step1 sm_75 nvcc13.5 | trials=9 (median of 8, cold dropped)
+anchor: N2-0 device-read 431 GB/s; gate >= 320 GB/s (75%)
+
+Q6_K output-head [129280x5120]     w=517.8 MiB  ctrl=420.6 GB/s  CAND=75.5 GB/s [63.8..79.0]  GATE MISS (<320)
+    checksums: ctrl_sum=289946141079410273 (nonzero=1)  y_nonzero=1  n=8
+Q8_0 attn_output_b [8192x5120]     w=42.5 MiB  ctrl=396.7 GB/s  CAND=103.4 GB/s [101.1..107.5]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=23135779447450086 (nonzero=1)  y_nonzero=1  n=8
+Q6_K [5120x5120]                   w=20.5 MiB  ctrl=377.7 GB/s  CAND=71.0 GB/s [69.7..72.3]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=11486052395351582 (nonzero=1)  y_nonzero=1  n=8
+Q5_K shexp [5120x2304]             w=7.7 MiB  ctrl=267.9 GB/s  CAND=14.8 GB/s [14.6..15.1]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=4292508741781067 (nonzero=1)  y_nonzero=1  n=8
+F32 router [384x5120] (small)      w=7.5 MiB  ctrl=320.0 GB/s  CAND=191.8 GB/s [96.5..281.5]  (small/latency-bound, not gated)
+    checksums: ctrl_sum=4221041349510956 (nonzero=1)  y_nonzero=1  n=8

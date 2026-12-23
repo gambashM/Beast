@@ -1,0 +1,35 @@
+[package]
+name = "beast-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# N1 (docs/milestones/NATIVE-ROADMAP.md): scalar/reference deepseek41 engine.
+# NO SIMD/AVX-512/CUDA/Metal fast paths (owner invariant); no target-cpu overrides.
+# Dependency policy per ADR-0002: minimal set (clap for the parity bin CLI,
+# serde/serde_json for the tensor-table + diag artifacts; thiserror for errors).
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+# Reuse the frozen harness's GGUF header scanner for table validation (owner
+# directive: reuse crates/beast-check's GGUF parser). Library-only dependency.
+beast-check = { path = "../beast-check" }
+# N2-1 Step 2: batched async Direct I/O (ADR-0003 §2: beast-ffi is the ONLY
+# unsafe boundary; this crate stays #![forbid(unsafe_code)] and calls the safe
+# wrapper only). Optional at runtime: if the native lib did not build, the
+# sequential pread fallback stays in charge (beast_ffi::available()).
+beast-ffi = { path = "../beast-ffi" }
+
+[dev-dependencies]
+# golden dequant files are committed under tests/golden/ (hermetic: no model, no network)
+
+[lib]
+name = "beast_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "beast-native-parity"
+path = "src/bin/parity.rs"

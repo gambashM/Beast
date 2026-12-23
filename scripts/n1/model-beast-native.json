@@ -1,0 +1,42 @@
+{
+  "_comment": "Beast-native ceiling ledger inputs. Byte counts header-verified from docs/native/deepseek41-tensors.json (2026-12-20). MEASURED hardware anchors landed 2026-12-21 (N2-0, tools/n2-ceilings, >=6-trial medians, idle host): DDR5 read 58.75 GB/s / copy 30.34; SN850X seq QD8 5.264 / QD1-largeblock ~3.9 / QD1-1MB 2.076 GB/s, random-4K QD48 54376 IOPS / 0.444 ms / 0.223 GB/s; RTX 2070 device-read 431 / D2D 186 (372 eff) / FP16-TC GEMM 4096^3 FP32-acc 31.5 TFLOPS plateau / pinned H2D 12.37 GB/s (theoretical mem BW 448.1). GPU co-tenant caveat: ComfyUI (owner workload) running during CUDA runs - GEMM plateau 31.5 reproduces across 2 runs, dips 21-28 under co-tenant; read/H2D stable. Mac M4 Pro (273) + Ethernet (110) remain UNMEASURED spec. Engine effective NVMe throughput with current synchronous per-slab pread is ~0.78 GB/s at nt=8 (per-pread overhead dominates, NOT drive bandwidth) - N3 batched/async-read target.",
+  "win": {
+    "dense_gib": 5.754,
+    "experts_total_gib": 117.202,
+    "experts_active_gib": 1.831,
+    "engram_b_per_tok": 196314
+  },
+  "mac": {
+    "dense_gib": 1.429,
+    "experts_total_gib": 28.905,
+    "experts_active_gib": 0.452,
+    "bw_gbs": 273
+  },
+  "ddr5_gbs_sweep": [55, 58.75, 60, 65],
+  "ddr5_mid": 58.75,
+  "ddr5_read_gbs_measured": 58.75,
+  "ddr5_copy_gbs_measured": 30.34,
+  "nvme_gbs_low": 3.9,
+  "nvme_gbs_high": 5.264,
+  "nvme_seq_qd1_1mb_gbs": 2.076,
+  "nvme_rand4k_qd48_iops": 54376,
+  "nvme_rand4k_lat_ms": 0.444,
+  "nvme_rand4k_gbs": 0.223,
+  "eth_mbs": 110,
+  "wire_bytes_per_tok": 615424,
+  "gpu_fp16_tflops": 31.5,
+  "gpu_read_gbs": 431.0,
+  "gpu_d2d_gbs": 186.3,
+  "gpu_h2d_pinned_gbs": 12.37,
+  "gpu_mem_bw_theoretical_gbs": 448.1,
+  "prefill_tflops_per_tok": 0.0302,
+  "experts_total_gib_all_layers": 146.107,
+  "realtext_expert_coverage": [0.6, 0.85],
+  "kv_window_bytes_per_tok_ctx": 5242880,
+  "model_total_gib": 279.83,
+  "mtp_scenarios": [
+    {"M": 4, "accept": 2.5, "expert_union_frac": 3.0},
+    {"M": 5, "accept": 3.2, "expert_union_frac": 3.7},
+    {"M": 6, "accept": 3.8, "expert_union_frac": 4.4}
+  ]
+}

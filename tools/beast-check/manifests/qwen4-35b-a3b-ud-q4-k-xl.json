@@ -1,0 +1,18 @@
+{
+  "name": "qwen4-35b-a3b-ud-q4-k-xl",
+  "description": "Qwen4-35B-A3B UD-Q4_K_XL, 2 shards (+ optional mmproj and MTP draft in the same snapshot). Sizes measured on disk 2026-12-17 (correction pass) at the snapshot below. SHA-256 not declared (never computed; size+magic verification only until an owner-approved checksum pass). This manifest corrects the M1A round-1 claim that no Qwen GGUF existed on the Windows node — it does; the earlier search covered only C:\\Beast, not the user HF cache.",
+  "source": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "repo_revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "local_path": "%USERPROFILE%\\.cache\\huggingface\\hub\\models--unsloth--Qwen4-35B-A3B-GGUF\\snapshots\\3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "recorded": "2026-12-17"
+  },
+  "shards": {
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24719106144,
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": 11520258240
+  },
+  "auxiliary": {
+    "mmproj-BF16.gguf": 902822144,
+    "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf": 431124544
+  }
+}

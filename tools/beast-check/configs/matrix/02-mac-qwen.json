@@ -1,0 +1,46 @@
+{
+  "name": "m1b-02-mac-qwen",
+  "engine": "llama-bench",
+  "binary": null,
+  "model_manifest": "../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-p",
+    "512",
+    "-n",
+    "128",
+    "-pg",
+    "512,128",
+    "-o",
+    "json",
+    "-fa",
+    "on",
+    "-r",
+    "5"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 5,
+      "settle_s": 30,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 5,
+      "settle_s": 5,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 3600,
+  "env": {},
+  "node": "mac",
+  "gate": "mac-node + owner-approval",
+  "status": "gated",
+  "workload": {
+    "id": "short",
+    "prompt_file": "../../prompts/short-coding.txt",
+    "target_tokens": 512,
+    "mode": "synthetic"
+  },
+  "notes": "Mac-only Qwen baseline (M4 Pro, Metal). EXECUTION-GATED: beast-check currently runs on the Windows node only; a node-mac runner (ssh or agent) does not exist yet. Model path on the Mac differs from the Windows snapshot path \u2014 supply via --model. oMLX must be stopped manually by the owner; preflight cannot verify Mac state (UNKNOWN by design)."
+}

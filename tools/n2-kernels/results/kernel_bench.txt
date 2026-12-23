@@ -1,0 +1,62 @@
+== kernel_bench: AVX-512 present; 8 threads, target 1024 MiB/format ==
+thread 0 -> core 0 (LP bits: 0 1 )
+thread 1 -> core 1 (LP bits: 2 3 )
+thread 2 -> core 2 (LP bits: 4 5 )
+thread 3 -> core 3 (LP bits: 6 7 )
+thread 4 -> core 4 (LP bits: 8 9 )
+thread 5 -> core 5 (LP bits: 10 11 )
+thread 6 -> core 6 (LP bits: 12 13 )
+thread 7 -> core 7 (LP bits: 14 15 )
+TRIAL IQ2_S   M=1   105.20 ms    10.21 GB/s | M=4   150.86 ms     7.12 GB/s
+TRIAL IQ2_S   M=1    78.24 ms    13.72 GB/s | M=4   149.91 ms     7.16 GB/s
+TRIAL IQ2_S   M=1    76.69 ms    14.00 GB/s | M=4   151.18 ms     7.10 GB/s
+TRIAL IQ2_S   M=1    81.68 ms    13.15 GB/s | M=4   157.28 ms     6.83 GB/s
+TRIAL IQ2_S   M=1    85.58 ms    12.55 GB/s | M=4   150.98 ms     7.11 GB/s
+TRIAL IQ2_S   M=1    82.17 ms    13.07 GB/s | M=4   154.03 ms     6.97 GB/s
+TRIAL IQ2_S   M=1    70.87 ms    15.15 GB/s | M=4   141.06 ms     7.61 GB/s
+SUMMARY IQ2_S   rows=654720 (1023 MiB) M=1 median=13.44 GB/s [12.55..15.15] | M=4 median=7.11 GB/s [6.83..7.61] ck=4328571346/17119270334
+TRIAL IQ2_XXS M=1    80.56 ms    13.33 GB/s | M=4   152.39 ms     7.05 GB/s
+TRIAL IQ2_XXS M=1    82.50 ms    13.02 GB/s | M=4   159.81 ms     6.72 GB/s
+TRIAL IQ2_XXS M=1    86.35 ms    12.43 GB/s | M=4   168.64 ms     6.37 GB/s
+TRIAL IQ2_XXS M=1    92.68 ms    11.59 GB/s | M=4   173.25 ms     6.20 GB/s
+TRIAL IQ2_XXS M=1    90.77 ms    11.83 GB/s | M=4   160.27 ms     6.70 GB/s
+TRIAL IQ2_XXS M=1    78.05 ms    13.76 GB/s | M=4   148.51 ms     7.23 GB/s
+TRIAL IQ2_XXS M=1    78.09 ms    13.75 GB/s | M=4   149.69 ms     7.17 GB/s
+SUMMARY IQ2_XXS rows=813440 (1023 MiB) M=1 median=12.72 GB/s [11.59..13.76] | M=4 median=6.71 GB/s [6.20..7.23] ck=5026871340/19986349338
+TRIAL IQ3_XXS M=1    60.72 ms    17.68 GB/s | M=4   115.63 ms     9.29 GB/s
+TRIAL IQ3_XXS M=1    61.36 ms    17.50 GB/s | M=4   117.26 ms     9.16 GB/s
+TRIAL IQ3_XXS M=1    60.73 ms    17.68 GB/s | M=4   133.67 ms     8.03 GB/s
+TRIAL IQ3_XXS M=1    65.78 ms    16.32 GB/s | M=4   113.34 ms     9.47 GB/s
+TRIAL IQ3_XXS M=1    59.26 ms    18.12 GB/s | M=4   110.36 ms     9.73 GB/s
+TRIAL IQ3_XXS M=1    62.63 ms    17.14 GB/s | M=4   110.75 ms     9.70 GB/s
+TRIAL IQ3_XXS M=1    72.26 ms    14.86 GB/s | M=4   110.52 ms     9.72 GB/s
+SUMMARY IQ3_XXS rows=547824 (1023 MiB) M=1 median=17.32 GB/s [14.86..18.12] | M=4 median=9.58 GB/s [8.03..9.73] ck=9007307787/36074735341
+TRIAL IQ1_S   M=1    97.06 ms    11.06 GB/s | M=4   182.33 ms     5.89 GB/s
+TRIAL IQ1_S   M=1    93.55 ms    11.48 GB/s | M=4   187.65 ms     5.72 GB/s
+TRIAL IQ1_S   M=1   108.92 ms     9.86 GB/s | M=4   212.45 ms     5.05 GB/s
+TRIAL IQ1_S   M=1   113.51 ms     9.46 GB/s | M=4   204.35 ms     5.25 GB/s
+TRIAL IQ1_S   M=1    91.96 ms    11.68 GB/s | M=4   193.42 ms     5.55 GB/s
+TRIAL IQ1_S   M=1    93.38 ms    11.50 GB/s | M=4   181.38 ms     5.92 GB/s
+TRIAL IQ1_S   M=1    97.47 ms    11.02 GB/s | M=4   185.53 ms     5.79 GB/s
+SUMMARY IQ1_S   rows=1073736 (1023 MiB) M=1 median=11.25 GB/s [9.46..11.68] | M=4 median=5.64 GB/s [5.05..5.92] ck=902999105/3592624774
+TRIAL IQ2_XS  M=1    86.62 ms    12.40 GB/s | M=4   151.19 ms     7.10 GB/s
+TRIAL IQ2_XS  M=1    86.59 ms    12.40 GB/s | M=4   142.45 ms     7.54 GB/s
+TRIAL IQ2_XS  M=1    84.68 ms    12.68 GB/s | M=4   142.69 ms     7.53 GB/s
+TRIAL IQ2_XS  M=1    84.20 ms    12.75 GB/s | M=4   139.38 ms     7.70 GB/s
+TRIAL IQ2_XS  M=1    87.24 ms    12.31 GB/s | M=4   142.19 ms     7.55 GB/s
+TRIAL IQ2_XS  M=1    85.23 ms    12.60 GB/s | M=4   152.89 ms     7.02 GB/s
+TRIAL IQ2_XS  M=1    88.53 ms    12.13 GB/s | M=4   144.90 ms     7.41 GB/s
+SUMMARY IQ2_XS  rows=725496 (1023 MiB) M=1 median=12.50 GB/s [12.13..12.75] | M=4 median=7.53 GB/s [7.02..7.70] ck=4735245842/18826519014
+TRIAL Q2_K    M=1    56.25 ms    19.09 GB/s | M=4   106.20 ms    10.11 GB/s
+TRIAL Q2_K    M=1    62.38 ms    17.21 GB/s | M=4   120.44 ms     8.92 GB/s
+TRIAL Q2_K    M=1    64.98 ms    16.53 GB/s | M=4   112.81 ms     9.52 GB/s
+TRIAL Q2_K    M=1    60.12 ms    17.86 GB/s | M=4   114.98 ms     9.34 GB/s
+TRIAL Q2_K    M=1    56.74 ms    18.92 GB/s | M=4   112.31 ms     9.56 GB/s
+TRIAL Q2_K    M=1    54.39 ms    19.74 GB/s | M=4   113.96 ms     9.42 GB/s
+TRIAL Q2_K    M=1    56.95 ms    18.85 GB/s | M=4   117.31 ms     9.15 GB/s
+SUMMARY Q2_K    rows=639128 (1023 MiB) M=1 median=18.36 GB/s [16.53..19.74] | M=4 median=9.38 GB/s [8.92..9.56] ck=1346653403/5280958239
+
+== AGGREGATE (byte-weighted over census mix) ==
+M=1 aggregate effective = 13.44 GB/s (gate >= 44.0)
+M=4 aggregate effective = 7.13 GB/s (gate >= 44.0)
+(per-format checksums above are nonzero => work was real)

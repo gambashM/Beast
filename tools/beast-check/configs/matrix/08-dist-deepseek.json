@@ -1,0 +1,47 @@
+{
+  "name": "m1b-08-dist-deepseek",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../manifests/deepseek-1214-ud-iq2-xxs.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-c",
+    "4096",
+    "-np",
+    "1",
+    "--rpc",
+    "192.168.50.193:50052",
+    "-ngl",
+    "999",
+    "-sm",
+    "layer",
+    "--port",
+    "8090"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 10,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 1,
+      "settle_s": 2,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 7200,
+  "env": {},
+  "node": "windows+mac",
+  "gate": "deepseek-shards + mac-node (rpc-server up) + owner-approval",
+  "status": "gated",
+  "workload": {
+    "id": "short",
+    "prompt_file": "../../prompts/short-coding.txt",
+    "target_tokens": 512,
+    "mode": "prompt_file"
+  },
+  "model_dir_hint": "C:\\Beast\\models\\DeepSeek-1214",
+  "notes": "Distributed DeepSeek (layer split CUDA+Metal over ggml-rpc). BLOCKED until: (1) all 6 DeepSeek shards verify complete, (2) profile 07 establishes that single-node Win can load the model at all, (3) Mac rpc-server started by owner with OMLX stopped. Known limitation carried from RPC research: workers do NOT load the GGUF locally \u2014 the client streams all tensors (docs/research/llamacpp.md \u00a71); startup wire cost for ~280 GB at 1 Gbps is a measured-unknown, expect it to dominate. This profile is the M2+ justification instrument, not a performance target."
+}

@@ -1,0 +1,13 @@
+file size 49955898528
+ReadFile ok=0 err=997
+GetOverlappedResult ok=1 got=2310144 err=0
+first bytes: dd f3 8c 0d
+lib rc=0 err=
+lib dst first bytes: 73 19 8e 81
+lib==raw: 1
+preamble mode 4 done (fails=0)
+lib 512-job QD8 rep0: rc=0 err=  198.08 ms  5.955 GB/s
+lib 512-job QD8 rep1: rc=-1 err=short read (EOF) (job 45: offset 2983437472 length 2304000)  15.46 ms  76.306 GB/s
+lib 512-job QD8 rep2: rc=-1 err=short read (EOF) (job 20: offset 2925837472 length 2304000)  7.41 ms  159.158 GB/s
+memcpy 512x2310144: 18.50 ms  63.92 GB/s
+job0==raw: 1  job511==raw: 1

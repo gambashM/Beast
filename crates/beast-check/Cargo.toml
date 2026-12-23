@@ -1,0 +1,22 @@
+[package]
+name = "beast-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Beast benchmark/check harness (Rust port; Python reference retained in tools/beast-check until parity is accepted)"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+# M1A-R acceptance corrections:
+# - sha2: maintained, widely audited SHA-2 (replaces the in-crate impl).
+# - ctrlc: maintained safe cross-platform Ctrl+C handler (no unsafe in-crate).
+sha2 = "0.10"
+ctrlc = "3"
+# M4: the contiguous-stage planner emits first-match-wins `-ot` regex overrides;
+# unit tests verify them against real DeepSeek tensor names with the same
+# ECMAScript semantics std::regex uses on the C++ side (llama-model-loader.cpp).
+regex = "1"
+

@@ -1,0 +1,9 @@
+file size 49955898528
+ReadFile ok=0 err=997
+GetOverlappedResult ok=1 got=2310144 err=0
+first bytes: dd f3 8c 0d
+lib rc=0 err=
+lib dst first bytes: 73 19 8e 81
+lib==raw: 1
+fresh rep0: rc=0  430.62 ms  2.739 GB/s
+fresh rep1: rc=0  247.36 ms  4.769 GB/s

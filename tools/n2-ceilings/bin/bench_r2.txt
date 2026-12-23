@@ -1,0 +1,2 @@
+io_lib_bench: alignment=4096 (library guarantee)
+slab=2304000 B (2.20 MiB) njobs=512 (1.10 GiB/trial) engram=4096 x 4096 B QD48

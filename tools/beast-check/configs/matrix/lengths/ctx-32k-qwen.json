@@ -1,0 +1,42 @@
+{
+  "name": "m1b-ctx-32k-qwen",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-c",
+    "32768",
+    "-np",
+    "1",
+    "-fa",
+    "on",
+    "--port",
+    "8090"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 10,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 1,
+      "settle_s": 2,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 1800,
+  "env": {},
+  "node": "windows",
+  "gate": "owner-approval",
+  "status": "prepared-not-executed",
+  "workload": {
+    "id": "ctx-sweep",
+    "mode": "prompt_file",
+    "prompt_file": "../../../prompts/medium-coding.txt",
+    "target_tokens": 32768
+  },
+  "notes": "Context-length sweep member 32K (M1A-R: prepared, NOT executed). Controlled variable: context length only; keep cache/KV/drafter settings identical across the sweep (see BENCHMARKS.md 6.1). Prompt construction to target_tokens from the prompt file is an M1B client task; until then llama-bench-style synthetic lengths are the fallback and must be labeled as such."
+}

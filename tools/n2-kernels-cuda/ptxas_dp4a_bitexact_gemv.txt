@@ -1,0 +1,47 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_Z16k_gemv_q6_k_dp4aILi8EEvPKhPK11DevQ8KBlockPfyy' for 'sm_75'
+ptxas info    : Function properties for _Z16k_gemv_q6_k_dp4aILi8EEvPKhPK11DevQ8KBlockPfyy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 1 barriers, 392 bytes cmem[0], 4 bytes cmem[2]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z16k_gemv_q5_k_dp4aILi8EEvPKhPK11DevQ8KBlockPfyy' for 'sm_75'
+ptxas info    : Function properties for _Z16k_gemv_q5_k_dp4aILi8EEvPKhPK11DevQ8KBlockPfyy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 50 registers, used 1 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z16k_gemv_q8_0_dp4aILi8EEvPK12DevQ8_0BlockS2_Pfyy' for 'sm_75'
+ptxas info    : Function properties for _Z16k_gemv_q8_0_dp4aILi8EEvPK12DevQ8_0BlockS2_Pfyy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 46 registers, used 1 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z17k_gemv_bf16_exactPKtPKfPfyy' for 'sm_75'
+ptxas info    : Function properties for _Z17k_gemv_bf16_exactPKtPKfPfyy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 46 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z16k_gemv_f32_exactPKfS0_Pfyy' for 'sm_75'
+ptxas info    : Function properties for _Z16k_gemv_f32_exactPKfS0_Pfyy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 49 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z12k_quant_q8_kPKfP11DevQ8KBlocky' for 'sm_75'
+ptxas info    : Function properties for _Z12k_quant_q8_kPKfP11DevQ8KBlocky
+    296 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 0 barriers, 296 bytes cumulative stack size, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z12k_quant_q8_0PKfP12DevQ8_0Blocky' for 'sm_75'
+ptxas info    : Function properties for _Z12k_quant_q8_0PKfP12DevQ8_0Blocky
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 63 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z11k_quant_f32PKfPfy' for 'sm_75'
+ptxas info    : Function properties for _Z11k_quant_f32PKfPfy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+ptxas info    : Compiling entry function '_Z12k_quant_bf16PKfPfy' for 'sm_75'
+ptxas info    : Function properties for _Z12k_quant_bf16PKfPfy
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.000 ms
+bn_cuda.cu

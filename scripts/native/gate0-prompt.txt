@@ -1,0 +1,1 @@
+You are a coding assistant. Write a Python function fib(n) that returns the n-th Fibonacci number using memoization, then state its time complexity in one sentence.

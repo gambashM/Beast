@@ -1,0 +1,46 @@
+{
+  "name": "m1b-03-dist-qwen",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-c",
+    "8192",
+    "-np",
+    "1",
+    "--rpc",
+    "192.168.50.193:50052",
+    "-ngl",
+    "999",
+    "-sm",
+    "layer",
+    "--port",
+    "8090"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 10,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 1,
+      "settle_s": 2,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 1800,
+  "env": {},
+  "node": "windows+mac",
+  "gate": "mac-node (rpc-server up) + owner-approval",
+  "status": "gated",
+  "workload": {
+    "id": "medium",
+    "prompt_file": "../../prompts/medium-coding.txt",
+    "target_tokens": 4096,
+    "mode": "prompt_file"
+  },
+  "notes": "Standard distributed Qwen (CUDA win + Metal mac via ggml-rpc, layer split). Mirrors the previously validated topology (RPC endpoint 192.168.50.193:50052 \u2014 the same endpoint the recorded baseline attempt used). Reference point: 433.03 PP / 26.16 TG synthetic, 20.97 TG chat (different configs; not directly comparable \u2014 BENCHMARKS.md \u00a72). The Mac-side rpc-server must be started by the owner with the OMLX service stopped; beast-check does not start remote processes."
+}

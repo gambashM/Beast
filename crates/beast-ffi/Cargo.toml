@@ -1,0 +1,20 @@
+[package]
+name = "beast-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "N2-1 Step 2: the ONLY unsafe boundary (ADR-0003 §2) — batched async Direct I/O over native/io-c/beast_io.c (std-only build.rs, no third-party deps)"
+build = "build.rs"
+links = "beast_io"
+
+# SAFE RUST wrapper around native/io-c/beast_io.c. This crate — and ONLY this
+# crate — contains `unsafe` (ADR-0003 §2; beast-native/beast-check keep
+# #![forbid(unsafe_code)]). The C lib is compiled by build.rs with MSVC
+# (cl via vcvars64, discovered with vswhere — the tools/n2-ceilings/build.ps1
+# pattern). If the toolchain is missing or the target is not Windows, the lib
+# is NOT built: available() returns false and the engine falls back to the
+# buffered pread path (slow-but-correct, MacSeek principle).
+
+[lib]
+name = "beast_ffi"
+path = "src/lib.rs"

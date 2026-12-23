@@ -1,0 +1,40 @@
+date=2026-12-22T13:33:56.9901481+02:00
+host=Z3TRIX
+git_head=23daf58ed038106d984f23da68d9c14e60f3c066
+trials=8 (cold trial 0 dropped by the driver)
+--- nvidia-smi PRE ---
+name, driver_version, utilization.gpu [%], memory.used [MiB], memory.total [MiB]
+NVIDIA GeForce RTX 2070, 621.14, 29 %, 886 MiB, 8192 MiB
+
+--- compute apps PRE ---
+pid, process_name, used_gpu_memory [MiB]
+15636, C:\Windows\System32\ShellHost.exe, [N/A]
+16360, C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\CrossDeviceResume.exe, [N/A]
+14948, C:\Program Files\TeamViewer\TeamViewer.exe, [N/A]
+15468, C:\Windows\explorer.exe, [N/A]
+18648, C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.72\msedgewebview2.exe, [N/A]
+19368, C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe, [N/A]
+19400, C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe, [N/A]
+20268, C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.72\msedgewebview2.exe, [N/A]
+19284, C:\Program Files\WindowsApps\B9ECED6F.ArmouryCrate_6.7.6.0_x64__qmba6cd70vzyy\ArmouryCrate.exe, [N/A]
+23212, C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe, [N/A]
+24692, C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe, [N/A]
+28376, C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe, [N/A]
+29936, C:\Program Files (x86)\Razer\Razer Services\Razer Central\Razer Central.exe, [N/A]
+36468, C:\Program Files\LGHUB\system_tray\lghub_system_tray.exe, [N/A]
+19732, C:\Program Files\Razer\RazerAppEngine\app-4.0.896\RazerAppEngine.exe, [N/A]
+14792, C:\Program Files\NordVPN\NordVPN.exe, [N/A]
+11468, C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.9514.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe, [N/A]
+22044, C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.9514.0_x64__2p2nqsd0c76g0\app\resources\cua_node\bin\node_modules\@oai\sky\bin\windows\swift\x64\codex-computer-use-swift.exe, [N/A]
+10460, C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\claude.exe, [N/A]
+21776, C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\claude.exe, [N/A]
+4760, C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\claude.exe, [N/A]
+41508, %USERPROFILE%\AppData\Local\Programs\antigravity\Antigravity.exe, [N/A]
+13880, %USERPROFILE%\AppData\Local\Programs\antigravity\Antigravity.exe, [N/A]
+41720, C:\Program Files\Google\Chrome\Application\chrome.exe, [N/A]
+6816, C:\Program Files\Google\Chrome\Application\chrome.exe, [N/A]
+
+--- nvidia-smi POST ---
+utilization.gpu [%], memory.used [MiB]
+83 %, 896 MiB
+

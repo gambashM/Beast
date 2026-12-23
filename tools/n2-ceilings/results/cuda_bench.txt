@@ -1,0 +1,46 @@
+== cuda_bench device ==
+name=NVIDIA GeForce RTX 2070 cc=7.5 SMs=36
+totalGlobalMem=8.00 GiB L2=4.0 MiB clockRate=1620 MHz memClock=7001 MHz memBusWidth=256-bit
+pciBusID=1.0.0 theoretical mem BW = 2 * 7001 MHz * 256 bit / 8 = 448.1 GB/s
+cuBLAS version=131100 (major*100+minor)
+TRIAL d2d   1    5.539 ms   193.85 GB/s (effective 387.69 GB/s r+w)
+TRIAL read  1    2.646 ms   405.80 GB/s
+TRIAL gemm  1   20.615 ms    6.667 TFLOPS
+TRIAL h2d   1   21.723 ms    12.36 GB/s
+TRIAL d2d   2    5.697 ms   188.47 GB/s (effective 376.94 GB/s r+w)
+TRIAL read  2    2.505 ms   428.58 GB/s
+TRIAL gemm  2    5.547 ms   24.776 TFLOPS
+TRIAL h2d   2   21.693 ms    12.37 GB/s
+TRIAL d2d   3    5.847 ms   183.63 GB/s (effective 367.25 GB/s r+w)
+TRIAL read  3    2.593 ms   414.13 GB/s
+TRIAL gemm  3    4.344 ms   31.640 TFLOPS
+TRIAL h2d   3   21.725 ms    12.36 GB/s
+TRIAL d2d   4    5.764 ms   186.29 GB/s (effective 372.58 GB/s r+w)
+TRIAL read  4    2.483 ms   432.36 GB/s
+TRIAL gemm  4    4.359 ms   31.533 TFLOPS
+TRIAL h2d   4   20.486 ms    13.10 GB/s
+TRIAL d2d   5    7.011 ms   153.14 GB/s (effective 306.29 GB/s r+w)
+TRIAL read  5    2.485 ms   432.10 GB/s
+TRIAL gemm  5    6.104 ms   22.517 TFLOPS
+TRIAL h2d   5   20.474 ms    13.11 GB/s
+TRIAL d2d   6    5.742 ms   187.00 GB/s (effective 374.00 GB/s r+w)
+TRIAL read  6    2.492 ms   430.80 GB/s
+TRIAL gemm  6    5.638 ms   24.379 TFLOPS
+TRIAL h2d   6   21.062 ms    12.74 GB/s
+TRIAL d2d   7    6.339 ms   169.38 GB/s (effective 338.76 GB/s r+w)
+TRIAL read  7    2.479 ms   433.16 GB/s
+TRIAL gemm  7    4.347 ms   31.616 TFLOPS
+TRIAL h2d   7   22.394 ms    11.99 GB/s
+TRIAL d2d   8    5.740 ms   187.05 GB/s (effective 374.10 GB/s r+w)
+TRIAL read  8    2.490 ms   431.16 GB/s
+TRIAL gemm  8    4.784 ms   28.731 TFLOPS
+TRIAL h2d   8   21.697 ms    12.37 GB/s
+TRIAL d2d   9    5.763 ms   186.30 GB/s (effective 372.61 GB/s r+w)
+TRIAL read  9    2.519 ms   426.20 GB/s
+TRIAL gemm  9    4.370 ms   31.447 TFLOPS
+TRIAL h2d   9   21.699 ms    12.37 GB/s
+reduction checksum=3.0840e+06 (nonzero => reads were real)
+SUMMARY gpu-d2d          trials=9 used=8 median=186.296 GB/s min=153.143 max=188.468
+SUMMARY gpu-read         trials=9 used=8 median=430.981 GB/s min=414.130 max=433.156
+SUMMARY gpu-gemm-fp16tc  trials=9 used=8 median=30.089 TFLOPS min=22.517 max=31.640
+SUMMARY gpu-h2d-pinned   trials=9 used=8 median=12.373 GB/s min=11.987 max=13.111

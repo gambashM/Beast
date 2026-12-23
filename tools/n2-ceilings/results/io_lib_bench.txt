@@ -1,0 +1,57 @@
+io_lib_bench: alignment=4096 (library guarantee)
+slab=2304000 B (2.20 MiB) njobs=128 (0.27 GiB/trial) engram=4096 x 4096 B QD48
+TRIAL seq  1 cand QD8    81.01 ms   3.640 GB/s | ctrl2 QD1    94.01 ms   3.137 GB/s | ctrl1-buffered    71.55 ms   4.122 GB/s
+TRIAL seq  2 cand QD8    86.13 ms   3.424 GB/s | ctrl2 QD1    94.85 ms   3.109 GB/s | ctrl1-buffered    97.34 ms   3.030 GB/s
+TRIAL seq  3 cand QD8    85.46 ms   3.451 GB/s | ctrl2 QD1    96.78 ms   3.047 GB/s | ctrl1-buffered    95.02 ms   3.104 GB/s
+TRIAL seq  4 cand QD8    84.31 ms   3.498 GB/s | ctrl2 QD1    93.14 ms   3.166 GB/s | ctrl1-buffered    99.17 ms   2.974 GB/s
+TRIAL seq  5 cand QD8    87.45 ms   3.372 GB/s | ctrl2 QD1    94.76 ms   3.112 GB/s | ctrl1-buffered    98.12 ms   3.006 GB/s
+TRIAL seq  6 cand QD8    79.99 ms   3.687 GB/s | ctrl2 QD1    91.01 ms   3.240 GB/s | ctrl1-buffered    94.07 ms   3.135 GB/s
+TRIAL seq  7 cand QD8    85.62 ms   3.445 GB/s | ctrl2 QD1    96.00 ms   3.072 GB/s | ctrl1-buffered    99.76 ms   2.956 GB/s
+TRIAL seq  8 cand QD8    86.85 ms   3.396 GB/s | ctrl2 QD1    95.09 ms   3.101 GB/s | ctrl1-buffered    95.36 ms   3.093 GB/s
+TRIAL seq  9 cand QD8    86.51 ms   3.409 GB/s | ctrl2 QD1    94.74 ms   3.113 GB/s | ctrl1-buffered    96.31 ms   3.062 GB/s
+cross-check QD8 vs QD1 vs buffered (16 slabs): identical
+TRIAL eng   1 QD1   424.19 ms       9656 IOPS | QD48    75.52 ms      54240 IOPS (lat~0.885 ms)
+TRIAL eng   2 QD1   401.23 ms      10209 IOPS | QD48    76.96 ms      53225 IOPS (lat~0.902 ms)
+TRIAL eng   3 QD1   399.58 ms      10251 IOPS | QD48    71.00 ms      57689 IOPS (lat~0.832 ms)
+TRIAL eng   4 QD1   393.95 ms      10397 IOPS | QD48    75.39 ms      54331 IOPS (lat~0.883 ms)
+TRIAL eng   5 QD1   393.95 ms      10397 IOPS | QD48    73.98 ms      55365 IOPS (lat~0.867 ms)
+TRIAL eng   6 QD1   397.79 ms      10297 IOPS | QD48    74.00 ms      55351 IOPS (lat~0.867 ms)
+TRIAL eng   7 QD1   402.26 ms      10183 IOPS | QD48    74.42 ms      55039 IOPS (lat~0.872 ms)
+TRIAL eng   8 QD1   392.00 ms      10449 IOPS | QD48    72.23 ms      56706 IOPS (lat~0.846 ms)
+TRIAL eng   9 QD1   404.24 ms      10133 IOPS | QD48    72.74 ms      56313 IOPS (lat~0.852 ms)
+SUMMARY seq-ctrl1-buffered     trials=9 used=8 median=3.046 GB/s min=2.956 max=3.135
+SUMMARY seq-ctrl2-QD1          trials=9 used=8 median=3.111 GB/s min=3.047 max=3.240
+SUMMARY seq-cand-QD8           trials=9 used=8 median=3.434 GB/s min=3.372 max=3.687
+SUMMARY engram-QD48-IOPS       trials=9 used=8 median=55358.160 IOPS min=53224.528 max=57688.597
+SUMMARY engram-QD1-IOPS        trials=9 used=8 median=10273.806 IOPS min=10132.655 max=10449.041
+anchor: N2-0 seq QD8 5.264 GB/s; rnd4K QD48 54376 IOPS / 0.444 ms
+
+=== SUPPLEMENTARY MEASUREMENTS (2026-12-21, same session; debug-tool runs, NOT the canonical bench above) ===
+The canonical bench protocol above (interleaved control2/control1 per trial, ~200ms of other I/O between
+candidate trials) measured candidate QD8 medians of 3.65 / 3.43 / 4.51 GB/s across three runs. Because the
+same-day reference tool (nvme_bench.exe, 3 trials, run 2026-12-21) also measured BELOW its N2-0 anchor
+(QD8 wave 4.567 vs 5.264 GB/s; rnd4K 51849 vs 54376 IOPS), the drive/system was running below baseline
+that day (co-tenant python/ComfyUI present, mostly idle; free RAM 36.8 GB; no disk errors in the event log).
+Supplementary runs with the SAME library binary isolated the variables (tools/n2-ceilings/bin/repro_io.c):
+
+(a) batch-size sweep, same region re-read 3x per process (warm dst), GB/s (rep1/rep2):
+    n=16  QD8:  6.82/6.69   n=16  QD16: 6.88/6.81   n=32  QD16: 7.06/7.00
+    n=64  QD16: 7.13/7.12   n=64  QD64: 7.18/7.16   n=128 QD16: 7.24/7.20
+    n=128 QD64: 7.19/7.20   n=512 QD8:  7.27/7.28   n=512 QD64: 7.27/7.26
+    => the library reaches 6.7-7.3 GB/s at ALL batch sizes incl. the engine's 16-expert chunks;
+       QD8 ~ QD16 ~ QD64 (drive saturated at QD8); rolling window >= nvme_bench wave protocol.
+
+(b) FRESH region per rep, back-to-back (no interleaved controls), n=128 QD8:
+    rep0 2.96 (cold dst page faults) | rep1-8: 5.02 4.70 4.80 4.82 5.04 4.96 4.97 4.96 GB/s
+    n=512 QD8: rep0 2.74 | rep1 4.77
+    => first-pass throughput of a never-read region: ~4.7-5.0 GB/s (median ~4.95 = 94% of the 5.264 anchor,
+       AT the >=4.7 gate); re-reads of the same LBAs are ~1.45x faster (drive-internal acceleration).
+       Decode re-reads the same experts every token (fast regime); prefill is mostly first-pass (slower).
+
+(c) Cache-interference finding (drove the bench protocol fix): buffered reads of a region slow subsequent
+    Direct I/O of the SAME region ~40% (4.0-4.4 vs 6.0-7.3 GB/s; NTFS cache-manager interference), and
+    triggered intermittent 0-byte-completion IRPs under the no-event overlapped pattern (fixed: per-slot
+    events + bounded zero-retry in beast_io.c; the engine never buffered-reads expert slabs).
+
+Commands: tools\n2-ceilings\bin\repro_io.exe <pmode> <pcount> <qd> <keepbuf> <njobs>  (pmode 9 = fresh-region sweep)
+Cross-check in the canonical run: QD8 vs QD1 vs buffered-sync bytes identical (16 slabs).

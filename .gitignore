@@ -1,0 +1,49 @@
+# Research checkouts and models must never enter main history
+build/
+build-*/
+.cache/
+
+# Local tooling
+.venv/
+.vs/
+.idea/
+CMakeUserPresets.json
+
+# Rust build artifacts (Cargo.lock IS committed: binary crate reproducibility)
+target/
+
+# Native build outputs
+*.dll
+*.exe
+*.lib
+*.metallib
+*.obj
+*.pdb
+*.so
+*.dylib
+
+# Model weights and caches (never committed; see LICENSES.md)
+*.bin
+# Exception: hermetic golden test fixtures committed for beast-native tests
+!crates/beast-native/tests/golden/*.bin
+*.gguf
+*.safetensors
+cache/
+models/
+
+# Local reference repos and bundles
+*.bundle
+build-m5/
+references/
+
+# Generated artifacts
+*.log
+tools/beast-check/results/
+artifacts/
+__pycache__/
+*.pyc
+.opencode/
+
+# OS files
+.DS_Store
+Thumbs.db

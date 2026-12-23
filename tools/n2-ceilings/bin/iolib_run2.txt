@@ -1,0 +1,27 @@
+io_lib_bench: alignment=4096 (library guarantee)
+slab=2304000 B (2.20 MiB) njobs=128 (0.27 GiB/trial) engram=4096 x 4096 B QD48
+TRIAL seq  1 cand QD8    64.81 ms   4.550 GB/s | ctrl2 QD1    79.60 ms   3.705 GB/s | ctrl1-buffered    56.28 ms   5.240 GB/s
+TRIAL seq  2 cand QD8    64.94 ms   4.542 GB/s | ctrl2 QD1    80.57 ms   3.661 GB/s | ctrl1-buffered    65.46 ms   4.505 GB/s
+TRIAL seq  3 cand QD8    65.69 ms   4.489 GB/s | ctrl2 QD1    80.01 ms   3.686 GB/s | ctrl1-buffered    64.73 ms   4.556 GB/s
+TRIAL seq  4 cand QD8    65.45 ms   4.506 GB/s | ctrl2 QD1    80.29 ms   3.673 GB/s | ctrl1-buffered    68.12 ms   4.329 GB/s
+TRIAL seq  5 cand QD8    65.34 ms   4.513 GB/s | ctrl2 QD1    79.41 ms   3.714 GB/s | ctrl1-buffered    65.75 ms   4.486 GB/s
+TRIAL seq  6 cand QD8    65.77 ms   4.484 GB/s | ctrl2 QD1    81.56 ms   3.616 GB/s | ctrl1-buffered    65.60 ms   4.496 GB/s
+TRIAL seq  7 cand QD8    66.26 ms   4.451 GB/s | ctrl2 QD1    81.33 ms   3.626 GB/s | ctrl1-buffered    66.26 ms   4.451 GB/s
+TRIAL seq  8 cand QD8    65.40 ms   4.509 GB/s | ctrl2 QD1    78.87 ms   3.739 GB/s | ctrl1-buffered    63.99 ms   4.609 GB/s
+TRIAL seq  9 cand QD8    65.17 ms   4.525 GB/s | ctrl2 QD1    78.48 ms   3.758 GB/s | ctrl1-buffered    72.13 ms   4.088 GB/s
+cross-check QD8 vs QD1 vs buffered (16 slabs): identical
+TRIAL eng   1 QD1   403.41 ms      10153 IOPS | QD48    74.36 ms      55084 IOPS (lat~0.871 ms)
+TRIAL eng   2 QD1   395.22 ms      10364 IOPS | QD48    73.34 ms      55851 IOPS (lat~0.859 ms)
+TRIAL eng   3 QD1   394.32 ms      10387 IOPS | QD48    73.68 ms      55589 IOPS (lat~0.863 ms)
+TRIAL eng   4 QD1   401.46 ms      10203 IOPS | QD48    75.29 ms      54405 IOPS (lat~0.882 ms)
+TRIAL eng   5 QD1   393.77 ms      10402 IOPS | QD48    73.75 ms      55536 IOPS (lat~0.864 ms)
+TRIAL eng   6 QD1   409.40 ms      10005 IOPS | QD48    72.69 ms      56351 IOPS (lat~0.852 ms)
+TRIAL eng   7 QD1   396.44 ms      10332 IOPS | QD48    70.08 ms      58451 IOPS (lat~0.821 ms)
+TRIAL eng   8 QD1   416.82 ms       9827 IOPS | QD48    90.90 ms      45059 IOPS (lat~1.065 ms)
+TRIAL eng   9 QD1   418.55 ms       9786 IOPS | QD48    72.87 ms      56213 IOPS (lat~0.854 ms)
+SUMMARY seq-ctrl1-buffered     trials=9 used=8 median=4.491 GB/s min=4.088 max=4.609
+SUMMARY seq-ctrl2-QD1          trials=9 used=8 median=3.679 GB/s min=3.616 max=3.758
+SUMMARY seq-cand-QD8           trials=9 used=8 median=4.507 GB/s min=4.451 max=4.542
+SUMMARY engram-QD48-IOPS       trials=9 used=8 median=55719.937 IOPS min=45058.722 max=58450.825
+SUMMARY engram-QD1-IOPS        trials=9 used=8 median=10267.416 IOPS min=9786.101 max=10402.032
+anchor: N2-0 seq QD8 5.264 GB/s; rnd4K QD48 54376 IOPS / 0.444 ms

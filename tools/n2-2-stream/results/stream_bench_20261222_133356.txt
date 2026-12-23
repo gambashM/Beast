@@ -1,0 +1,16 @@
+== N2-2 Step 3 streamed-prefill prototype bench (standalone; engine never calls it) ==
+trials=8 (cold trial 0 dropped -> 7 medians) K=5120 N=2304 blocks/run=8 block_bytes=3686400 (BN2B ~3.52 MiB; real IQ2_XXS slab 2304000 B ~2.2 MiB)
+-- G-3a: solo pinned H2D DMA (2 alternating staging buffers) --
+H2D   IQ2_XXS-expert-slab x8: block=2304000 B total=18432000 B  median=10.22 GB/s min=8.87 max=12.22  dma_exact=yes  [PASS >=10 of 12.37 ceiling]
+H2D   BN2B-expert-slab x8 (pipeline block): block=3686400 B total=29491200 B  median=10.23 GB/s min=9.89 max=11.74  dma_exact=yes  [PASS >=10 of 12.37 ceiling]
+H2D   BN2B-expert-slab x64 (sustained): block=3686400 B total=235929600 B  median=10.65 GB/s min=10.45 max=10.79  dma_exact=yes  [PASS >=10 of 12.37 ceiling]
+H2D   32MiB-chunks x4: block=33554432 B total=134217728 B  median=10.56 GB/s min=10.49 max=10.89  dma_exact=yes  [PASS >=10 of 12.37 ceiling]
+H2D   256MiB-single (N2-0 comparable): block=268435456 B total=268435456 B  median=10.67 GB/s min=10.52 max=10.83  dma_exact=yes  [PASS >=10 of 12.37 ceiling]
+-- G-3b/G-3c: per-M solo H2D / solo GEMM (dequant+cublasGemmEx) / overlap --
+M= 128  h2d=2.874 ms [2.285,2.984] (10.26 GB/s)  deq=0.657 ms [0.654,0.699]  gemm=2.794 ms [1.658,2.884] (8.65 TFLOPS) [MISS >=20 of 31.5]  ovl=3.918 ms [3.627,4.655]  ovl/sum=0.691 ovl/max=1.363  cksum=8.9959e6 (all_ok=true) dma_exact=true  vram=83.7 MiB free_vram 7501512704 -> 7499415552 B  cublas=131100
+M= 256  h2d=2.847 ms [2.432,2.888] (10.36 GB/s)  deq=0.655 ms [0.651,0.692]  gemm=3.621 ms [2.436,4.919] (13.34 TFLOPS) [MISS >=20 of 31.5]  ovl=4.435 ms [3.983,5.610]  ovl/sum=0.686 ovl/max=1.225  cksum=1.8029e7 (all_ok=true) dma_exact=true  vram=87.2 MiB free_vram 7499415552 -> 7499415552 B  cublas=131100
+M= 512  h2d=2.830 ms [2.714,2.929] (10.42 GB/s)  deq=0.655 ms [0.653,0.690]  gemm=6.060 ms [4.810,6.514] (15.95 TFLOPS) [MISS >=20 of 31.5]  ovl=6.534 ms [6.484,6.993]  ovl/sum=0.735 ovl/max=1.078  cksum=3.6223e7 (all_ok=true) dma_exact=true  vram=94.2 MiB free_vram 7499415552 -> 7499415552 B  cublas=131100
+M=1024  h2d=2.867 ms [2.286,2.930] (10.29 GB/s)  deq=0.660 ms [0.655,0.666]  gemm=10.379 ms [10.189,10.561] (18.62 TFLOPS) [MISS >=20 of 31.5]  ovl=10.938 ms [10.655,11.841]  ovl/sum=0.826 ovl/max=1.054  cksum=7.2763e7 (all_ok=true) dma_exact=true  vram=108.2 MiB free_vram 7499415552 -> 7499415552 B  cublas=131100
+M=2048  h2d=2.992 ms [2.831,3.094] (9.86 GB/s)  deq=0.668 ms [0.656,0.701]  gemm=19.864 ms [18.731,20.040] (19.46 TFLOPS) [MISS >=20 of 31.5]  ovl=20.541 ms [20.060,21.445]  ovl/sum=0.899 ovl/max=1.034  cksum=1.4569e8 (all_ok=true) dma_exact=true  vram=136.2 MiB free_vram 7499415552 -> 7499415552 B  cublas=131100
+SUMMARY gemm TFLOPS over M: median=15.95 [8.65,19.46] [MISS >=20]; TC engaged: achieved >> 7.46 TFLOPS FP32 CUDA-core peak (FP16 inputs + CUBLAS_COMPUTE_32F on sm_75 = Tensor Core path, the N2-0 31.5 TFLOPS idiom)
+SUMMARY pipeline-block H2D: median=10.23 GB/s [PASS >=10 of 12.37 ceiling]

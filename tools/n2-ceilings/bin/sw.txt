@@ -1,0 +1,12 @@
+file size 49955898528
+ReadFile ok=0 err=997
+GetOverlappedResult ok=1 got=2310144 err=0
+first bytes: dd f3 8c 0d
+lib rc=0 err=
+lib dst first bytes: 73 19 8e 81
+lib==raw: 1
+lib 512-job QD64 rep0: rc=0 err=  220.17 ms  5.358 GB/s
+lib 512-job QD64 rep1: rc=0 err=  162.36 ms  7.266 GB/s
+lib 512-job QD64 rep2: rc=0 err=  162.40 ms  7.264 GB/s
+memcpy 512x2310144: 17.77 ms  66.54 GB/s
+job0==raw: 1  job511==raw: 1

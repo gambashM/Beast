@@ -1,0 +1,54 @@
+{
+  "name": "m1b-04-hybrid-expert-cache",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-c",
+    "8192",
+    "-np",
+    "1",
+    "-ngl",
+    "999",
+    "-ncmoe",
+    "25",
+    "--moe-cache-mib",
+    "2048",
+    "--moe-cache-cpu-share",
+    "0",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0",
+    "-ub",
+    "2048",
+    "--port",
+    "8090"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 10,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 1,
+      "settle_s": 2,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 1800,
+  "env": {},
+  "node": "windows",
+  "gate": "owner-approval",
+  "status": "ready",
+  "workload": {
+    "id": "long",
+    "prompt_file": "../../prompts/long-coding.txt",
+    "target_tokens": 16384,
+    "mode": "prompt_file"
+  },
+  "notes": "Full hybrid expert cache: CPU-held MoE layers (-ncmoe) + VRAM expert cache (--moe-cache-mib) + in-graph CPU share. Reference point: 26.92 TG (prior milestone, different config \u2014 BENCHMARKS.md \u00a72). Flag values here are a reconstructed starting point (exact prior command lines not preserved); pepitedata's tuned-profile pattern (-ncmoe 40, cache sized to free VRAM, -ub 2048, pinned load) is the M1B sweep direction. Controlled comparison: vary ONLY --moe-cache-mib against profiles 05/06."
+}

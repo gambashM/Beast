@@ -1,0 +1,41 @@
+{
+  "name": "m1b-07-win-deepseek",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../manifests/deepseek-1214-ud-iq2-xxs.json",
+  "model_args": [
+    "-m",
+    "{model}",
+    "-c",
+    "4096",
+    "-np",
+    "1",
+    "--port",
+    "8090"
+  ],
+  "profiles": {
+    "cold": {
+      "repetitions": 1,
+      "settle_s": 10,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 1,
+      "settle_s": 2,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 7200,
+  "env": {},
+  "node": "windows",
+  "gate": "deepseek-shards (all 6 verified complete) + owner-approval",
+  "status": "gated",
+  "workload": {
+    "id": "short",
+    "prompt_file": "../../prompts/short-coding.txt",
+    "target_tokens": 512,
+    "mode": "prompt_file"
+  },
+  "model_dir_hint": "C:\\Beast\\models\\DeepSeek-1214",
+  "notes": "Windows-only DeepSeek-V4.1-Flash-1214 load attempt. BLOCKED until the download completes AND verify-models reports all 6 shards complete (the model gate enforces this automatically \u2014 launch is refused otherwise). Flag set is deliberately minimal: DeepSeek has never loaded here; M1B's first job is the diagnosis matrix (ROADMAP M1 item 2) \u2014 this config is the starting point, not a tuned profile. Hypothesis list from Strata v0.2.13 dsv41 flags (gap-matrix item 14): --vram-experts / expert profile / ssd-cache analogues map onto -ncmoe, --moe-cache-mib, -lm dio, lazy-mode (-lzm) and TENSOR_READ_LAZY for the Engram table."
+}

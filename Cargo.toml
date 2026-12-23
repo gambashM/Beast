@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/beast-check", "crates/beast-ffi", "crates/beast-native"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+strip = true
+
+# M1A-R: minimal dependency set per ADR-0002 (clap, serde, serde_json,
+# anyhow, thiserror). tokio/tracing deferred (no async justification yet).
+# No unsafe FFI crates; sha256 implemented in-crate (pure safe Rust, tested
+# against NIST vectors) to avoid an extra hash dependency.

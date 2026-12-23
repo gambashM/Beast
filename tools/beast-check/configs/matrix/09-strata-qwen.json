@@ -1,0 +1,31 @@
+{
+  "name": "m1b-09-strata-qwen",
+  "engine": "strata",
+  "binary": null,
+  "model_manifest": "../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [],
+  "profiles": {
+    "cold": {
+      "repetitions": 5,
+      "settle_s": 30,
+      "pre_actions": []
+    },
+    "warm": {
+      "repetitions": 5,
+      "settle_s": 5,
+      "pre_actions": []
+    }
+  },
+  "timeout_s": 3600,
+  "env": {},
+  "node": "windows",
+  "gate": "strata-install (compatible) + owner-approval",
+  "status": "gated",
+  "workload": {
+    "id": "medium",
+    "prompt_file": "../../prompts/medium-coding.txt",
+    "target_tokens": 4096,
+    "mode": "prompt_file"
+  },
+  "notes": "Strata Qwen comparison (BENCHMARKS.md \u00a76). CONDITIONAL on compatibility and availability. Local filesystem evidence (2026-12-17): PARTIAL installation only \u2014 engine binary present at %LOCALAPPDATA%\\Strata\\components\\engine\\0.1.55-windows-x86_64-cuda-cuda13\\strata.exe (BUILD.json: version 0.1.55, source f-029-rel, commit 99866a47a2b8, archs 75/86/89/120+PTX, CUDA 13.0 \u2014 sm_75 supported), BUT the control plane (D:\\Program Files\\Strata\\control\\serve\\server.py + bundled python) is missing, Documents\\Strata model packs are empty, ~/.strata setup state is incomplete (step 4, 2026-10-31), and no strata on PATH. The historical run config targeted Qwen3.8-Flash-Next-Gyro-S TQ1_0 \u2014 NOT our Qwen4 UD-Q4_K_XL; compatibility of engine 0.1.55 with this model is unverified. beast-check does not install anything. Controls when unblocked: drafter off, matched expert-cache MiB, q8_0 KV, unique prompts, cold+warm, >=5 trials (BENCHMARKS.md \u00a76.1)."
+}

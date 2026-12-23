@@ -1,0 +1,1 @@
+W (wave,no-event,bWait=TRUE)  reads=2560: zero=106 short=10 fail=0

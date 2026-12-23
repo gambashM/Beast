@@ -1,0 +1,55 @@
+shard: C:\Beast\models\DeepSeek-1214\UD-IQ2_XXS\DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf (primary)
+file size: 135172021792 bytes (125.89 GiB)
+seq buffer 000001E693290000 (8192 KiB), rand buffer 000001E693A90000 (192 KiB), page-aligned
+TRIAL seq QD1   1  1576.91 ms    2.043 GB/s
+TRIAL seq QD1   2  1538.68 ms    2.093 GB/s
+TRIAL seq QD1   3  1569.66 ms    2.052 GB/s
+TRIAL seq QD1   4  1547.34 ms    2.082 GB/s
+TRIAL seq QD1   5  1552.72 ms    2.075 GB/s
+TRIAL seq QD1   6  1569.92 ms    2.052 GB/s
+TRIAL seq QD1   7  1550.66 ms    2.077 GB/s
+TRIAL seq QD1   8  1545.71 ms    2.084 GB/s
+TRIAL seq QD1   9  1582.75 ms    2.035 GB/s
+TRIAL seq QD2   1   872.33 ms    3.693 GB/s
+TRIAL seq QD2   2   875.14 ms    3.681 GB/s
+TRIAL seq QD2   3   872.85 ms    3.690 GB/s
+TRIAL seq QD2   4   874.90 ms    3.682 GB/s
+TRIAL seq QD2   5   879.88 ms    3.661 GB/s
+TRIAL seq QD2   6   888.53 ms    3.625 GB/s
+TRIAL seq QD2   7   872.97 ms    3.690 GB/s
+TRIAL seq QD2   8   874.94 ms    3.682 GB/s
+TRIAL seq QD2   9   884.77 ms    3.641 GB/s
+TRIAL seq QD4   1   717.00 ms    4.493 GB/s
+TRIAL seq QD4   2   728.70 ms    4.421 GB/s
+TRIAL seq QD4   3   729.00 ms    4.419 GB/s
+TRIAL seq QD4   4   714.69 ms    4.507 GB/s
+TRIAL seq QD4   5   716.11 ms    4.498 GB/s
+TRIAL seq QD4   6   713.78 ms    4.513 GB/s
+TRIAL seq QD4   7   712.78 ms    4.519 GB/s
+TRIAL seq QD4   8   716.67 ms    4.495 GB/s
+TRIAL seq QD4   9   715.07 ms    4.505 GB/s
+TRIAL seq QD8   1   621.67 ms    5.182 GB/s
+TRIAL seq QD8   2   613.60 ms    5.250 GB/s
+TRIAL seq QD8   3   615.82 ms    5.231 GB/s
+TRIAL seq QD8   4   607.55 ms    5.302 GB/s
+TRIAL seq QD8   5   609.12 ms    5.288 GB/s
+TRIAL seq QD8   6   609.23 ms    5.287 GB/s
+TRIAL seq QD8   7   611.66 ms    5.266 GB/s
+TRIAL seq QD8   8   618.43 ms    5.209 GB/s
+TRIAL seq QD8   9   612.23 ms    5.261 GB/s
+TRIAL rnd4K  1 ops=4096    98.30 ms      41667 IOPS lat=0.558 ms   0.171 GB/s
+TRIAL rnd4K  2 ops=4096    89.59 ms      45719 IOPS lat=0.515 ms   0.187 GB/s
+TRIAL rnd4K  3 ops=4096    82.28 ms      49779 IOPS lat=0.481 ms   0.204 GB/s
+TRIAL rnd4K  4 ops=4096    76.15 ms      53789 IOPS lat=0.444 ms   0.220 GB/s
+TRIAL rnd4K  5 ops=4096    74.45 ms      55016 IOPS lat=0.437 ms   0.225 GB/s
+TRIAL rnd4K  6 ops=4096    73.55 ms      55692 IOPS lat=0.431 ms   0.228 GB/s
+TRIAL rnd4K  7 ops=4096    74.52 ms      54962 IOPS lat=0.444 ms   0.225 GB/s
+TRIAL rnd4K  8 ops=4096    76.73 ms      53385 IOPS lat=0.447 ms   0.219 GB/s
+TRIAL rnd4K  9 ops=4096    73.27 ms      55899 IOPS lat=0.430 ms   0.229 GB/s
+SUMMARY nvme-seq-QD1       trials=9 used=8 median=2.076 GB/s min=2.035 max=2.093
+SUMMARY nvme-seq-QD2       trials=9 used=8 median=3.681 GB/s min=3.625 max=3.690
+SUMMARY nvme-seq-QD4       trials=9 used=8 median=4.501 GB/s min=4.419 max=4.519
+SUMMARY nvme-seq-QD8       trials=9 used=8 median=5.264 GB/s min=5.209 max=5.302
+SUMMARY nvme-rnd4K-IOPS    trials=9 used=8 median=54375.570 IOPS min=45719.388 max=55899.087
+SUMMARY nvme-rnd4K-lat     trials=9 used=8 median=0.444 ms min=0.430 max=0.515
+SUMMARY nvme-rnd4K-GB/s    trials=9 used=8 median=0.223 GB/s min=0.187 max=0.229

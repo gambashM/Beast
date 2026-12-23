@@ -1,0 +1,27 @@
+{
+  "name": "m1b-06-restricted-cache-dio",
+  "engine": "llama-server",
+  "binary": null,
+  "model_manifest": "../../manifests/qwen4-35b-a3b-ud-q4-k-xl.json",
+  "model_args": [
+    "-m", "{model}",
+    "-c", "8192", "-np", "1",
+    "-ngl", "999",
+    "-ncmoe", "40",
+    "--moe-cache-mib", "511",
+    "-lm", "dio",
+    "-ctk", "q8_0", "-ctv", "q8_0",
+    "--port", "8090"
+  ],
+  "profiles": {
+    "cold": { "repetitions": 1, "settle_s": 10, "pre_actions": [] },
+    "warm": { "repetitions": 1, "settle_s": 2, "pre_actions": [] }
+  },
+  "timeout_s": 1800,
+  "env": { "LLAMA_MOE_CACHE_DIRECT_IO": "1" },
+  "node": "windows",
+  "gate": "owner-approval",
+  "status": "ready",
+  "workload": { "id": "medium", "mode": "prompt_file", "prompt_file": "../../prompts/medium-coding.txt", "target_tokens": 4096 },
+  "notes": "Restricted 511 MiB expert cache, DIRECT-IO arm of the controlled comparison. CORRECTED (M1A-R): matches the previously validated experiment — --load-mode mmap retained, moe-cache direct I/O enabled via LLAMA_MOE_CACHE_DIRECT_IO=1 (pinned src/llama-moe-cache.cpp:527 'reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots'; Windows F_NOCACHE at :603-606). The file-level -lm dio mode is NOT this experiment and is deliberately not used here. Controlled pair with 05: identical except the env var. Reference point: 18.46 TG restricted-cache direct-I/O generation (prior milestone)."
+}

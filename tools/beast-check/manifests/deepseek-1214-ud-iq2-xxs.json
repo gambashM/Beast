@@ -1,0 +1,20 @@
+{
+  "name": "deepseek-v4.1-flash-1214-ud-iq2-xxs",
+  "description": "DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, 6 shards. Byte sizes transcribed 2026-12-17 from the local HuggingFace tree manifest (path in 'source'). Total 300,475,475,709 bytes (~279.8 GiB). Shard 6 is dominated by the Engram table (cf. MacSeek SPEC.md: 103 GiB IQ4_NL engram in the IQ1_S build). SHA-256 hashes NOT declared (never computed here; size+magic verification only until an owner-approved checksum pass).",
+  "source": {
+    "origin": "local HuggingFace download (in progress at M1A time; do not interrupt)",
+    "tree_manifest": "C:\\Beast\\models\\DeepSeek-1214\\.cache\\huggingface\\trees\\d84dcdef7b153330554f89c54070152486b12b8f.json",
+    "tree_id": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "repo_revision": null,
+    "local_path": "C:\\Beast\\models\\DeepSeek-1214",
+    "recorded": "2026-12-17"
+  },
+  "shards": {
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": 5782365,
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": 49955898528,
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": 49950677152,
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": 48971472032,
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": 16419623840,
+    "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf": 135172021792
+  }
+}

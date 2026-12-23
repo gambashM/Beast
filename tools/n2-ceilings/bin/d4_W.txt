@@ -1,0 +1,3 @@
+W (wave,no-event,bWait=TRUE)  reads=2560: zero=0 short=0 fail=0
+E (wave,event,bWait=FALSE)    reads=2560: zero=0 short=0 fail=0
+R (rolling,no-event)          reads=2560: zero=0 short=0 fail=0

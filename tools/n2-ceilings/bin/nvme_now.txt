@@ -1,0 +1,25 @@
+shard: C:\Beast\models\DeepSeek-1214\UD-IQ2_XXS\DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf (primary)
+file size: 135172021792 bytes (125.89 GiB)
+seq buffer 000001682DB50000 (8192 KiB), rand buffer 000001682E350000 (192 KiB), page-aligned
+TRIAL seq QD1   1  1745.92 ms    1.845 GB/s
+TRIAL seq QD1   2  1748.60 ms    1.842 GB/s
+TRIAL seq QD1   3  1749.01 ms    1.842 GB/s
+TRIAL seq QD2   1  1031.04 ms    3.124 GB/s
+TRIAL seq QD2   2  1013.80 ms    3.177 GB/s
+TRIAL seq QD2   3  1026.00 ms    3.140 GB/s
+TRIAL seq QD4   1   811.55 ms    3.969 GB/s
+TRIAL seq QD4   2   851.03 ms    3.785 GB/s
+TRIAL seq QD4   3   826.19 ms    3.899 GB/s
+TRIAL seq QD8   1   722.06 ms    4.461 GB/s
+TRIAL seq QD8   2   703.77 ms    4.577 GB/s
+TRIAL seq QD8   3   706.98 ms    4.556 GB/s
+TRIAL rnd4K  1 ops=4096    87.25 ms      46944 IOPS lat=0.509 ms   0.192 GB/s
+TRIAL rnd4K  2 ops=4096    78.53 ms      52162 IOPS lat=0.462 ms   0.214 GB/s
+TRIAL rnd4K  3 ops=4096    79.48 ms      51537 IOPS lat=0.470 ms   0.211 GB/s
+SUMMARY nvme-seq-QD1       trials=3 used=2 median=1.842 GB/s min=1.842 max=1.842
+SUMMARY nvme-seq-QD2       trials=3 used=2 median=3.158 GB/s min=3.140 max=3.177
+SUMMARY nvme-seq-QD4       trials=3 used=2 median=3.842 GB/s min=3.785 max=3.899
+SUMMARY nvme-seq-QD8       trials=3 used=2 median=4.567 GB/s min=4.556 max=4.577
+SUMMARY nvme-rnd4K-IOPS    trials=3 used=2 median=51849.066 IOPS min=51536.534 max=52161.599
+SUMMARY nvme-rnd4K-lat     trials=3 used=2 median=0.466 ms min=0.462 max=0.470
+SUMMARY nvme-rnd4K-GB/s    trials=3 used=2 median=0.212 GB/s min=0.211 max=0.214

@@ -1,0 +1,1 @@
+List exactly three primary colors. Reply with only the three words separated by commas.
