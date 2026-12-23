@@ -26,6 +26,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     "topk_sram",
     "logits_minmax",
     "histogram_64",
+    "rope",
+    "kv_append",
+    "attn_decode",
 ];
 
 /// Binding of one `MTLBuffer` into a kernel argument slot.

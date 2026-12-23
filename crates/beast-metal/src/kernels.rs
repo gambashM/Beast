@@ -12,7 +12,15 @@ use crate::fp16::{bf16_bits_to_f32, f32_to_bf16_bits, fp16_to_f32};
 use crate::quant::{quantize_row_q8_0, quantize_row_q8_k, Q8KBlock, Q8_0Block, QuantType};
 
 fn upload(ctx: &MetalContext, bytes: &[u8]) -> Result<crate::ffi::Buffer, MetalError> {
-    ctx.make_buffer(bytes)
+    // Page-aligned staging: length rounded up to a 4096-byte page, bytes
+    // written at offset 0 (never newBufferWithBytesNoCopy on unaligned
+    // file offsets — see gguf_stage2::upload_page_aligned).
+    let len = bytes.len().div_ceil(4096) * 4096;
+    let buf = ctx.make_buffer_len(len)?;
+    if !bytes.is_empty() {
+        ctx.buffer_write(&buf, bytes, 0)?;
+    }
+    Ok(buf)
 }
 
 fn upload_f32(ctx: &MetalContext, v: &[f32]) -> Result<crate::ffi::Buffer, MetalError> {
@@ -470,4 +478,436 @@ pub fn histogram_64(
 /// Decode BF16 bit patterns (convenience for `gemm_bf16` test fixtures).
 pub fn bf16_decode(bits: &[u16]) -> Vec<f32> {
     bits.iter().map(|&b| bf16_bits_to_f32(b)).collect()
+}
+
+// ======================================================================
+// Arena-backed / resident-weight variants (Stage-2 decode hot path).
+//
+// Weights are uploaded once as `ResidentWeight`; activations live in a
+// pre-allocated `Arena` (rewound once per decode step). These dispatch
+// into existing buffers via `BufferBinding::at` and never allocate a
+// per-token MTLBuffer. Quantized-activation buffers are carved from the
+// arena (after the caller's scratch slices) and written with
+// `buffer_write` before dispatch.
+// ======================================================================
+
+use crate::arena::Arena;
+
+/// A weight matrix uploaded once and reused across decode steps.
+#[derive(Clone)]
+pub struct ResidentWeight {
+    pub buffer: crate::ffi::Buffer,
+    pub wt: QuantType,
+    pub n_rows: usize,
+    pub n_cols: usize,
+}
+
+impl ResidentWeight {
+    pub fn upload(
+        ctx: &MetalContext,
+        wt: QuantType,
+        bytes: &[u8],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<Self, MetalError> {
+        let be = wt.block_elems();
+        if !n_cols.is_multiple_of(be) || n_rows == 0 || n_cols == 0 {
+            return Err(MetalError::invalid("ResidentWeight: bad geometry"));
+        }
+        let row_bytes = n_cols / be * wt.block_bytes();
+        if bytes.len() != n_rows * row_bytes {
+            return Err(MetalError::bad_shape(
+                "ResidentWeight: bytes",
+                bytes.len(),
+                n_rows * row_bytes,
+            ));
+        }
+        Ok(Self {
+            buffer: upload(ctx, bytes)?,
+            wt,
+            n_rows,
+            n_cols,
+        })
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.n_cols / self.wt.block_elems() * self.wt.block_bytes()
+    }
+}
+
+fn arena_write_f32(
+    ctx: &MetalContext,
+    arena: &Arena,
+    slice: crate::arena::ArenaSlice,
+    v: &[f32],
+) -> Result<(), MetalError> {
+    ctx.buffer_write(arena.buffer(), &f32_bytes(v), slice.offset)
+}
+
+/// GEMM into arena/resident buffers: `y[y_off..] = W · x[x_off..]`,
+/// `m` rows of `n_cols`. Quantized activations are carved from `arena`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_resident(
+    ctx: &MetalContext,
+    w: &ResidentWeight,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    m: usize,
+    y: &crate::ffi::Buffer,
+    y_off: usize,
+    arena: &mut Arena,
+) -> Result<(), MetalError> {
+    if m == 0 {
+        return Err(MetalError::invalid("gemm_resident: m == 0"));
+    }
+    let (n_rows, n_cols) = (w.n_rows, w.n_cols);
+    let grid = round_up(m * n_rows, 128);
+    let params = &[m as u32, n_rows as u32, n_cols as u32];
+    match w.wt {
+        QuantType::F32 => {
+            ctx.dispatch_sync(
+                "gemm_f32",
+                &[
+                    BufferBinding::new(w.buffer.clone(), 0),
+                    BufferBinding::at(x.clone(), x_off, 1),
+                    BufferBinding::at(y.clone(), y_off, 2),
+                ],
+                params,
+                grid,
+                128,
+            )?;
+        }
+        QuantType::BF16 => {
+            // Activation must be bf16 bits; caller stores bf16-converted
+            // bytes in the arena slice. (Used by the GGUF indexer path;
+            // the synthetic runner uses F32 weights.)
+            ctx.dispatch_sync(
+                "gemm_bf16",
+                &[
+                    BufferBinding::new(w.buffer.clone(), 0),
+                    BufferBinding::at(x.clone(), x_off, 1),
+                    BufferBinding::at(y.clone(), y_off, 2),
+                ],
+                params,
+                grid,
+                128,
+            )?;
+        }
+        QuantType::Q8_0 | QuantType::Q5_K | QuantType::Q6_K => {
+            // Quantize from the host copy of x: the caller writes the f32
+            // activation into the arena and also keeps it in a host Vec;
+            // to avoid a second readback we require the caller to pass x
+            // bytes via arena scratch `x_host` — instead, this path reads
+            // the arena slice back (shared memory, cheap) and quantizes.
+            let mut x_bytes = vec![0u8; m * n_cols * 4];
+            ctx.buffer_read(x, &mut x_bytes, x_off)?;
+            let xv: Vec<f32> = x_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
+                .collect();
+            let (qs, d) = match w.wt {
+                QuantType::Q8_0 => {
+                    let n_blocks = n_cols / 32;
+                    let mut blocks = vec![Q8_0Block::default(); m * n_blocks];
+                    for mi in 0..m {
+                        quantize_row_q8_0(
+                            &xv[mi * n_cols..(mi + 1) * n_cols],
+                            &mut blocks[mi * n_blocks..(mi + 1) * n_blocks],
+                        )?;
+                    }
+                    let qs: Vec<u8> = blocks
+                        .iter()
+                        .flat_map(|b| b.qs.iter().map(|&q| q as u8))
+                        .collect();
+                    let d: Vec<f32> = blocks.iter().map(|b| fp16_to_f32(b.d)).collect();
+                    (qs, d)
+                }
+                _ => {
+                    let n_blocks = n_cols / 256;
+                    let mut blocks = vec![Q8KBlock::default(); m * n_blocks];
+                    for mi in 0..m {
+                        quantize_row_q8_k(
+                            &xv[mi * n_cols..(mi + 1) * n_cols],
+                            &mut blocks[mi * n_blocks..(mi + 1) * n_blocks],
+                        )?;
+                    }
+                    let qs: Vec<u8> = blocks
+                        .iter()
+                        .flat_map(|b| b.qs.iter().map(|&q| q as u8))
+                        .collect();
+                    let d: Vec<f32> = blocks.iter().map(|b| b.d).collect();
+                    (qs, d)
+                }
+            };
+            let qs_s = arena.alloc(qs.len(), 16)?;
+            ctx.buffer_write(arena.buffer(), &qs, qs_s.offset)?;
+            let d_s = arena.alloc(d.len() * 4, 16)?;
+            ctx.buffer_write(arena.buffer(), &f32_bytes(&d), d_s.offset)?;
+            let name = match w.wt {
+                QuantType::Q8_0 => "gemm_q8_0",
+                QuantType::Q5_K => "gemm_q5_k",
+                _ => "gemm_q6_k",
+            };
+            ctx.dispatch_sync(
+                name,
+                &[
+                    BufferBinding::new(w.buffer.clone(), 0),
+                    BufferBinding::at(arena.buffer().clone(), qs_s.offset, 1),
+                    BufferBinding::at(arena.buffer().clone(), d_s.offset, 2),
+                    BufferBinding::at(y.clone(), y_off, 3),
+                ],
+                params,
+                grid,
+                128,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_into(
+    ctx: &MetalContext,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    y: &crate::ffi::Buffer,
+    y_off: usize,
+    n: usize,
+    rows: usize,
+    eps: f32,
+) -> Result<(), MetalError> {
+    if n == 0 || rows == 0 {
+        return Err(MetalError::invalid("rmsnorm_into: zero dimension"));
+    }
+    ctx.dispatch_sync(
+        "rmsnorm",
+        &[
+            BufferBinding::at(x.clone(), x_off, 0),
+            BufferBinding::at(y.clone(), y_off, 1),
+        ],
+        &[n as u32, eps.to_bits(), rows as u32],
+        round_up(rows, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_weighted_into(
+    ctx: &MetalContext,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    w: &crate::ffi::Buffer,
+    w_off: usize,
+    y: &crate::ffi::Buffer,
+    y_off: usize,
+    n: usize,
+    rows: usize,
+    eps: f32,
+) -> Result<(), MetalError> {
+    if n == 0 || rows == 0 {
+        return Err(MetalError::invalid("rmsnorm_weighted_into: zero dimension"));
+    }
+    ctx.dispatch_sync(
+        "rmsnorm_weighted",
+        &[
+            BufferBinding::at(x.clone(), x_off, 0),
+            BufferBinding::at(w.clone(), w_off, 1),
+            BufferBinding::at(y.clone(), y_off, 2),
+        ],
+        &[n as u32, eps.to_bits(), rows as u32],
+        round_up(rows, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn swiglu_into(
+    ctx: &MetalContext,
+    gate: &crate::ffi::Buffer,
+    gate_off: usize,
+    up: &crate::ffi::Buffer,
+    up_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    len: usize,
+    limit: f32,
+) -> Result<(), MetalError> {
+    if len == 0 {
+        return Err(MetalError::invalid("swiglu_into: empty input"));
+    }
+    ctx.dispatch_sync(
+        "swiglu_clamp",
+        &[
+            BufferBinding::at(gate.clone(), gate_off, 0),
+            BufferBinding::at(up.clone(), up_off, 1),
+            BufferBinding::at(out.clone(), out_off, 2),
+        ],
+        &[len as u32, limit.to_bits()],
+        round_up(len, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hc_pre_into(
+    ctx: &MetalContext,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    weights: &crate::ffi::Buffer,
+    w_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_embd: usize,
+    hc: usize,
+    nt: usize,
+) -> Result<(), MetalError> {
+    ctx.dispatch_sync(
+        "hc_pre",
+        &[
+            BufferBinding::at(x.clone(), x_off, 0),
+            BufferBinding::at(weights.clone(), w_off, 1),
+            BufferBinding::at(out.clone(), out_off, 2),
+        ],
+        &[n_embd as u32, hc as u32, nt as u32],
+        round_up(n_embd * nt, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_into(
+    ctx: &MetalContext,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    residual: &crate::ffi::Buffer,
+    r_off: usize,
+    post: &crate::ffi::Buffer,
+    p_off: usize,
+    comb: &crate::ffi::Buffer,
+    c_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_embd: usize,
+    hc: usize,
+    nt: usize,
+) -> Result<(), MetalError> {
+    ctx.dispatch_sync(
+        "hc_post",
+        &[
+            BufferBinding::at(x.clone(), x_off, 0),
+            BufferBinding::at(residual.clone(), r_off, 1),
+            BufferBinding::at(post.clone(), p_off, 2),
+            BufferBinding::at(comb.clone(), c_off, 3),
+            BufferBinding::at(out.clone(), out_off, 4),
+        ],
+        &[n_embd as u32, hc as u32, nt as u32],
+        round_up(hc * n_embd * nt, 128),
+        128,
+    )
+}
+
+/// RoPE in place over `n_rows` rows of `row_len` floats in one buffer.
+/// `invert` applies ROPE_BACK.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_into(
+    ctx: &MetalContext,
+    rows: &crate::ffi::Buffer,
+    rows_off: usize,
+    row_len: usize,
+    n_rows: usize,
+    offset: usize,
+    n_dims: usize,
+    cache: &[f32],
+    invert: bool,
+    arena: &mut Arena,
+) -> Result<(), MetalError> {
+    if n_dims == 0 || !n_dims.is_multiple_of(2) || offset + n_dims > row_len {
+        return Err(MetalError::invalid("rope_into: bad dims"));
+    }
+    let cache_s = arena.alloc(cache.len() * 4, 16)?;
+    arena_write_f32(ctx, arena, cache_s, cache)?;
+    ctx.dispatch_sync(
+        "rope",
+        &[
+            BufferBinding::at(rows.clone(), rows_off, 0),
+            BufferBinding::at(arena.buffer().clone(), cache_s.offset, 1),
+        ],
+        &[
+            n_rows as u32,
+            row_len as u32,
+            offset as u32,
+            n_dims as u32,
+            invert as u32,
+        ],
+        round_up(n_rows * (n_dims / 2), 128),
+        128,
+    )
+}
+
+/// Append one kv row (from `src` slice) into `kv` at `pos`.
+pub fn kv_append(
+    ctx: &MetalContext,
+    src: &crate::ffi::Buffer,
+    src_off: usize,
+    kv: &crate::ffi::Buffer,
+    kv_off: usize,
+    pos: usize,
+    head_dim: usize,
+) -> Result<(), MetalError> {
+    ctx.dispatch_sync(
+        "kv_append",
+        &[
+            BufferBinding::at(src.clone(), src_off, 0),
+            BufferBinding::at(kv.clone(), kv_off, 1),
+        ],
+        &[pos as u32, head_dim as u32],
+        round_up(head_dim, 128),
+        128,
+    )
+}
+
+/// Window attention decode for one token: one thread per head over the
+/// preallocated KV cache (`n_keys == pos+1`, K == V).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode(
+    ctx: &MetalContext,
+    q: &crate::ffi::Buffer,
+    q_off: usize,
+    kv: &crate::ffi::Buffer,
+    kv_off: usize,
+    sinks: &crate::ffi::Buffer,
+    sinks_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_head: usize,
+    head_dim: usize,
+    n_keys: usize,
+    n_swa: usize,
+    kq_scale: f32,
+) -> Result<(), MetalError> {
+    if n_keys == 0 || n_keys > 1024 {
+        return Err(MetalError::invalid(
+            "attn_decode: n_keys out of range (1..=1024)",
+        ));
+    }
+    ctx.dispatch_sync(
+        "attn_decode",
+        &[
+            BufferBinding::at(q.clone(), q_off, 0),
+            BufferBinding::at(kv.clone(), kv_off, 1),
+            BufferBinding::at(sinks.clone(), sinks_off, 2),
+            BufferBinding::at(out.clone(), out_off, 3),
+        ],
+        &[
+            n_head as u32,
+            head_dim as u32,
+            n_keys as u32,
+            n_swa as u32,
+            kq_scale.to_bits(),
+        ],
+        round_up(n_head, 128),
+        128,
+    )
 }

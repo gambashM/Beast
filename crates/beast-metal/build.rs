@@ -1,8 +1,9 @@
 //! Build-time Metal shader compilation.
 //!
 //! On macOS, compiles `shaders/kernels.metal` with
-//! `xcrun -sdk macosx metal -std=metal3.2 -mmacos-version-min=14.0`
-//! into `OUT_DIR/beast.metallib` (AOT, loaded at runtime with
+//! `xcrun -sdk macosx metal -std=metal3.2 -mmacos-version-min=14.0
+//! -fmetal-math-mode=safe` into `OUT_DIR/beast.metallib` (AOT, loaded at
+//! runtime with
 //! `newLibraryWithData` — no JIT on the first-token path).
 //!
 //! Note: `-target arm64-apple-macos14.0` crashes the Metal frontend on
@@ -47,6 +48,11 @@ fn main() {
                 "metal",
                 "-std=metal3.2",
                 "-mmacos-version-min=14.0",
+                // Strictest mode supported by this metalfe (32023.921):
+                // preserves NaN/Inf/exp(-inf) semantics across stacked
+                // layers. `relaxed` and the default also compile, but
+                // `safe` passes the full parity suite (verified).
+                "-fmetal-math-mode=safe",
                 "-c",
                 src.to_str().expect("shader path is utf8"),
                 "-o",

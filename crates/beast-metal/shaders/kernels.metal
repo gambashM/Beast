@@ -445,3 +445,75 @@ kernel void histogram_64(const device float *values [[buffer(0)]], device uint *
     }
   }
 }
+
+// params: [n_rows, row_len, offset, n_dims, invert]. One thread per
+// (row, pair); rotates consecutive pairs (offset+2j, offset+2j+1) by the
+// interleaved cos/sin cache. `invert` applies ROPE_BACK (sin negated).
+// Plain regime only (see src/rope.rs).
+kernel void rope(device float *row [[buffer(0)]], const device float *cache [[buffer(1)]],
+                 const device uint *params [[buffer(2)]],
+                 const uint tid [[thread_position_in_grid]]) {
+  const uint n_pairs = params[3] / 2;
+  if (tid >= params[0] * n_pairs) return;
+  const uint r = tid / n_pairs;
+  const uint j = tid % n_pairs;
+  const uint i0 = params[2] + 2 * j;
+  const float c = cache[2 * j];
+  float s = cache[2 * j + 1];
+  if (params[4] != 0) s = -s;
+  const float x0 = row[r * params[1] + i0];
+  const float x1 = row[r * params[1] + i0 + 1];
+  row[r * params[1] + i0] = x0 * c - x1 * s;
+  row[r * params[1] + i0 + 1] = x0 * s + x1 * c;
+}
+
+// params: [pos, head_dim]. Copies one kv row from src into kv[pos].
+kernel void kv_append(const device float *src [[buffer(0)]], device float *kv [[buffer(1)]],
+                      const device uint *params [[buffer(2)]],
+                      const uint d [[thread_position_in_grid]]) {
+  if (d >= params[1]) return;
+  kv[params[0] * params[1] + d] = src[d];
+}
+
+// params: [n_head, head_dim, n_keys, n_swa, kq_scale_bits]. One thread per
+// head; K == V (MLA window row). Softmax mirrors ops::softmax_row_sinks
+// exactly: wp = x*scale + mask (masked u: -inf), M = max(max wp, sink),
+// p = exp(wp-M) / (sum + exp(sink-M)), accumulate u ascending.
+// Mask: u > pos is impossible (n_keys == pos+1); mask iff (pos-u) >= n_swa.
+kernel void attn_decode(const device float *q [[buffer(0)]], const device float *kv [[buffer(1)]],
+                        const device float *sinks [[buffer(2)]], device float *out [[buffer(3)]],
+                        const device uint *params [[buffer(4)]],
+                        const uint h [[thread_position_in_grid]]) {
+  const uint n_head = params[0];
+  const uint hd = params[1];
+  const uint n_keys = params[2];
+  const uint n_swa = params[3];
+  const float scale = uint_bits_to_float(params[4]);
+  if (h >= n_head) return;
+  const uint pos = n_keys - 1;
+  float scores[1024];
+  if (n_keys > 1024) return; // host caps max_seq; decode uses n_keys <= max_seq
+  for (uint u = 0; u < n_keys; ++u) {
+    float d = 0.0f;
+    for (uint a = 0; a < hd; ++a) d += kv[u * hd + a] * q[h * hd + a];
+    float wp = d * scale;
+    if (pos - u >= n_swa) wp = -INFINITY;
+    scores[u] = wp;
+  }
+  float m = scores[0];
+  for (uint u = 1; u < n_keys; ++u) m = max(m, scores[u]);
+  const float sink = sinks[h];
+  m = max(m, sink);
+  float sum = 0.0f;
+  for (uint u = 0; u < n_keys; ++u) {
+    scores[u] = exp(scores[u] - m);
+    sum += scores[u];
+  }
+  sum += exp(sink - m);
+  const float inv = 1.0f / sum;
+  for (uint d = 0; d < hd; ++d) out[h * hd + d] = 0.0f;
+  for (uint u = 0; u < n_keys; ++u) {
+    const float p = scores[u] * inv;
+    for (uint d = 0; d < hd; ++d) out[h * hd + d] += p * kv[u * hd + d];
+  }
+}

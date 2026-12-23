@@ -17,10 +17,12 @@
 
 pub mod error;
 pub mod fp16;
+pub mod gguf_stage2;
 pub mod hc;
 pub mod ops;
 pub mod parity;
 pub mod quant;
+pub mod rope;
 pub mod transport;
 
 #[cfg(target_os = "macos")]
@@ -31,6 +33,8 @@ pub mod context;
 pub mod ffi;
 #[cfg(target_os = "macos")]
 pub mod kernels;
+#[cfg(target_os = "macos")]
+pub mod stage2;
 #[cfg(target_os = "macos")]
 pub mod warmup;
 
