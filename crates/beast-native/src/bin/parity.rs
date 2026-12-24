@@ -99,6 +99,10 @@ enum Cmd {
         /// default on 2026-12-22). Env mirror: BEAST_NATIVE_FAST_KERNELS.
         #[arg(long)]
         fast_kernels: bool,
+        /// N3-2 Step 3: routed-expert slab capacity in GiB (default 32;
+        /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
+        #[arg(long)]
+        slab_gb: Option<usize>,
         /// Cross-check the tensor table against live shard headers.
         #[arg(long)]
         validate: bool,
@@ -149,6 +153,10 @@ enum Cmd {
         /// default on 2026-12-22). Env mirror: BEAST_NATIVE_FAST_KERNELS.
         #[arg(long)]
         fast_kernels: bool,
+        /// N3-2 Step 3: routed-expert slab capacity in GiB (default 32;
+        /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
+        #[arg(long)]
+        slab_gb: Option<usize>,
         #[arg(long)]
         validate: bool,
     },
@@ -166,6 +174,7 @@ fn main() {
             max_tokens,
             gpu_dense_layers,
             fast_kernels,
+            slab_gb,
             validate,
         } => {
             if fast_kernels {
@@ -179,6 +188,7 @@ fn main() {
                 node,
                 max_tokens,
                 gpu_dense_layers,
+                slab_gb,
                 validate,
             )
         }
@@ -195,6 +205,7 @@ fn main() {
             node,
             gpu_dense_layers,
             fast_kernels,
+            slab_gb,
             validate,
         } => {
             if fast_kernels {
@@ -212,6 +223,7 @@ fn main() {
                 table.as_deref(),
                 node,
                 gpu_dense_layers,
+                slab_gb,
                 validate,
             )
         }
@@ -352,6 +364,36 @@ fn attach_gpu(eng: &mut Engine, force_layers: Option<usize>) {
     }
 }
 
+/// N3-2 Step 3: attach the routed-expert slab (failure degrades to the
+/// Direct I/O batch path — never fail a run on slab construction).
+fn attach_slab(eng: &mut Engine, slab_gb: Option<usize>) {
+    if let Err(e) = eng.attach_slab(slab_gb) {
+        eprintln!("slab: attach failed ({e}) — Direct I/O batch expert path");
+    }
+}
+
+/// End-of-run slab telemetry (hits/misses/promotions/evictions/hit_rate/
+/// occupancy), when a slab was attached.
+fn dump_slab_stats(eng: &Engine) {
+    if let Some(s) = eng.slab_stats() {
+        eprintln!(
+            "slab-stats: hits={} misses={} loads={} prefetch_loads={} promotions={} evictions={} bytes_loaded={} hit_rate={:.4} resident_entries={} resident_bytes={} allocated_bytes={} capacity_bytes={}",
+            s.hits,
+            s.misses,
+            s.loads,
+            s.prefetch_loads,
+            s.promotions,
+            s.evictions,
+            s.bytes_loaded,
+            eng.slab.as_ref().map(|st| st.slab.hit_rate()).unwrap_or(0.0),
+            s.resident_entries,
+            s.resident_bytes,
+            s.allocated_bytes,
+            eng.slab.as_ref().map(|st| st.slab.capacity_bytes()).unwrap_or(0),
+        );
+    }
+}
+
 /// Dump the CUDA phase counters + engine ms/forward split (BEAST_NATIVE_GPU_STATS).
 fn dump_gpu_stats() {
     if std::env::var_os("BEAST_NATIVE_GPU_STATS").is_none() {
@@ -392,6 +434,7 @@ fn replay1(
     node: Option<String>,
     max_tokens: Option<usize>,
     gpu_dense_layers: Option<usize>,
+    slab_gb: Option<usize>,
     validate: bool,
 ) -> i32 {
     let dir = model_dir(md);
@@ -455,6 +498,7 @@ fn replay1(
         Err(e) => return report_err(&e),
     };
     attach_gpu(&mut eng, gpu_dense_layers);
+    attach_slab(&mut eng, slab_gb);
     let mut backend = match build_backend(md, table) {
         Ok(b) => b,
         Err(e) => return report_err(&e),
@@ -470,6 +514,7 @@ fn replay1(
     // timing check (ENGINE-DESIGN.md §6.2): wall time of the prefill pass
     eprintln!("replay1: prefill wall {:.1}s", t0.elapsed().as_secs_f64());
     dump_gpu_stats();
+    dump_slab_stats(&eng);
 
     let cap = diag_from_logits(&node, &tokens, &logits, hp.eos_id, DIAG_TOPK_K);
     let json = serde_json::to_string_pretty(&cap.to_json()).expect("serialize diag");
@@ -495,6 +540,7 @@ fn replay2(
     table: Option<&Path>,
     node: Option<String>,
     gpu_dense_layers: Option<usize>,
+    slab_gb: Option<usize>,
     validate: bool,
 ) -> i32 {
     let dir = model_dir(md);
@@ -528,6 +574,7 @@ fn replay2(
         Err(e) => return report_err(&e),
     };
     attach_gpu(&mut eng, gpu_dense_layers);
+    attach_slab(&mut eng, slab_gb);
     let tok = match eng.tokenizer() {
         Ok(t) => t,
         Err(e) => return report_err(&e),
@@ -664,6 +711,18 @@ fn replay2(
             d(ph0.hc_ns, ph1.hc_ns),
             d(ph0.head_ns, ph1.head_ns),
         );
+        // N3-2 three-way split: routed (above) / spilled CPU dense /
+        // GPU dense (residual of total after routed + CPU dense + non-dense
+        // host phases attn/hc/head/ffn-overhead approx — reported as
+        // total - routed - dense_cpu for the dense budget split).
+        eprintln!(
+            "replay2: steps dense-split ms/tok: routed {:.1} | cpu_dense {:.1} | gpu_dense_residual {:.1}",
+            d(ph0.ffn_routed_ns, ph1.ffn_routed_ns),
+            d(ph0.dense_cpu_ns, ph1.dense_cpu_ns),
+            d(ph0.total_ns, ph1.total_ns)
+                - d(ph0.ffn_routed_ns, ph1.ffn_routed_ns)
+                - d(ph0.dense_cpu_ns, ph1.dense_cpu_ns),
+        );
         // S3-c: per-step CUDA-side counters (the sync-elimination evidence).
         let c = |a: u64, b: u64| b.saturating_sub(a);
         eprintln!(
@@ -691,6 +750,7 @@ fn replay2(
         return 2;
     }
     dump_gpu_stats();
+    dump_slab_stats(&eng);
 
     let json = serde_json::to_string_pretty(&cap.to_json()).expect("serialize diag");
     match write_out(out, &json) {

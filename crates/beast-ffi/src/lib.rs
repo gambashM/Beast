@@ -40,6 +40,18 @@ pub use stub_impl::{alignment, available, DirectIoFile};
 mod kernels;
 pub use kernels::{expert_gemv, expert_mgemm, have_avx512, KernelFmt};
 
+// N3-2 Step 1: the Zen 4 AVX-512 VNNI/VBMI Q8_K-activation routed-expert pack
+// (native/kernels-cpu/bn_q8k.c) — BIT-EXACT vs quant/matmul.rs. STANDALONE
+// GATE PACK: nothing in the engine calls it yet (wiring is the E2E phase
+// after N3-2 Steps 1-3). Self-degrading + INDEPENDENT of the other libs:
+// `have_q8k_vbmi_vnni()`/`expert_gemv_q8k` fall back to honest
+// Unsupported/false when the lib was not built (cfg not set) or the CPU
+// lacks VBMI+VNNI (a STRICTER probe than have_avx512).
+mod kernels_q8k;
+pub use kernels_q8k::{
+    dense_gemv_q8_0, dense_gemv_q8k_act, expert_gemv_q8k, have_q8k_vbmi_vnni, pin_q8k_worker,
+};
+
 // N2-2 Step 1: the RTX 2070 sm_75 dense quant-GEMV pack (native/cuda-sm75).
 // Self-degrading + INDEPENDENT of the io/cpu libs: `have_device()`/`gemv` fall
 // back to honest Unsupported/false when the CUDA lib was not built (no pinned

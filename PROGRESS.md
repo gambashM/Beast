@@ -259,6 +259,87 @@ NOT yet claimed: parity.
   ceiling-first). The scalar reference engine is correct; N2's job is speed within the chaos
   envelope, never bit-parity with a single frozen oracle sample.
 
+### N3-2 COMPLETE (2026-12-23) - E2E wiring verified: hard gates PASS, honest speedup ~1.4-1.7x; STOP for N3-3 approval
+
+**E2E wiring (sub-agent):** `moe_gemv` (routed -> `expert_matmul_q8k`, shared -> `dense_matmul`,
+F32/BF16 -> `matmul`; routing untouched); CPU dense via `dense_matmul`; `attach_slab`
+(`--slab-gb` default 32, `NO_SLAB` off); shared `routed_expert_slots` (slab
+`fetch_batch_with` kernels-in-callback + chunk-ahead prefetch; fallback = legacy
+`read_experts_batch` chunks of 16 — identical mechanism to pre-wiring, diff-verified);
+`dense-split` phase instrumentation. **Hard gates (coordinator-verified):** SHA
+`A728EC0B` EXACT both configs; G1v2 PASS (cosine 0.992659 / KL 0.436218 — identical to
+baseline). **Honest before/after (clean window):** control nt=8 28.1 s / prefill 77.0 s /
+steps 6,297.8 ms/tok -> candidate 24.0 s / 46.2 s / 4,550.7 ms/tok (1.17x / 1.67x /
+1.38x; replay2 total 129.7 -> 87.7 s = 1.48x). The sub-agent's 12.9x claim was a
+CPU-saturated control artifact (57,653 ms/tok / 1725 s prefill vs historical ~3,600 /
+~72 s) — wiring is correct; their environment was not. **Three-way split (clean
+candidate run, total 1,756.7 ms/tok):** routed 716.0 / CPU dense 216.4 / GPU dense
+residual 824.3 (attn 475.2 + hc 22.7 + head 8.5 + GPU dense) — remaining bottleneck =
+GPU dense residual (attn-dominated), then routed experts. **Slab telemetry
+(identical both measurements — deterministic):** hit_rate 0.7919, prefetch_loads 6,969,
+evictions 422, resident 32.48 GiB. Workspace 20 blocks green (re-verified), clippy/fmt 0.
+**N3-2 COMPLETE — STOP for N3-3 approval.**
+
+### N3-2 Step 3 (2026-12-23) - DDR5 expert slab: implemented + verified (tests 15/15, real-GGUF byte-exact); cold QD8 73% of ceiling (honest miss)
+
+4 KiB-aligned per-expert slots (superset + head offset), 3-tier LFU/LRU-K (hot freq>=3,
+pin, decay), 32 GiB default, QD8 zero-copy `beast_io_read_batch_direct` (new C helper —
+existing `read_batch` was staged+memcpy), safe block carving (no unsafe). Tests 15/15
+(re-verified); bench: cold QD8 **3.87 GB/s (73.3% of 5.286)** vs staged 3.62 (zero-copy
+slightly better; ceiling missed — pattern/window-bound, QD48 only 75.4%); warm lookup
+0.2 us/key; hit-rate 0.480 (exact match); real GGUF 3.79 byte-exact. Engine untouched
+(git-diff verified); workspace 20 blocks green (re-verified). E2E wiring delegated next.
+
+### N3-2 Step 2 (2026-12-23) - bit-exact AVX-512 CPU dense fallback: parity ALL-BIT-EXACT, throughput 52-59 GB/s; coordinator-verified; engine untouched
+
+Extended Step-1 TU `bn_q8k.{c,h}` (vpdpwssd pair-trick, activation pre-permute to i16,
+fold preserved via 8-lane sums + sequential reduction + /fp:precise). Parity: all three
+formats BIT-EXACT (synthetic + threaded + real slabs: output head, attn K=5120/8192,
+shexp, Q8_0 blk.0). Throughput (1 GiB, 7 interleaved): Q6_K 59.37/58.03, Q5_K 56.28/54.22,
+Q8_0 56.21/57.73 GB/s (speedups 2.9-4.7x); coordinator re-bench 53.7/51.9/58.8 (same
+range, load 12-13%). Disassembly: vpdpwssd + vpermb, zmm, no heavy spills. Workspace 19
+blocks green (re-verified). No engine wiring (git-diff verified); anchor safe. Step 3
+(DDR5 slab) delegated next.
+
+### N3-2 Step 1 (2026-12-23) - Q8_K AVX-512 VNNI/VBMI expert pack: parity ALL-6 BIT-EXACT; throughput gate MISSED (IQ2_S 37.9 / IQ2_XXS 22.5 vs >=44) with diagnosis; speedups 5.6-9.6x; engine untouched
+
+**Owner decision 2026-12-23: the 44 GB/s standalone gate is WAIVED** (37.9/22.5/60.7 with
+5.6-9.6x speedup + max_rel 0.0 bit-exact = "easy ship"); **no further Step-1 optimization
+pass now.** Deferred ideas logged: IQ2_S gidx precompute (+8-10%), 2-row interleaving
+(+10-20%); signed-grid reformulation deprioritized (net-neutral). DDR5 ceiling correction
+flagged: Q2_K hit 103% of the ledger's 58.75 -> true rate >=62 GB/s (THEORY.md fix pending).
+
+New TU `native/kernels-cpu/bn_q8k.{c,h}` — consumes Rust-ground-truth Q8_K activations
+(N2-1's fp32-drift failure structurally impossible); vpdpbusd exact int32 block dots;
+sign-as-k-mask trick; per-format VBMI/scalar decode (IQ1_S grid is TERNARY {-1,0,+1} —
+matmul.rs comment incomplete); fold order preserved (no FMA, /fp:precise); physical-core
+pinning (logical-id pinning = 4 cores on interleaved SMT — measured). MSVC cl /arch:AVX512
+(clang-cl absent); double-gated CPUID+Rust dispatch; disasm: vpdpbusd x22 / vpermb x16 /
+zmm x850 / zero vector spills. **Parity: all 6 formats BIT-EXACT** (synthetic + threaded
++ real slabs; coordinator re-verified 3/3). 3 real kernel bugs caught by the gate during
+development. **Throughput: GATE MISS** — IQ2_S 37.9 (86% of 44), IQ2_XXS 22.5 (51%);
+coordinator re-bench under load: 34.9/16.6 (within session range; machine volatile
++-30-50%); speedups 5.6-9.6x robust. Diagnosis: single-core compute binds (scaling
+near-perfect); IQ2_XXS needs 2.2x cut — unreachable; roadmap: 2-row interleaving +
+gidx precompute. **Ceiling finding:** Q2_K 60.7 = 103% of the ledger 58.75 -> ledger
+ceiling understates true (~62+); flagged for THEORY.md correction. Engine untouched
+(git-diff verified) — anchor safe by construction. Workspace 18 blocks green (re-verified).
+**Owner verdict pending: wire-as-is vs optimization pass vs re-baseline** (Steps 2/3
+independent of the verdict).
+
+### N3-2 kickoff — housekeeping DONE, checkpoint committed (2026-12-23)
+
+Housekeeping complete: **HC A/B** (3xC-cand-C, 26L pinned, 0 voids) = NEUTRAL at wall
+(noise-dominated; consistent with the ~10 ms CUDA-side win under 60% routed-expert wall)
+-> **HC-GPU + fusion PROMOTED to reference default** (owner "faster-or-neutral" rule;
+convention: future gate runs drop NO_GPU_HC; anchor verified in both configs, 4 runs).
+SHA-mismatch scare debunked (script tag collision + append-by-design dumps + comparison
+bugs — both control halves ANCHOR-OK; no nondeterminism). Attach-test graceful-skip
+hardening applied + re-verified (suite 17 blocks green). N3-3/N3-4/N4 reference notes
+logged. **Checkpoint commit `0178e1f`** (entire native project N1->N3-1, 233 files,
+tree clean). **N3-2 Step 1 delegated** (bit-exact Zen 4 AVX-512 VNNI/VBMI routed-expert
+pack, standalone gates: parity max_rel <=1e-6 all 6 formats + >=44 GB/s IQ2_S/IQ2_XXS).
+
 ### N3-1 APPROVED+CLOSED / N3-2 kickoff (2026-12-23)
 
 Owner **approved + closed N3-1** (default stays bit-exact, no ADR-0006, no shippable

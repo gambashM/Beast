@@ -103,7 +103,7 @@
 //! slices — the forward owns file I/O and passes bytes in.
 
 use crate::ops::{rms_norm_row, sigmoid};
-use crate::quant::{dequantize_row, matmul, MatmulError, QuantError, QuantType};
+use crate::quant::{dense_matmul, dequantize_row, MatmulError, QuantError, QuantType};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngramError {
@@ -215,14 +215,17 @@ pub fn engram_inject(
     // to the single graph-level mul_mat.
     let mut kv = vec![0.0f32; n_kv * nt];
     for t in 0..nt {
-        matmul(
-            kv_wt,
-            kv_bytes,
-            n_kv,
-            rows_dim,
-            &rows[t * rows_dim..(t + 1) * rows_dim],
-            &mut kv[t * n_kv..(t + 1) * n_kv],
-        )?;
+        // N3-2 Step 2: spilled CPU dense (engram_kv is Q6_K).
+        crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+            dense_matmul(
+                kv_wt,
+                kv_bytes,
+                n_kv,
+                rows_dim,
+                &rows[t * rows_dim..(t + 1) * rows_dim],
+                &mut kv[t * n_kv..(t + 1) * n_kv],
+            )
+        })?;
     }
 
     // deepseek41.cpp:561-562:

@@ -72,7 +72,7 @@ use crate::ops::rmsnorm::{mul_weight_row, rms_norm_row};
 use crate::ops::rope::{rope_apply, rope_apply_back, RopeRegime};
 use crate::ops::softmax::softmax_row_sinks;
 use crate::ops::topk::top_k_indices;
-use crate::quant::{f32_to_fp16, fp16_to_f32, matmul, MatmulError, QuantType};
+use crate::quant::{dense_matmul, f32_to_fp16, fp16_to_f32, MatmulError, QuantType};
 
 /// Attention-layer errors.
 #[derive(Debug, Error)]
@@ -400,7 +400,12 @@ impl QuantMat {
                 self.bytes.len()
             ))
         })?;
-        matmul(self.ty, slice, nrows, self.n_cols, x, y)?;
+        // N3-2 Step 2: spilled CPU dense -> AVX-512 dense_matmul for
+        // Q6_K/Q5_K/Q8_0 (bit-exact vs matmul; env/feature fallback inside);
+        // GPU-resident branch above is untouched.
+        crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+            dense_matmul(self.ty, slice, nrows, self.n_cols, x, y)
+        })?;
         Ok(())
     }
 }
