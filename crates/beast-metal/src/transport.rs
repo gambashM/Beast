@@ -12,7 +12,8 @@
 //!   0  magic      u32  b'BMT1'
 //!   4  version    u16  = 1
 //!   6  msg_type   u8   1 = Stage1ToStage2, 2 = Stage2ToStage1
-//!   7  flags      u8   bit0 FULL_LOGITS_DEBUG, bit1 HC_RESIDUAL_PRESENT
+//!   7  flags      u8   bit0 FULL_LOGITS_DEBUG, bit1 HC_RESIDUAL_PRESENT,
+//!                    bit2 HCA_STATE_PRESENT (request only)
 //!   8  payload_len u32 (bytes, excluding header and trailing CRC)
 //!   12 m          u32  rows (tokens)
 //!   16 n          u32  hidden dim (request: 5120) / vocab (response)
@@ -28,7 +29,14 @@
 //!   52 t_serialize_us u64 (response: serialize time; request: 0)
 //! payload (payload_len bytes):
 //!   request:  hidden [m, n] in `dtype`, then (if HC flag)
-//!             hc_residual [m, hc_count * n] in `dtype`
+//!             hc_residual [m, hc_count * n] in `dtype`, then (if HCA flag)
+//!             HCA state: u32 n_comp, u32 comp_dim, u32 n_topk, u32 n_cand,
+//!             comp_rows [n_comp, comp_dim] in `dtype` (layer-20 compressed
+//!             KV + indexer tail, f16-rounded by Stage-1), topk32 [n_topk]
+//!             u32 (layer-32 indexer selections for L33-35), cand [n_cand]
+//!             u32 (layer-20 candidate block ids for the L36 indexer mask).
+//!             Stage-2 appends comp_rows into its HCA cache (ratio 1:
+//!             one row per token) and resets that cache at position 0.
 //!   response: selected_token u32, then ids [k] u32, logits [k] f32,
 //!             logprobs [k] f32, then (if FULL_LOGITS_DEBUG)
 //!             full_logits [n] f32
@@ -51,6 +59,15 @@ pub const MSG_STAGE1_TO_STAGE2: u8 = 1;
 pub const MSG_STAGE2_TO_STAGE1: u8 = 2;
 pub const FLAG_FULL_LOGITS_DEBUG: u8 = 1 << 0;
 pub const FLAG_HC_RESIDUAL_PRESENT: u8 = 1 << 1;
+pub const FLAG_HCA_STATE_PRESENT: u8 = 1 << 2;
+
+/// Real-model HCA constants (docs/native/DEEPSEEK41-SPEC.md): compressed
+/// rows are `[512 latent | 128 indexer]` and the indexer selects at most
+/// 512 rows. The wire format itself carries `comp_dim` explicitly, so
+/// synthetic configs with smaller dimensions use the same framing.
+pub const HCA_COMP_DIM_REAL: usize = 640;
+pub const HCA_TOPK_MAX: usize = 512;
+pub const HCA_CAND_BLOCK_SIZE: usize = 8;
 
 pub const DTYPE_F32: u8 = 0;
 pub const DTYPE_FP16: u8 = 1;
@@ -250,14 +267,68 @@ impl Header {
     }
 }
 
+/// Layer-20 HCA state carried by a request (see module docs).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HcaState {
+    /// Incoming compressed rows, row-major `[n_comp, comp_dim]`.
+    pub comp_rows: Vec<f32>,
+    /// Row width (latent head_dim + indexer tail; 640 for the real model).
+    pub comp_dim: usize,
+    /// Layer-32 indexer selections for L33-35 (`topk32`).
+    pub topk32: Vec<u32>,
+    /// Layer-20 candidate block ids for the L36 indexer mask.
+    pub cand: Vec<u32>,
+}
+
+impl HcaState {
+    pub fn n_comp(&self) -> usize {
+        self.comp_rows.len().checked_div(self.comp_dim).unwrap_or(0)
+    }
+    /// Bytes this state adds to a request payload at `dtype`.
+    pub fn wire_bytes(&self, dtype: Dtype) -> usize {
+        16 + self.comp_rows.len() * dtype.bytes_per_elem()
+            + (self.topk32.len() + self.cand.len()) * 4
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // wire header fields stay explicit
-/// Encode a Stage1->Stage2 request into `buf`. Returns bytes written
-/// (header + payload + CRC). `hidden` is [m, n]; `hc_residual`, if
-/// present, is [m, hc_count * n]. Zero allocation: caller owns `buf`.
 pub fn encode_request_into(
     buf: &mut [u8],
     hidden: &[f32],
     hc_residual: Option<&[f32]>,
+    m: u32,
+    n: u32,
+    hc_count: u8,
+    seq_id: u32,
+    position: u32,
+    dtype: Dtype,
+    t_encode_us: u64,
+) -> Result<usize, MetalError> {
+    encode_request_with_hca(
+        buf,
+        hidden,
+        hc_residual,
+        None,
+        m,
+        n,
+        hc_count,
+        seq_id,
+        position,
+        dtype,
+        t_encode_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // wire header fields stay explicit
+/// Encode a Stage1->Stage2 request into `buf`. Returns bytes written
+/// (header + payload + CRC). `hidden` is [m, n]; `hc_residual`, if
+/// present, is [m, hc_count * n]; `hca`, if present, is the Layer-20
+/// state described in the module docs. Zero allocation: caller owns `buf`.
+pub fn encode_request_with_hca(
+    buf: &mut [u8],
+    hidden: &[f32],
+    hc_residual: Option<&[f32]>,
+    hca: Option<&HcaState>,
     m: u32,
     n: u32,
     hc_count: u8,
@@ -284,13 +355,24 @@ pub fn encode_request_into(
             Ok(want)
         })
         .transpose()?;
-    let flags = if hc_residual.is_some() {
-        FLAG_HC_RESIDUAL_PRESENT
-    } else {
-        0
-    };
-    let payload_len =
-        hidden.len() * dtype.bytes_per_elem() + want_hc.unwrap_or(0) * dtype.bytes_per_elem();
+    if let Some(h) = hca {
+        if h.comp_dim == 0 || !h.comp_rows.len().is_multiple_of(h.comp_dim) {
+            return Err(MetalError::invalid("HCA state: bad comp_rows/comp_dim"));
+        }
+        if h.topk32.len() > HCA_TOPK_MAX {
+            return Err(MetalError::invalid("HCA state: topk32 too long"));
+        }
+    }
+    let mut flags = 0u8;
+    if hc_residual.is_some() {
+        flags |= FLAG_HC_RESIDUAL_PRESENT;
+    }
+    if hca.is_some() {
+        flags |= FLAG_HCA_STATE_PRESENT;
+    }
+    let payload_len = hidden.len() * dtype.bytes_per_elem()
+        + want_hc.unwrap_or(0) * dtype.bytes_per_elem()
+        + hca.map(|h| h.wire_bytes(dtype)).unwrap_or(0);
     let total = HEADER_LEN + payload_len + 4;
     if buf.len() < total {
         return Err(MetalError::bad_shape("encode buffer", buf.len(), total));
@@ -323,6 +405,25 @@ pub fn encode_request_into(
             off += dtype.bytes_per_elem();
         }
     }
+    if let Some(h) = hca {
+        put_u32(buf, off, h.n_comp() as u32);
+        put_u32(buf, off + 4, h.comp_dim as u32);
+        put_u32(buf, off + 8, h.topk32.len() as u32);
+        put_u32(buf, off + 12, h.cand.len() as u32);
+        off += 16;
+        for &v in &h.comp_rows {
+            write_elem(buf, off, dtype, v);
+            off += dtype.bytes_per_elem();
+        }
+        for &id in &h.topk32 {
+            put_u32(buf, off, id);
+            off += 4;
+        }
+        for &id in &h.cand {
+            put_u32(buf, off, id);
+            off += 4;
+        }
+    }
     put_u32(buf, off, crc32(&buf[HEADER_LEN..off]));
     Ok(off + 4)
 }
@@ -330,10 +431,20 @@ pub fn encode_request_into(
 /// Decode a Stage1->Stage2 request from `frame` (header + payload + CRC)
 /// into caller-owned slices. `hidden_out` must be [m, n]; `hc_out`, if
 /// `Some`, must be [m, hc_count * n]. Verifies magic/version/CRC.
+/// Rejects HCA-flagged frames — use `decode_request_with_hca` for those.
 pub fn decode_request_into(
     frame: &[u8],
     hidden_out: &mut [f32],
     hc_out: Option<&mut [f32]>,
+) -> Result<Header, MetalError> {
+    decode_request_with_hca(frame, hidden_out, hc_out, None)
+}
+
+pub fn decode_request_with_hca(
+    frame: &[u8],
+    hidden_out: &mut [f32],
+    hc_out: Option<&mut [f32]>,
+    mut hca_out: Option<&mut HcaState>,
 ) -> Result<Header, MetalError> {
     let header = Header::decode(frame)?;
     if header.msg_type != MSG_STAGE1_TO_STAGE2 {
@@ -377,6 +488,47 @@ pub fn decode_request_into(
     } else if hc_out.is_some() {
         return Err(MetalError::invalid(
             "hc_out supplied but request has no HC flag",
+        ));
+    }
+    let has_hca = header.flags & FLAG_HCA_STATE_PRESENT != 0;
+    if has_hca {
+        let hca = hca_out
+            .as_deref_mut()
+            .ok_or_else(|| MetalError::invalid("request has HCA flag but no hca_out"))?;
+        if off + 16 > HEADER_LEN + payload_len {
+            return Err(MetalError::invalid("truncated HCA sub-header"));
+        }
+        let n_comp = get_u32(frame, off) as usize;
+        let comp_dim = get_u32(frame, off + 4) as usize;
+        let n_topk = get_u32(frame, off + 8) as usize;
+        let n_cand = get_u32(frame, off + 12) as usize;
+        off += 16;
+        if comp_dim == 0 || n_topk > HCA_TOPK_MAX {
+            return Err(MetalError::invalid("HCA sub-header out of range"));
+        }
+        let want = n_comp * comp_dim * bpe + (n_topk + n_cand) * 4;
+        if off + want > HEADER_LEN + payload_len {
+            return Err(MetalError::invalid("truncated HCA payload"));
+        }
+        hca.comp_dim = comp_dim;
+        hca.comp_rows = vec![0.0f32; n_comp * comp_dim];
+        for slot in hca.comp_rows.iter_mut() {
+            *slot = read_elem(frame, off, header.dtype);
+            off += bpe;
+        }
+        hca.topk32 = vec![0u32; n_topk];
+        for slot in hca.topk32.iter_mut() {
+            *slot = get_u32(frame, off);
+            off += 4;
+        }
+        hca.cand = vec![0u32; n_cand];
+        for slot in hca.cand.iter_mut() {
+            *slot = get_u32(frame, off);
+            off += 4;
+        }
+    } else if hca_out.is_some() {
+        return Err(MetalError::invalid(
+            "hca_out supplied but request has no HCA flag",
         ));
     }
     if off != HEADER_LEN + payload_len {
@@ -613,6 +765,44 @@ mod tests {
         assert_eq!(header.layer_start, STAGE2_FIRST_LAYER);
         assert_eq!(h2, hidden);
         assert_eq!(hc2, hc);
+    }
+
+    #[test]
+    fn request_roundtrip_with_hca_state() {
+        // Real geometry at M=1: hidden 5120, one comp row [640], topk32
+        // of 512, cand of 3 blocks. Wire overhead = 16 + 640*4 + (512+3)*4.
+        let hidden = sample_hidden();
+        let hca = HcaState {
+            comp_rows: (0..640).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect(),
+            comp_dim: HCA_COMP_DIM_REAL,
+            topk32: (0..512u32).map(|i| 511 - i).collect(),
+            cand: vec![0, 7, 63],
+        };
+        let mut buf = vec![0u8; HEADER_LEN + 5120 * 4 + hca.wire_bytes(Dtype::F32) + 4];
+        let n = encode_request_with_hca(
+            &mut buf,
+            &hidden,
+            None,
+            Some(&hca),
+            1,
+            5120,
+            0,
+            7,
+            5,
+            Dtype::F32,
+            9,
+        )
+        .unwrap();
+        assert_eq!(n, HEADER_LEN + 5120 * 4 + hca.wire_bytes(Dtype::F32) + 4);
+        let mut h2 = vec![0.0f32; 5120];
+        let mut got = HcaState::default();
+        let header = decode_request_with_hca(&buf[..n], &mut h2, None, Some(&mut got)).unwrap();
+        assert!(header.flags & FLAG_HCA_STATE_PRESENT != 0);
+        assert_eq!(header.position, 5);
+        assert_eq!(h2, hidden);
+        assert_eq!(got, hca);
+        // The plain decoder must reject HCA frames, not truncate them.
+        assert!(decode_request_into(&buf[..n], &mut h2, None).is_err());
     }
 
     #[test]

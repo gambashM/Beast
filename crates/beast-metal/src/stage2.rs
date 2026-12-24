@@ -8,24 +8,27 @@
 //! → ffn_norm → router + shared + routed MoE → hc_post(ffn mix).
 //! Final head: hc_pre(last FFN pre) → output_norm → output.weight.
 //!
-//! Scope note (see NOTES_N3_4.md): real L33–39 are compress-ratio-1
-//! (HCA) layers whose attention reads layer-20 compressed KV rows and
-//! indexer top-k selections produced by Stage-1 layers. Those states are
-//! not transportable in the current framing, so the runner executes the
-//! window path (own-layer KV, plain RoPE) with the exact beast-native
-//! math; the synthetic model uses the same window path on both sides, so
-//! GPU-vs-CPU parity is an exact-math comparison. Routed experts in the
-//! real file are IQ2_S/IQ3_XXS 3-D tensors; `from_loaded` rejects them
-//! (dense attn/shared/output are Q6_K/Q5_K and run through `kernels`).
+//! HCA support (Part 3): real L33–39 are compress-ratio-1 layers whose
+//! attention reads layer-20 compressed KV rows and indexer top-k
+//! selections. The transport carries one comp row per token (plus the
+//! layer-32 `topk32` and layer-20 candidate-block list); the runner
+//! appends rows into an HCA cache reset at `pos == 0`, L33–35 attend
+//! with `topk32`, the indexer layer computes its own top-k from the
+//! comp indexer tail, and later layers reuse it. The window path
+//! (`hca: false`) is retained for the Part-2 synthetic model. Routed
+//! experts load as IQ2_S/IQ3_XXS 3-D tensors (per-expert slices) and run
+//! through the IQ GEMM kernels. RoPE in both paths uses the plain cache
+//! (the real compressed regime is a documented deviation in NOTES).
 
 use crate::arena::Arena;
 use crate::context::{f32_bytes, MetalContext};
 use crate::error::MetalError;
+use crate::fp16::f32_to_fp16;
 use crate::gguf_stage2::LoadedStage2;
 use crate::hc::{build_hc_mixes, hc_mix_dim, hc_mixes_from_row, hc_post, hc_pre};
 use crate::kernels::{
-    attn_decode, gemm_resident, hc_post_into, hc_pre_into, kv_append, rmsnorm_into,
-    rmsnorm_weighted_into, rope_into, swiglu_into, ResidentWeight,
+    attn_decode, attn_decode_hca, gemm_resident, hc_post_into, hc_pre_into, kv_append,
+    rmsnorm_into, rmsnorm_weighted_into, rope_into, swiglu_into, ResidentWeight,
 };
 use crate::ops::{argmax, rms_norm_weighted, swiglu_clamp, top_k_indices};
 use crate::quant::{dequantize_row, gemm_cpu, QuantType};
@@ -55,6 +58,15 @@ pub struct Stage2Config {
     pub expert_weights_scale: f32,
     pub swiglu_limit: f32,
     pub rope_freq_base: f32,
+    /// HCA (ratio-1) attention: consume Layer-20 compressed rows + indexer
+    /// selections instead of the window-only path. Real L33-39: true.
+    pub hca: bool,
+    pub indexer_n_head: usize,   // 32 real
+    pub indexer_head_dim: usize, // 128 real
+    pub indexer_top_k: usize,    // 512 real
+    /// Index (within the executed layer stack) of the layer that computes
+    /// its own indexer top-k (L36 = index 3 for a 33..40 stack).
+    pub indexer_layer: usize,
 }
 
 impl Stage2Config {
@@ -82,11 +94,27 @@ impl Stage2Config {
             expert_weights_scale: 1.5,
             swiglu_limit: 10.0,
             rope_freq_base: 10_000.0,
+            hca: false,
+            indexer_n_head: 4,
+            indexer_head_dim: 8,
+            indexer_top_k: 8,
+            indexer_layer: 3,
         }
     }
 
-    /// Real DeepSeek-V4.1 geometry (loader.rs:784-824). Attention uses the
-    /// window path; see module scope note.
+    /// Small HCA variant of `synthetic()`: same geometry, but ratio-1
+    /// attention driven by Layer-20 comp rows and the L36-style indexer
+    /// at layer index 3. Used by the HCA parity / loopback tests.
+    pub fn synthetic_hca() -> Self {
+        let mut cfg = Self::synthetic();
+        cfg.hca = true;
+        cfg
+    }
+
+    /// Real DeepSeek-V4.1 geometry (loader.rs:784-824). All L33-39 are
+    /// compress_ratio=1 (HCA): attention consumes Layer-20 comp rows,
+    /// L33-35 use layer-32 top-k, L36 computes its own indexer top-k,
+    /// L37-39 reuse L36's.
     pub fn real() -> Self {
         Self {
             n_layers: 7,
@@ -110,6 +138,11 @@ impl Stage2Config {
             expert_weights_scale: 1.5,
             swiglu_limit: 10.0,
             rope_freq_base: 160_000.0,
+            hca: true,
+            indexer_n_head: 32,
+            indexer_head_dim: 128,
+            indexer_top_k: 512,
+            indexer_layer: 3, // L36
         }
     }
 
@@ -132,6 +165,15 @@ impl Stage2Config {
             return Err(MetalError::invalid(
                 "stage2 config: max_seq must be 1..=1024",
             ));
+        }
+        if self.hca
+            && (self.indexer_n_head == 0
+                || self.indexer_head_dim == 0
+                || self.indexer_top_k == 0
+                || self.indexer_layer >= self.n_layers
+                || self.indexer_head_dim < self.n_rot)
+        {
+            return Err(MetalError::invalid("stage2 config: bad indexer geometry"));
         }
         Ok(())
     }
@@ -212,6 +254,11 @@ pub struct LayerWeights {
     pub hc_ffn_fn: Tensor,
     pub hc_ffn_scale: Vec<f32>,
     pub hc_ffn_base: Vec<f32>,
+    /// Indexer weights, present only on the indexer layer (L36 real;
+    /// `idx_qb: [nih*ihd, q_lora_rank]`, `idx_proj: [nih, n_embd]`, BF16
+    /// in the real file). `None` on all other layers.
+    pub idx_qb: Option<Tensor>,
+    pub idx_proj: Option<Tensor>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +312,9 @@ impl Stage2Weights {
                 8 => QuantType::Q8_0,
                 13 => QuantType::Q5_K,
                 14 => QuantType::Q6_K,
+                16 => QuantType::IQ2_XXS,
+                18 => QuantType::IQ3_XXS,
+                22 => QuantType::IQ2_S,
                 30 => QuantType::BF16,
                 other => {
                     return Err(MetalError::invalid(format!(
@@ -295,17 +345,70 @@ impl Stage2Weights {
             Ok(v)
         };
 
+        // 3-D expert tensor -> per-expert matrices. GGUF shape is
+        // [cols, rows, n_experts] (dim0-contiguous), so expert e occupies
+        // bytes [e*rows*row_bytes, (e+1)*rows*row_bytes).
+        let expert_mat =
+            |name: &str, rows: usize, cols: usize| -> Result<Vec<Tensor>, MetalError> {
+                let t = need(name)?;
+                if t.shape.len() != 3
+                    || t.shape[0] as usize != cols
+                    || t.shape[1] as usize != rows
+                    || t.shape[2] as usize != cfg.n_experts
+                {
+                    return Err(MetalError::invalid(format!(
+                        "{name}: expert shape {:?} != [cols={cols}, rows={rows}, experts={}]",
+                        t.shape, cfg.n_experts
+                    )));
+                }
+                let wt = match t.ty {
+                    13 => QuantType::Q5_K,
+                    14 => QuantType::Q6_K,
+                    16 => QuantType::IQ2_XXS,
+                    18 => QuantType::IQ3_XXS,
+                    22 => QuantType::IQ2_S,
+                    other => {
+                        return Err(MetalError::invalid(format!(
+                            "{name}: expert GGUF type {other} ({}) is not executable",
+                            t.type_name().unwrap_or("?")
+                        )));
+                    }
+                };
+                let bytes = t
+                    .bytes
+                    .clone()
+                    .ok_or_else(|| MetalError::invalid(format!("{name}: not buffered")))?;
+                let row_bytes = cols / wt.block_elems() * wt.block_bytes();
+                if bytes.len() != cfg.n_experts * rows * row_bytes {
+                    return Err(MetalError::bad_shape(
+                        "expert_mat: bytes",
+                        bytes.len(),
+                        cfg.n_experts * rows * row_bytes,
+                    ));
+                }
+                Ok((0..cfg.n_experts)
+                    .map(|e| Tensor {
+                        wt,
+                        bytes: bytes[e * rows * row_bytes..(e + 1) * rows * row_bytes].to_vec(),
+                        n_rows: rows,
+                        n_cols: cols,
+                    })
+                    .collect())
+            };
+
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for li in 0..cfg.n_layers {
             let il = loaded.start_layer as usize + li;
             let lw = |suffix: &str| format!("blk.{il}.{suffix}");
-            // Routed experts are IQ2_S/IQ3_XXS 3-D tensors: reject loudly.
-            if need(&lw("ffn_gate_exps.weight")).is_ok() {
-                return Err(MetalError::invalid(format!(
-                    "blk.{il}: routed experts are IQ2_S/IQ3_XXS 3-D tensors (not executable by this crate); \
-                     dense attn/shared/output only — use --synthetic for end-to-end runs"
-                )));
-            }
+            let gates = expert_mat(&lw("ffn_gate_exps.weight"), cfg.n_ff, cfg.n_embd)?;
+            let ups = expert_mat(&lw("ffn_up_exps.weight"), cfg.n_ff, cfg.n_embd)?;
+            let downs = expert_mat(&lw("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff)?;
+            let experts = gates
+                .into_iter()
+                .zip(ups)
+                .zip(downs)
+                .map(|((gate, up), down)| Expert { gate, up, down })
+                .collect();
             layers.push(LayerWeights {
                 attn_norm: f32vec(&lw("attn_norm.weight"), cfg.n_embd)?,
                 q_a: tensor(&lw("attn_q_a.weight"), cfg.q_lora_rank, cfg.n_embd)?,
@@ -334,7 +437,7 @@ impl Stage2Weights {
                 gate_shexp: tensor(&lw("ffn_gate_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
                 up_shexp: tensor(&lw("ffn_up_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
                 down_shexp: tensor(&lw("ffn_down_shexp.weight"), cfg.n_embd, cfg.n_ff)?,
-                experts: Vec::new(),
+                experts,
                 hc_attn_fn: tensor(
                     &lw("hc_attn_fn.weight"),
                     hc_mix_dim(cfg.hc),
@@ -349,6 +452,24 @@ impl Stage2Weights {
                 )?,
                 hc_ffn_scale: f32vec(&lw("hc_ffn_scale.weight"), 3)?,
                 hc_ffn_base: f32vec(&lw("hc_ffn_base.weight"), hc_mix_dim(cfg.hc))?,
+                idx_qb: if cfg.hca && li == cfg.indexer_layer {
+                    Some(tensor(
+                        &lw("indexer.attn_q_b.weight"),
+                        cfg.indexer_n_head * cfg.indexer_head_dim,
+                        cfg.q_lora_rank,
+                    )?)
+                } else {
+                    None
+                },
+                idx_proj: if cfg.hca && li == cfg.indexer_layer {
+                    Some(tensor(
+                        &lw("indexer.proj.weight"),
+                        cfg.indexer_n_head,
+                        cfg.n_embd,
+                    )?)
+                } else {
+                    None
+                },
             });
         }
         Ok(Self {
@@ -359,6 +480,17 @@ impl Stage2Weights {
     }
 
     pub fn synthetic(cfg: &Stage2Config, seed: u64) -> Self {
+        Self::synthetic_impl(cfg, seed, None)
+    }
+
+    /// Synthetic model whose routed experts use a quantized format
+    /// (IQ2_S / IQ3_XXS / IQ2_XXS) instead of F32 — exercises the IQ
+    /// GEMM path end-to-end through `forward_cpu` and the GPU runner.
+    pub fn synthetic_with_expert_quant(cfg: &Stage2Config, seed: u64, wt: QuantType) -> Self {
+        Self::synthetic_impl(cfg, seed, Some(wt))
+    }
+
+    fn synthetic_impl(cfg: &Stage2Config, seed: u64, expert_wt: Option<QuantType>) -> Self {
         let mut rng = Lcg(seed);
         let mat = |rng: &mut Lcg, rows: usize, cols: usize, scale: f32| Tensor {
             wt: QuantType::F32,
@@ -368,11 +500,30 @@ impl Stage2Weights {
             n_rows: rows,
             n_cols: cols,
         };
+        // Quantized expert matrix: random block bytes with a sane fp16 d
+        // (offset 0 of every 256-elem block, as in the gpu_parity IQ tests).
+        let qmat = |rng: &mut Lcg, rows: usize, cols: usize, wt: QuantType| -> Tensor {
+            let bb = wt.block_bytes();
+            let mut bytes = vec![0u8; rows * (cols / 256) * bb];
+            for b in bytes.iter_mut() {
+                *b = rng.next_u64() as u8;
+            }
+            for blk in bytes.chunks_exact_mut(bb) {
+                blk[0..2].copy_from_slice(&f32_to_fp16(0.5).to_le_bytes());
+            }
+            Tensor {
+                wt,
+                bytes,
+                n_rows: rows,
+                n_cols: cols,
+            }
+        };
         let vec1 = |rng: &mut Lcg, len: usize| -> Vec<f32> {
             (0..len).map(|_| 1.0 + rng.next_f32(-0.1, 0.1)).collect()
         };
         let layers = (0..cfg.n_layers)
-            .map(|_| LayerWeights {
+            .enumerate()
+            .map(|(li, _)| LayerWeights {
                 attn_norm: vec1(&mut rng, cfg.n_embd),
                 q_a: mat(&mut rng, cfg.q_lora_rank, cfg.n_embd, 0.15),
                 q_a_norm: vec1(&mut rng, cfg.q_lora_rank),
@@ -394,10 +545,17 @@ impl Stage2Weights {
                 up_shexp: mat(&mut rng, cfg.n_ff, cfg.n_embd, 0.15),
                 down_shexp: mat(&mut rng, cfg.n_embd, cfg.n_ff, 0.15),
                 experts: (0..cfg.n_experts)
-                    .map(|_| Expert {
-                        gate: mat(&mut rng, cfg.n_ff, cfg.n_embd, 0.15),
-                        up: mat(&mut rng, cfg.n_ff, cfg.n_embd, 0.15),
-                        down: mat(&mut rng, cfg.n_embd, cfg.n_ff, 0.15),
+                    .map(|_| match expert_wt {
+                        Some(wt) => Expert {
+                            gate: qmat(&mut rng, cfg.n_ff, cfg.n_embd, wt),
+                            up: qmat(&mut rng, cfg.n_ff, cfg.n_embd, wt),
+                            down: qmat(&mut rng, cfg.n_embd, cfg.n_ff, wt),
+                        },
+                        None => Expert {
+                            gate: mat(&mut rng, cfg.n_ff, cfg.n_embd, 0.15),
+                            up: mat(&mut rng, cfg.n_ff, cfg.n_embd, 0.15),
+                            down: mat(&mut rng, cfg.n_embd, cfg.n_ff, 0.15),
+                        },
                     })
                     .collect(),
                 hc_attn_fn: mat(&mut rng, hc_mix_dim(cfg.hc), cfg.hc * cfg.n_embd, 0.05),
@@ -410,6 +568,21 @@ impl Stage2Weights {
                 hc_ffn_base: (0..hc_mix_dim(cfg.hc))
                     .map(|_| rng.next_f32(-0.1, 0.1))
                     .collect(),
+                idx_qb: if cfg.hca && li == cfg.indexer_layer {
+                    Some(mat(
+                        &mut rng,
+                        cfg.indexer_n_head * cfg.indexer_head_dim,
+                        cfg.q_lora_rank,
+                        0.15,
+                    ))
+                } else {
+                    None
+                },
+                idx_proj: if cfg.hca && li == cfg.indexer_layer {
+                    Some(mat(&mut rng, cfg.indexer_n_head, cfg.n_embd, 0.15))
+                } else {
+                    None
+                },
             })
             .collect();
         Self {
@@ -564,6 +737,171 @@ fn attend_head_cpu(
     }
 }
 
+/// Layer-20 HCA state for one decode step (ratio 1: `rows` is one
+/// `[comp_dim]` row per token, appended into `comp_cache` by
+/// `forward_cpu` / the GPU runner; the cache is reset at `pos == 0`).
+pub struct HcaStep<'a> {
+    pub rows: &'a [f32],
+    pub comp_dim: usize,
+    /// Layer-32 indexer selections consumed by layers before the
+    /// indexer layer (L33-35 real).
+    pub topk32: &'a [u32],
+    /// Layer-20 candidate block ids masking the indexer layer's scores.
+    pub cand: &'a [u32],
+}
+
+/// Combined window + compressed-latent attention for one head: window
+/// keys first (mask `pos - u >= n_swa`), then comp latent rows visible
+/// only when `sel[j] != 0` and `j < n_vis`. Mirrors
+/// `build_attention41_step`'s `attend_head` over the concatenated key
+/// set; K == V.
+#[allow(clippy::too_many_arguments)]
+fn attend_head_hca_cpu(
+    qh: &[f32],
+    win_kv: &[f32],
+    n_win: usize,
+    comp: &[f32],
+    n_comp: usize,
+    sel: &[u32],
+    head_dim: usize,
+    kq_scale: f32,
+    n_swa: usize,
+    pos: usize,
+    n_vis: usize,
+    sink: f32,
+    out: &mut [f32],
+) {
+    let n_keys = n_win + n_comp;
+    let mut x = vec![0.0f32; n_keys];
+    for u in 0..n_win {
+        let k = &win_kv[u * head_dim..(u + 1) * head_dim];
+        let mut d = 0.0f32;
+        for (a, b) in k.iter().zip(qh.iter()) {
+            d += a * b;
+        }
+        x[u] = if pos - u >= n_swa {
+            f32::NEG_INFINITY
+        } else {
+            d * kq_scale
+        };
+    }
+    for j in 0..n_comp {
+        let k = &comp[j * head_dim..(j + 1) * head_dim];
+        let mut d = 0.0f32;
+        for (a, b) in k.iter().zip(qh.iter()) {
+            d += a * b;
+        }
+        x[n_win + j] = if sel.get(j).copied().unwrap_or(0) != 0 && j < n_vis {
+            d * kq_scale
+        } else {
+            f32::NEG_INFINITY
+        };
+    }
+    let mut m = x[0];
+    for &v in &x {
+        if v > m {
+            m = v;
+        }
+    }
+    if sink > m {
+        m = sink;
+    }
+    let mut sum = 0.0f32;
+    for v in x.iter_mut() {
+        *v = (*v - m).exp();
+        sum += *v;
+    }
+    sum += (sink - m).exp();
+    let inv = 1.0 / sum;
+    for o in out.iter_mut() {
+        *o = 0.0;
+    }
+    for (u, &p) in x.iter().enumerate().take(n_win) {
+        for (o, &kv) in out
+            .iter_mut()
+            .zip(&win_kv[u * head_dim..(u + 1) * head_dim])
+        {
+            *o += p * inv * kv;
+        }
+    }
+    for (j, &p) in x.iter().skip(n_win).enumerate() {
+        for (o, &kv) in out.iter_mut().zip(&comp[j * head_dim..(j + 1) * head_dim]) {
+            *o += p * inv * kv;
+        }
+    }
+}
+
+/// Indexer top-k for the indexer layer (L36 real): `iq = RoPE(idx_qb·qr)`,
+/// `iw = idx_proj·cur / sqrt(nih*ihd)`, score comp indexer tails with
+/// `Σ_h relu(dot) * iw[h]`, visibility `j < n_vis`, candidate-block
+/// mask (`cand`), then deterministic top-k. Mirrors `indexer_score_row`
+/// + `apply_cand_mask` in beast-native attention.rs.
+#[allow(clippy::too_many_arguments)]
+fn indexer_topk_cpu(
+    layer: &LayerWeights,
+    qr: &[f32],
+    cur: &[f32],
+    comp_cache: &[f32],
+    comp_dim: usize,
+    cfg: &Stage2Config,
+    pos: usize,
+    cand: &[u32],
+) -> Result<Vec<u32>, MetalError> {
+    let (nih, ihd, hd) = (cfg.indexer_n_head, cfg.indexer_head_dim, cfg.head_dim);
+    let idx_qb = layer
+        .idx_qb
+        .as_ref()
+        .ok_or_else(|| MetalError::invalid("indexer layer: missing idx_qb"))?;
+    let idx_proj = layer
+        .idx_proj
+        .as_ref()
+        .ok_or_else(|| MetalError::invalid("indexer layer: missing idx_proj"))?;
+    let n_comp = comp_cache.len() / comp_dim;
+    let mut iq = vec![0.0f32; nih * ihd];
+    cpu_gemm(idx_qb, qr, &mut iq)?;
+    let cache = rope_cache_plain(pos, cfg.n_rot, cfg.rope_freq_base);
+    for h in 0..nih {
+        rope_apply(
+            &mut iq[h * ihd..(h + 1) * ihd],
+            ihd - cfg.n_rot,
+            cfg.n_rot,
+            &cache,
+        );
+    }
+    let mut iw = vec![0.0f32; nih];
+    cpu_gemm(idx_proj, cur, &mut iw)?;
+    let scale = 1.0 / ((nih * ihd) as f32).sqrt();
+    for v in iw.iter_mut() {
+        *v *= scale;
+    }
+    let n_vis = pos + 1;
+    let mut scores = vec![f32::NEG_INFINITY; n_comp];
+    for j in 0..n_comp {
+        if j >= n_vis {
+            continue;
+        }
+        let krow = &comp_cache[j * comp_dim + hd..(j + 1) * comp_dim];
+        let mut s = 0.0f32;
+        for h in 0..nih {
+            let mut d = 0.0f32;
+            for (a, b) in krow.iter().zip(&iq[h * ihd..(h + 1) * ihd]) {
+                d += a * b;
+            }
+            s += d.max(0.0) * iw[h];
+        }
+        scores[j] = s;
+    }
+    if !cand.is_empty() {
+        for (j, s) in scores.iter_mut().enumerate().take(n_comp) {
+            if !cand.contains(&(j as u32 / crate::transport::HCA_CAND_BLOCK_SIZE as u32)) {
+                *s = f32::NEG_INFINITY;
+            }
+        }
+    }
+    let k = cfg.indexer_top_k.min(n_comp);
+    Ok(top_k_indices(&scores, k))
+}
+
 /// Pure-Rust forward over the same stack, for parity checking. `kv` holds
 /// one `[max_seq * head_dim]` window-K store per layer. Returns
 /// `(logits, next_pre_prev)` (the last FFN pre-mix, for chaining).
@@ -576,6 +914,8 @@ pub fn forward_cpu(
     kv: &mut [Vec<f32>],
     pos: usize,
     pre_prev_in: Option<&[f32]>,
+    hca: Option<&HcaStep<'_>>,
+    comp_cache: &mut Vec<f32>,
 ) -> Result<(Vec<f32>, Vec<f32>), MetalError> {
     cfg.validate()?;
     if hidden.len() != cfg.n_embd {
@@ -604,7 +944,20 @@ pub fn forward_cpu(
     };
     let mut pre_prev: Vec<f32> = pre_prev_in.unwrap_or(&vec![0.0; hc]).to_vec();
     let kq_scale = 1.0 / (hd as f32).sqrt();
-    for layer in &weights.layers {
+    if cfg.hca {
+        let step =
+            hca.ok_or_else(|| MetalError::invalid("forward_cpu: HCA config needs HcaStep"))?;
+        if step.comp_dim != hd + cfg.indexer_head_dim
+            || !step.rows.len().is_multiple_of(step.comp_dim)
+        {
+            return Err(MetalError::invalid(
+                "forward_cpu: HCA step comp_dim/rows mismatch",
+            ));
+        }
+        comp_cache.extend_from_slice(step.rows);
+    }
+    let mut topk36: Option<Vec<u32>> = None;
+    for (li, layer) in weights.layers.iter().enumerate() {
         let attn_mix = build_hc_mixes(
             &inp,
             n,
@@ -655,27 +1008,74 @@ pub fn forward_cpu(
         for v in kv_row.iter_mut() {
             *v = f16_round(*v);
         }
-        let kv_layer = &mut kv[weights
-            .layers
-            .iter()
-            .position(|l| std::ptr::eq(l, layer))
-            .unwrap_or(0)];
+        let kv_layer = &mut kv[li];
         kv_layer[pos * hd..(pos + 1) * hd].copy_from_slice(&kv_row);
-        // Attention (window only, K == V)
         let mut attn = vec![0.0f32; cfg.n_head * hd];
-        let kv_snapshot: Vec<f32> = kv_layer[..(pos + 1) * hd].to_vec();
-        for h in 0..cfg.n_head {
-            attend_head_cpu(
-                &q[h * hd..(h + 1) * hd],
-                &kv_snapshot,
-                pos + 1,
-                hd,
-                kq_scale,
-                cfg.n_swa,
-                pos,
-                layer.sinks[h],
-                &mut attn[h * hd..(h + 1) * hd],
-            );
+        if cfg.hca {
+            let step = hca.expect("validated above");
+            let comp_dim = step.comp_dim;
+            let n_comp = comp_cache.len() / comp_dim;
+            // Selection for this layer: topk32 before the indexer layer,
+            // own indexer top-k on it, reuse afterwards.
+            if li == cfg.indexer_layer {
+                topk36 = Some(indexer_topk_cpu(
+                    layer, &qr_raw, &cur, comp_cache, comp_dim, cfg, pos, step.cand,
+                )?);
+            }
+            let sel_ids: &[u32] = if li < cfg.indexer_layer {
+                step.topk32
+            } else if li == cfg.indexer_layer {
+                topk36.as_deref().expect("just computed")
+            } else {
+                topk36
+                    .as_deref()
+                    .expect("indexer layer precedes this layer")
+            };
+            let mut sel = vec![0u32; n_comp];
+            for &id in sel_ids {
+                if (id as usize) < n_comp {
+                    sel[id as usize] = 1;
+                }
+            }
+            let mut comp_latent = vec![0.0f32; n_comp * hd];
+            for j in 0..n_comp {
+                comp_latent[j * hd..(j + 1) * hd]
+                    .copy_from_slice(&comp_cache[j * comp_dim..j * comp_dim + hd]);
+            }
+            let kv_snapshot: Vec<f32> = kv_layer[..(pos + 1) * hd].to_vec();
+            for h in 0..cfg.n_head {
+                attend_head_hca_cpu(
+                    &q[h * hd..(h + 1) * hd],
+                    &kv_snapshot,
+                    pos + 1,
+                    &comp_latent,
+                    n_comp,
+                    &sel,
+                    hd,
+                    kq_scale,
+                    cfg.n_swa,
+                    pos,
+                    pos + 1,
+                    layer.sinks[h],
+                    &mut attn[h * hd..(h + 1) * hd],
+                );
+            }
+        } else {
+            // Attention (window only, K == V)
+            let kv_snapshot: Vec<f32> = kv_layer[..(pos + 1) * hd].to_vec();
+            for h in 0..cfg.n_head {
+                attend_head_cpu(
+                    &q[h * hd..(h + 1) * hd],
+                    &kv_snapshot,
+                    pos + 1,
+                    hd,
+                    kq_scale,
+                    cfg.n_swa,
+                    pos,
+                    layer.sinks[h],
+                    &mut attn[h * hd..(h + 1) * hd],
+                );
+            }
         }
         for h in 0..cfg.n_head {
             rope_apply_back(
@@ -818,6 +1218,8 @@ struct ResidentLayer {
     hc_ffn_fn: ResidentWeight,
     hc_ffn_scale: Vec<f32>,
     hc_ffn_base: Vec<f32>,
+    idx_qb: Option<ResidentWeight>,
+    idx_proj: Option<ResidentWeight>,
 }
 
 #[derive(Debug)]
@@ -845,6 +1247,9 @@ pub struct Stage2Runner {
     /// subsequent positions (layer-0 identity copy-0 applies only at pos 0
     /// of a fresh sequence).
     pre_prev: Option<Vec<f32>>,
+    /// HCA compressed rows `[n_comp, comp_dim]` appended from Stage-1
+    /// (ratio 1); reset at `pos == 0`.
+    hca_comp: Vec<f32>,
 }
 
 impl Stage2Runner {
@@ -945,6 +1350,14 @@ impl Stage2Runner {
                     )?,
                     hc_ffn_scale: l.hc_ffn_scale.clone(),
                     hc_ffn_base: l.hc_ffn_base.clone(),
+                    idx_qb: match &l.idx_qb {
+                        Some(t) => Some(upload(t.wt, &t.bytes, t.n_rows, t.n_cols)?),
+                        None => None,
+                    },
+                    idx_proj: match &l.idx_proj {
+                        Some(t) => Some(upload(t.wt, &t.bytes, t.n_rows, t.n_cols)?),
+                        None => None,
+                    },
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -975,6 +1388,7 @@ impl Stage2Runner {
             arena,
             next_pos: 0,
             pre_prev: None,
+            hca_comp: Vec::new(),
         })
     }
 
@@ -1015,6 +1429,50 @@ impl Stage2Runner {
         }
         self.next_pos = 0;
         self.pre_prev = None;
+        self.hca_comp.clear();
+    }
+
+    /// gemm_resident from an arena f32 slice, converting the activation to
+    /// BF16 bytes in a scratch arena slice when the weight is BF16 (the
+    /// real indexer path). Quant weights already read the slice back.
+    fn gemm_resident_from_f32(
+        &mut self,
+        w: &ResidentWeight,
+        x_off: usize,
+        y_off: usize,
+        n_cols: usize,
+    ) -> Result<(), MetalError> {
+        if w.wt == QuantType::BF16 {
+            let arena_buf = self.arena.buffer().clone();
+            let xv = self.read_f32(&arena_buf, x_off, n_cols)?;
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|&v| crate::fp16::f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            let scratch = self.arena.alloc(xb.len(), 16)?;
+            self.ctx.buffer_write(&arena_buf, &xb, scratch.offset)?;
+            gemm_resident(
+                &self.ctx,
+                w,
+                &arena_buf,
+                scratch.offset,
+                1,
+                &arena_buf,
+                y_off,
+                &mut self.arena,
+            )
+        } else {
+            gemm_resident(
+                &self.ctx,
+                w,
+                &self.arena.buffer().clone(),
+                x_off,
+                1,
+                &self.arena.buffer().clone(),
+                y_off,
+                &mut self.arena,
+            )
+        }
     }
 
     fn read_f32(
@@ -1085,6 +1543,8 @@ impl Stage2Runner {
     }
 
     /// One decode step. `pos` must equal `kv_len()` (or 0 to reset first).
+    /// HCA configs require `hca` (one Layer-20 comp row per token at
+    /// ratio 1); window configs require `hca == None`.
     pub fn step(
         &mut self,
         hidden: &[f32],
@@ -1092,6 +1552,7 @@ impl Stage2Runner {
         pos: usize,
         k: usize,
         full_logits: bool,
+        hca: Option<&HcaStep<'_>>,
     ) -> Result<StepOutput, MetalError> {
         let t0 = Instant::now();
         let cfg = self.cfg;
@@ -1161,6 +1622,29 @@ impl Stage2Runner {
         let mut last_ffn_pre: Vec<f32> = Vec::new();
         let cache = rope_cache_plain(pos, cfg.n_rot, cfg.rope_freq_base);
         let kq_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        // HCA: append this step's Layer-20 comp rows into the cache
+        // (reset already happened via pos==0 above). Latent part is
+        // staged once into an arena slice for the HCA attention kernel.
+        let mut comp_latent = None;
+        let mut comp_dim = 0usize;
+        if cfg.hca {
+            let step = hca.ok_or_else(|| MetalError::invalid("step: HCA config needs HcaStep"))?;
+            if step.comp_dim != cfg.head_dim + cfg.indexer_head_dim
+                || !step.rows.len().is_multiple_of(step.comp_dim)
+            {
+                return Err(MetalError::invalid("step: HCA step comp_dim/rows mismatch"));
+            }
+            comp_dim = step.comp_dim;
+            self.hca_comp.extend_from_slice(step.rows);
+            let n_comp = self.hca_comp.len() / comp_dim;
+            let latent: Vec<f32> = (0..n_comp)
+                .flat_map(|j| self.hca_comp[j * comp_dim..j * comp_dim + cfg.head_dim].to_vec())
+                .collect();
+            let slice = self.arena.alloc(latent.len() * 4, 16)?;
+            self.write_f32(&arena_buf, slice.offset, &latent)?;
+            comp_latent = Some((slice, n_comp));
+        }
+        let mut topk36: Option<Vec<u32>> = None;
 
         for li in 0..self.resident.len() {
             // Clone resident layer + KV buffer so &mut self calls below
@@ -1323,22 +1807,130 @@ impl Stage2Runner {
                 cfg.head_dim,
             )?;
             // Attention + inverse RoPE
-            attn_decode(
-                &self.ctx,
-                &arena_buf,
-                attn_raw.offset,
-                &kv_cache,
-                0,
-                &layer.sinks,
-                0,
-                &arena_buf,
-                attn_raw.offset,
-                cfg.n_head,
-                cfg.head_dim,
-                pos + 1,
-                cfg.n_swa,
-                kq_scale,
-            )?;
+            if cfg.hca {
+                let (comp_slice, n_comp) = comp_latent.expect("HCA comp staged");
+                let step = hca.expect("validated above");
+                if li == cfg.indexer_layer {
+                    // Indexer: iq = RoPE(idx_qb·qr), iw = idx_proj·cur.
+                    let (idx_qb, idx_proj) = match (&layer.idx_qb, &layer.idx_proj) {
+                        (Some(a), Some(b)) => (a, b),
+                        _ => {
+                            return Err(MetalError::invalid(
+                                "step: indexer layer missing resident idx weights",
+                            ))
+                        }
+                    };
+                    let iq = self.arena_alloc(cfg.indexer_n_head * cfg.indexer_head_dim)?;
+                    self.gemm_resident_from_f32(idx_qb, qr.offset, iq.offset, cfg.q_lora_rank)?;
+                    rope_into(
+                        &self.ctx,
+                        &arena_buf,
+                        iq.offset,
+                        cfg.indexer_head_dim,
+                        cfg.indexer_n_head,
+                        cfg.indexer_head_dim - cfg.n_rot,
+                        cfg.n_rot,
+                        &cache,
+                        false,
+                        &mut self.arena,
+                    )?;
+                    let iw = self.arena_alloc(cfg.indexer_n_head)?;
+                    self.gemm_resident_from_f32(idx_proj, cur.offset, iw.offset, cfg.n_embd)?;
+                    let mut iw_host = self.read_f32(&arena_buf, iw.offset, cfg.indexer_n_head)?;
+                    let scale = 1.0 / ((cfg.indexer_n_head * cfg.indexer_head_dim) as f32).sqrt();
+                    for v in iw_host.iter_mut() {
+                        *v *= scale;
+                    }
+                    let iq_host = self.read_f32(
+                        &arena_buf,
+                        iq.offset,
+                        cfg.indexer_n_head * cfg.indexer_head_dim,
+                    )?;
+                    let mut scores = vec![f32::NEG_INFINITY; n_comp];
+                    for j in 0..(pos + 1).min(n_comp) {
+                        let krow = &self.hca_comp[j * comp_dim + cfg.head_dim..(j + 1) * comp_dim];
+                        let mut s = 0.0f32;
+                        for h in 0..cfg.indexer_n_head {
+                            let mut d = 0.0f32;
+                            for (a, b) in krow.iter().zip(
+                                &iq_host[h * cfg.indexer_head_dim..(h + 1) * cfg.indexer_head_dim],
+                            ) {
+                                d += a * b;
+                            }
+                            s += d.max(0.0) * iw_host[h];
+                        }
+                        scores[j] = s;
+                    }
+                    if !step.cand.is_empty() {
+                        for (j, s) in scores.iter_mut().enumerate().take(n_comp) {
+                            if !step.cand.contains(
+                                &(j as u32 / crate::transport::HCA_CAND_BLOCK_SIZE as u32),
+                            ) {
+                                *s = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    topk36 = Some(top_k_indices(&scores, cfg.indexer_top_k.min(n_comp)));
+                }
+                let sel_ids: &[u32] = if li < cfg.indexer_layer {
+                    step.topk32
+                } else {
+                    topk36
+                        .as_deref()
+                        .expect("indexer layer precedes this layer")
+                };
+                let mut sel = vec![0u32; n_comp];
+                for &id in sel_ids {
+                    if (id as usize) < n_comp {
+                        sel[id as usize] = 1;
+                    }
+                }
+                let sel_slice = self.arena_alloc(sel.len())?;
+                self.ctx.buffer_write(
+                    &arena_buf,
+                    &crate::context::u32_bytes(&sel),
+                    sel_slice.offset,
+                )?;
+                attn_decode_hca(
+                    &self.ctx,
+                    &arena_buf,
+                    attn_raw.offset,
+                    &kv_cache,
+                    0,
+                    &arena_buf,
+                    comp_slice.offset,
+                    &arena_buf,
+                    sel_slice.offset,
+                    &layer.sinks,
+                    0,
+                    &arena_buf,
+                    attn_raw.offset,
+                    cfg.n_head,
+                    cfg.head_dim,
+                    pos + 1,
+                    n_comp,
+                    pos,
+                    cfg.n_swa,
+                    kq_scale,
+                )?;
+            } else {
+                attn_decode(
+                    &self.ctx,
+                    &arena_buf,
+                    attn_raw.offset,
+                    &kv_cache,
+                    0,
+                    &layer.sinks,
+                    0,
+                    &arena_buf,
+                    attn_raw.offset,
+                    cfg.n_head,
+                    cfg.head_dim,
+                    pos + 1,
+                    cfg.n_swa,
+                    kq_scale,
+                )?;
+            }
             rope_into(
                 &self.ctx,
                 &arena_buf,

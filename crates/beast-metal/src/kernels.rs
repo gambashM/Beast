@@ -153,7 +153,8 @@ fn check_gemm_shape(
 }
 
 /// GPU GEMM: `y[m * n_rows + r] = dot(W row r, x[m * n_cols..])` for
-/// F32 / BF16 / Q8_0 / Q5_K / Q6_K weights.
+/// F32 / BF16 / Q8_0 / Q5_K / Q6_K / IQ2_XXS / IQ3_XXS / IQ2_S weights.
+/// IQ types use Q8_K activation quantization, exactly like the K-quants.
 pub fn gemm(
     ctx: &MetalContext,
     wt: QuantType,
@@ -235,6 +236,26 @@ pub fn gemm(
             let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
             ctx.dispatch_sync(
                 "gemm_q6_k",
+                &[
+                    BufferBinding::new(upload(ctx, w)?, 0),
+                    BufferBinding::new(act.qs, 1),
+                    BufferBinding::new(act.d, 2),
+                    BufferBinding::new(y.clone(), 3),
+                ],
+                &[m as u32, n_rows as u32, n_cols as u32],
+                grid,
+                128,
+            )?;
+        }
+        QuantType::IQ2_XXS | QuantType::IQ3_XXS | QuantType::IQ2_S => {
+            let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
+            let name = match wt {
+                QuantType::IQ2_XXS => "gemm_iq2_xxs",
+                QuantType::IQ3_XXS => "gemm_iq3_xxs",
+                _ => "gemm_iq2_s",
+            };
+            ctx.dispatch_sync(
+                name,
                 &[
                     BufferBinding::new(upload(ctx, w)?, 0),
                     BufferBinding::new(act.qs, 1),
@@ -593,7 +614,12 @@ pub fn gemm_resident(
                 128,
             )?;
         }
-        QuantType::Q8_0 | QuantType::Q5_K | QuantType::Q6_K => {
+        QuantType::Q8_0
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ3_XXS
+        | QuantType::IQ2_S => {
             // Quantize from the host copy of x: the caller writes the f32
             // activation into the arena and also keeps it in a host Vec;
             // to avoid a second readback we require the caller to pass x
@@ -648,7 +674,10 @@ pub fn gemm_resident(
             let name = match w.wt {
                 QuantType::Q8_0 => "gemm_q8_0",
                 QuantType::Q5_K => "gemm_q5_k",
-                _ => "gemm_q6_k",
+                QuantType::Q6_K => "gemm_q6_k",
+                QuantType::IQ2_XXS => "gemm_iq2_xxs",
+                QuantType::IQ3_XXS => "gemm_iq3_xxs",
+                _ => "gemm_iq2_s",
             };
             ctx.dispatch_sync(
                 name,
@@ -904,6 +933,62 @@ pub fn attn_decode(
             n_head as u32,
             head_dim as u32,
             n_keys as u32,
+            n_swa as u32,
+            kq_scale.to_bits(),
+        ],
+        round_up(n_head, 128),
+        128,
+    )
+}
+
+/// HCA (ratio-1) attention decode: window keys from the KV cache plus
+/// compressed-latent keys (`comp`, `[n_comp, head_dim]`) gated by the
+/// per-row selection flags `sel` (u32, arena slice). See
+/// `attn_decode_hca` in shaders/kernels.metal.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_hca(
+    ctx: &MetalContext,
+    q: &crate::ffi::Buffer,
+    q_off: usize,
+    kv: &crate::ffi::Buffer,
+    kv_off: usize,
+    comp: &crate::ffi::Buffer,
+    comp_off: usize,
+    sel: &crate::ffi::Buffer,
+    sel_off: usize,
+    sinks: &crate::ffi::Buffer,
+    sinks_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_head: usize,
+    head_dim: usize,
+    n_win: usize,
+    n_comp: usize,
+    pos: usize,
+    n_swa: usize,
+    kq_scale: f32,
+) -> Result<(), MetalError> {
+    if n_win == 0 || n_comp == 0 || n_win + n_comp > 2048 {
+        return Err(MetalError::invalid(
+            "attn_decode_hca: n_win/n_comp out of range",
+        ));
+    }
+    ctx.dispatch_sync(
+        "attn_decode_hca",
+        &[
+            BufferBinding::at(q.clone(), q_off, 0),
+            BufferBinding::at(kv.clone(), kv_off, 1),
+            BufferBinding::at(comp.clone(), comp_off, 2),
+            BufferBinding::at(sel.clone(), sel_off, 3),
+            BufferBinding::at(sinks.clone(), sinks_off, 4),
+            BufferBinding::at(out.clone(), out_off, 5),
+        ],
+        &[
+            n_head as u32,
+            head_dim as u32,
+            n_win as u32,
+            n_comp as u32,
+            pos as u32,
             n_swa as u32,
             kq_scale.to_bits(),
         ],

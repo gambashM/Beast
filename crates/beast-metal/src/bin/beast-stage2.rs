@@ -25,10 +25,10 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use beast_metal::error::MetalError;
-    use beast_metal::stage2::{Stage2Config, Stage2Runner};
+    use beast_metal::stage2::{HcaStep, Stage2Config, Stage2Runner};
     use beast_metal::transport::{
-        decode_request_into, encode_response_into, read_frame, send_frame, Header,
-        FLAG_HC_RESIDUAL_PRESENT, HEADER_LEN,
+        decode_request_with_hca, encode_response_into, read_frame, send_frame, HcaState, Header,
+        FLAG_HCA_STATE_PRESENT, FLAG_HC_RESIDUAL_PRESENT, HEADER_LEN,
     };
     use beast_metal::{gguf_stage2, warmup, MetalContext};
     use std::net::{TcpListener, TcpStream};
@@ -43,6 +43,7 @@ fn main() -> std::process::ExitCode {
     let mut listen = "127.0.0.1:7701".to_string();
     let mut model: Option<PathBuf> = None;
     let mut synthetic = false;
+    let mut hca_synthetic = false;
     let mut start_layer: u32 = 33;
     let mut end_layer: u32 = 40;
     let mut max_seq: usize = 1024;
@@ -62,6 +63,7 @@ fn main() -> std::process::ExitCode {
             "--listen" => listen = next(),
             "--model" => model = Some(PathBuf::from(next())),
             "--synthetic" => synthetic = true,
+            "--hca" => hca_synthetic = true,
             "--start-layer" => {
                 start_layer = next().parse().unwrap_or_else(|_| {
                     eprintln!("bad --start-layer");
@@ -127,9 +129,30 @@ fn main() -> std::process::ExitCode {
     );
 
     let mut runner = if synthetic {
-        let mut cfg = Stage2Config::synthetic();
+        let mut cfg = if hca_synthetic {
+            let mut c = Stage2Config::synthetic_hca();
+            // IQ blocks are 256 elems wide.
+            c.n_embd = 256;
+            c.n_ff = 256;
+            c
+        } else {
+            Stage2Config::synthetic()
+        };
         cfg.max_seq = max_seq.clamp(1, 1024);
-        match Stage2Runner::new_synthetic(ctx, cfg, seed) {
+        let result = if hca_synthetic {
+            Stage2Runner::new(
+                ctx,
+                cfg,
+                beast_metal::stage2::Stage2Weights::synthetic_with_expert_quant(
+                    &cfg,
+                    seed,
+                    beast_metal::quant::QuantType::IQ2_S,
+                ),
+            )
+        } else {
+            Stage2Runner::new_synthetic(ctx, cfg, seed)
+        };
+        match result {
             Ok(r) => r,
             Err(e) => return err(e),
         }
@@ -216,13 +239,22 @@ fn main() -> std::process::ExitCode {
                 0
             };
             let mut hc_buf = vec![0.0f32; hc_len];
-            let hdr = decode_request_into(
+            let has_hca = header.flags & FLAG_HCA_STATE_PRESENT != 0;
+            let mut hca_buf = HcaState::default();
+            let hdr = decode_request_with_hca(
                 &frame,
                 &mut hidden,
                 if has_hc { Some(&mut hc_buf) } else { None },
+                if has_hca { Some(&mut hca_buf) } else { None },
             )
             .map_err(|e: MetalError| e.to_string())?;
             let recv_us = t_recv.elapsed().as_micros() as u64;
+            let hca_step = has_hca.then(|| HcaStep {
+                rows: &hca_buf.comp_rows,
+                comp_dim: hca_buf.comp_dim,
+                topk32: &hca_buf.topk32,
+                cand: &hca_buf.cand,
+            });
 
             let t_step = Instant::now();
             let out = runner
@@ -232,6 +264,7 @@ fn main() -> std::process::ExitCode {
                     hdr.position as usize,
                     k,
                     full_logits,
+                    hca_step.as_ref(),
                 )
                 .map_err(|e: MetalError| e.to_string())?;
             let step_us = t_step.elapsed().as_micros() as u64;

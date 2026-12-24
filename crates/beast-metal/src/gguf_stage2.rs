@@ -48,9 +48,11 @@ pub fn gguf_type_info(ty: u32) -> Option<(usize, usize, &'static str)> {
     })
 }
 
-/// Quant types this crate can execute via `kernels::gemm`.
+/// Quant types this crate can execute via `kernels::gemm`. Includes the
+/// routed-expert IQ types (IQ2_XXS 16, IQ3_XXS 18, IQ2_S 22); IQ2_XS,
+/// IQ1_S and Q2_K/Q4_K remain inventoried-only.
 pub fn is_executable_type(ty: u32) -> bool {
-    matches!(ty, 0 | 8 | 13 | 14 | 30)
+    matches!(ty, 0 | 8 | 13 | 14 | 16 | 18 | 22 | 30)
 }
 
 #[derive(Debug, Clone)]
@@ -297,8 +299,8 @@ pub fn parse_shard_header(path: &Path) -> Result<ShardHeader, MetalError> {
     })
 }
 
-/// One selected Stage-2 tensor. `bytes` is `Some` only for executable
-/// types (F32/BF16/Q8_0/Q5_K/Q6_K); IQ*/Q2_K expert tensors are
+/// One selected Stage-2 tensor. `bytes` is `Some` for executable types
+/// (F32/BF16/Q8_0/Q5_K/Q6_K/IQ2_XXS/IQ3_XXS/IQ2_S); other types are
 /// inventoried with `bytes: None` and never buffered.
 #[derive(Debug, Clone)]
 pub struct LoadedTensor {
@@ -333,7 +335,7 @@ pub struct LoadedStage2 {
     pub tensors: Vec<LoadedTensor>,
     /// Bytes of executable tensor data actually buffered.
     pub buffered_bytes: u64,
-    /// Bytes of non-executable (IQ*/Q2_K) tensors inventoried only.
+    /// Bytes of non-executable tensors inventoried only.
     pub inventoried_only_bytes: u64,
 }
 
@@ -597,9 +599,47 @@ mod tests {
     }
 
     #[test]
+    fn iq_expert_tensor_is_buffered() {
+        // 3-D IQ2_S expert tensor [cols=256, rows=2, experts=2] (328 B):
+        // must be buffered (executable) with its shape preserved so
+        // Stage2Weights::from_loaded can slice per-expert matrices.
+        let dir = std::env::temp_dir().join(format!("beast-metal-gguf-iq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iq.gguf");
+        let mut out = Vec::new();
+        out.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        put_str(&mut out, "blk.33.ffn_gate_exps.weight");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        for d in [256u64, 2, 2] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&22u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let pad = (32 - out.len() % 32) % 32;
+        out.extend(std::iter::repeat_n(0u8, pad));
+        out.extend(std::iter::repeat_n(0x3Cu8, 328));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&out).unwrap();
+        let loaded = load_stage2(&path, 33, 40, 1 << 20).unwrap();
+        let t = loaded.get("blk.33.ffn_gate_exps.weight").unwrap();
+        assert_eq!(t.shape, vec![256, 2, 2]);
+        assert_eq!(t.bytes.as_ref().unwrap().len(), 328);
+        assert_eq!(loaded.buffered_bytes, 328);
+        assert_eq!(loaded.inventoried_only_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unknown_type_fails_closed() {
         assert_eq!(gguf_type_info(99), None);
-        assert!(!is_executable_type(22)); // IQ2_S expert
+        assert!(is_executable_type(22)); // IQ2_S expert
+        assert!(is_executable_type(18)); // IQ3_XXS expert
+        assert!(is_executable_type(16)); // IQ2_XXS
+        assert!(!is_executable_type(17)); // IQ2_XS (not implemented)
+        assert!(!is_executable_type(19)); // IQ1_S (not implemented)
         assert!(is_executable_type(14)); // Q6_K
     }
 }

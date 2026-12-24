@@ -22,6 +22,7 @@ pub mod hc;
 pub mod ops;
 pub mod parity;
 pub mod quant;
+pub mod quant_tables;
 pub mod rope;
 pub mod transport;
 

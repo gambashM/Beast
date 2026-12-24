@@ -207,3 +207,71 @@ so real-shard header parsing is untested here.
 13 GPU parity + 3 stage-2 parity + 2 loopback). `cargo clippy
 --all-targets -- -D warnings` clean; `cargo fmt --check` clean. Still
 isolated: `git status` shows only `crates/beast-metal/`.
+
+## Part 3 — IQ routed experts + HCA ratio-1 attention
+
+### IQ GEMM kernels (Step 1)
+
+`gemm_iq2_xxs` / `gemm_iq2_s` / `gemm_iq3_xxs` in `shaders/kernels.metal`
+mirror the CPU Q8_K integer dots in `quant.rs` one-for-one (generated
+`constant` lookup tables from `beast-native/src/quant/tables_gen.rs`,
+shared with `src/quant_tables.rs`). GPU vs CPU, `m=2, n_rows=3,
+n_cols=512`:
+
+| format | max_rel | cosine |
+|--------|--------:|-------:|
+| IQ2_XXS | 6.785e-9 | 1.000000000 |
+| IQ2_S | 1.916e-8 | 1.000000000 |
+| IQ3_XXS | 1.243e-9 | 1.000000000 |
+
+All finite values of the three frozen goldens are bit-exact vs
+`dequantize_row`; the one NaN-scale block (fp16 `0x7d6e`) is accepted as
+any NaN because NaN payload/sign propagation differs between debug and
+release codegen. GGUF loader now buffers IQ expert tensors
+(`is_executable_type` includes 16/18/22); `Stage2Weights::from_loaded`
+slices 3-D expert tensors per expert. IQ2_S/IQ3_XXS are the L33-39
+formats; IQ2_XXS is implemented for completeness.
+
+### HCA ratio-1 attention (Step 2)
+
+Transport: flag bit 2 `FLAG_HCA_STATE_PRESENT` on the unchanged 60-byte
+header, with a 16-byte sub-header (`n_comp, comp_dim, n_topk, n_cand`)
+then comp rows, `topk32`, `cand`. At M=1 with real geometry the HCA
+state adds **4,636 bytes** (16 + 640×4 comp row + 512×4 topk32 + 3×4
+cand); worst case with a full 2,048-entry candidate list it is 12,816
+bytes. The runner appends one comp row per token into an HCA cache
+reset at `pos == 0`; layers before the indexer layer use `topk32`,
+the indexer layer computes its own top-k (RoPE'd `idx_qb`, scaled
+`idx_proj`, relu-weighted tail scores, visibility `j < pos+1`,
+candidate-block mask), and later layers reuse it. GPU side:
+`attn_decode_hca` (window keys then compressed-latent keys, sink
+softmax, `n_win + n_comp <= 2048`).
+
+Multi-layer GPU vs `forward_cpu` parity, pos 0..3 (release), thresholds
+`max_rel <= 1e-4`, `cosine >= 0.99999`, exact argmax/top-k, no
+NaN/Inf — all four runs (window+F32, window+IQ2_XXS, HCA+IQ2_S,
+HCA+IQ3_XXS) pass; observed `max_rel` 3.07e-7 .. 6.98e-7, `max_abs`
+<= 1.67e-6, cosine 1.000000000, compute 28-50 ms. TCP loopback
+(`loopback_hca_iq_experts`, `--hca` + IQ2_S) matches the CPU reference
+over 4 steps and reproduces step 0 on reconnect.
+
+### Remaining deviations
+
+- RoPE in both attention paths uses the plain cache; the real
+  compressed regime (`freq_scale` 1/16, `corr_dims` [15, 25],
+  `freq_base` 160000) is not yet implemented — the HCA path is
+  exact-math only under the plain cache on synthetic geometry.
+- The indexer layer's `idx_qb`/`idx_proj` run as F32 synthetic weights
+  in tests; the real file stores them BF16 (runner handles BF16 via
+  host-side activation conversion).
+- GGUF loader still validated only by synthetic fixtures; no real
+  DeepSeek-V4.1 shard was available locally.
+- `max_seq` cap for the HCA kernel is 2048 total keys; real
+  128-window + up to 512 comp rows fits comfortably.
+
+### Verification (Part 3)
+
+`cargo test -j 4` and `--release`: **66 passed, 0 failed** each
+(40 lib + 17 GPU parity + 6 stage-2 parity + 3 loopback).
+`cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
+clean. Still isolated: `git status` shows only `crates/beast-metal/`.

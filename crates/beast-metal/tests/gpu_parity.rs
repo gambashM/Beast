@@ -158,6 +158,90 @@ fn gemm_q5_k_parity() {
     );
 }
 
+fn iq_gemm_parity(wt: QuantType, seed: u64, bb: usize) {
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2usize, 3usize, 512usize);
+    let mut rng = Lcg(seed);
+    let mut w = vec![0u8; n_rows * (n_cols / 256) * bb];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(bb) {
+        set_half(blk, 0, 0.5);
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let got = kernels::gemm(&c, wt, &w, n_rows, n_cols, &x, m).unwrap();
+    let want = gemm_ref(wt, &w, n_rows, n_cols, &x, m);
+    let p = beast_metal::parity::parity(&got, &want);
+    eprintln!(
+        "{:?}: max_rel {:.3e} max_abs {:.3e} cosine {:.9}",
+        wt, p.max_rel, p.max_abs, p.cosine
+    );
+    assert_parity(&got, &want, wt.name());
+}
+
+#[test]
+fn gemm_iq2_xxs_parity() {
+    iq_gemm_parity(QuantType::IQ2_XXS, 0x0202_0000_0000_00B2, 66);
+}
+
+#[test]
+fn gemm_iq2_s_parity() {
+    iq_gemm_parity(QuantType::IQ2_S, 0x0210_0000_0000_00B2, 82);
+}
+
+#[test]
+fn gemm_iq3_xxs_parity() {
+    iq_gemm_parity(QuantType::IQ3_XXS, 0x0303_0000_0000_00B3, 98);
+}
+
+#[test]
+fn iq_dequant_matches_golden_bit_exact() {
+    // CPU dequant vs the frozen-oracle goldens (read-only, sibling crate).
+    // File format: 'BNQ1' | u32 gguf_type | u32 n_blocks | u32 block_bytes |
+    // u32 out_elems | blocks | n_blocks*out_elems*u32 expected f32 bits.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../beast-native/tests/golden");
+    for (fname, qt) in [
+        ("iq2_xxs.bin", QuantType::IQ2_XXS),
+        ("iq2_s.bin", QuantType::IQ2_S),
+        ("iq3_xxs.bin", QuantType::IQ3_XXS),
+    ] {
+        let data = std::fs::read(dir.join(fname)).unwrap_or_else(|e| panic!("{fname}: {e}"));
+        assert_eq!(
+            u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            0x314E_5142
+        );
+        let gguf_type = i64::from(u32::from_le_bytes(data[4..8].try_into().unwrap()));
+        let n_blocks = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let block_bytes = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let out_elems = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+        assert_eq!(gguf_type, qt as i64, "{fname}: gguf type");
+        assert_eq!(block_bytes, qt.block_bytes(), "{fname}: block bytes");
+        let blocks = &data[20..20 + n_blocks * block_bytes];
+        let exp_bits: Vec<u32> = data[20 + n_blocks * block_bytes..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(exp_bits.len(), n_blocks * out_elems);
+        let mut dst = vec![0.0f32; n_blocks * out_elems];
+        beast_metal::quant::dequantize_row(qt, blocks, &mut dst).unwrap();
+        for (i, (&got, &exp)) in dst.iter().zip(exp_bits.iter()).enumerate() {
+            // The goldens contain a NaN-scale block (fp16 0x7d6e); NaN
+            // payload/sign propagation differs between debug and release
+            // codegen, so accept any NaN when the golden is NaN. All
+            // finite/Inf values must remain bit-exact.
+            let exp_val = f32::from_bits(exp);
+            assert!(
+                exp_val.is_nan() && got.is_nan() || got.to_bits() == exp,
+                "{fname}: element {i} bit mismatch: got {:#x} ({got}), expected {exp:#x} ({exp_val})",
+                got.to_bits()
+            );
+        }
+    }
+}
+
 #[test]
 fn gemm_q6_k_synthetic_vocab_argmax() {
     // Full 129,280-row Q6_K projection (one 256-wide block per row,

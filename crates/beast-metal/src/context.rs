@@ -18,6 +18,9 @@ pub const KERNEL_NAMES: &[&str] = &[
     "gemm_q8_0",
     "gemm_q6_k",
     "gemm_q5_k",
+    "gemm_iq2_xxs",
+    "gemm_iq3_xxs",
+    "gemm_iq2_s",
     "rmsnorm",
     "rmsnorm_weighted",
     "swiglu_clamp",
@@ -29,6 +32,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "rope",
     "kv_append",
     "attn_decode",
+    "attn_decode_hca",
 ];
 
 /// Binding of one `MTLBuffer` into a kernel argument slot.
