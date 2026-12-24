@@ -103,6 +103,19 @@ enum Cmd {
         /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
         #[arg(long)]
         slab_gb: Option<usize>,
+        /// N3-3 Step 1: KV storage dtype — fp16 (default, bit-exact) |
+        /// fp8 (E4M3) | fp4 (E2M1, RoPE-protected). Env mirror:
+        /// BEAST_NATIVE_KV_DTYPE.
+        #[arg(long)]
+        kv_dtype: Option<String>,
+        /// N3-3 Step 3: KV-snapshot cache dir (default: BEAST_NATIVE_KV_SNAPSHOT_DIR
+        /// else temp_dir()/beast-kv-cache). Replay 1 is dense recompute, so
+        /// snapshots are not used there (accepted for CLI symmetry).
+        #[arg(long)]
+        kv_snapshot_dir: Option<PathBuf>,
+        /// Disable KV snapshots (env mirror: BEAST_NATIVE_NO_KV_SNAPSHOT=1).
+        #[arg(long)]
+        no_kv_snapshot: bool,
         /// Cross-check the tensor table against live shard headers.
         #[arg(long)]
         validate: bool,
@@ -157,6 +170,19 @@ enum Cmd {
         /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
         #[arg(long)]
         slab_gb: Option<usize>,
+        /// N3-3 Step 1: KV storage dtype — fp16 (default, bit-exact) |
+        /// fp8 (E4M3) | fp4 (E2M1, RoPE-protected). Env mirror:
+        /// BEAST_NATIVE_KV_DTYPE.
+        #[arg(long)]
+        kv_dtype: Option<String>,
+        /// N3-3 Step 3: KV-snapshot cache dir (default: BEAST_NATIVE_KV_SNAPSHOT_DIR
+        /// else temp_dir()/beast-kv-cache). Used with --incr only: save after
+        /// the dense prefill, warm-restore (skip prefill) on the next run.
+        #[arg(long)]
+        kv_snapshot_dir: Option<PathBuf>,
+        /// Disable KV snapshots (env mirror: BEAST_NATIVE_NO_KV_SNAPSHOT=1).
+        #[arg(long)]
+        no_kv_snapshot: bool,
         #[arg(long)]
         validate: bool,
     },
@@ -175,6 +201,9 @@ fn main() {
             gpu_dense_layers,
             fast_kernels,
             slab_gb,
+            kv_dtype,
+            kv_snapshot_dir,
+            no_kv_snapshot,
             validate,
         } => {
             if fast_kernels {
@@ -189,7 +218,10 @@ fn main() {
                 max_tokens,
                 gpu_dense_layers,
                 slab_gb,
+                kv_dtype,
                 validate,
+                kv_snapshot_dir,
+                no_kv_snapshot,
             )
         }
         Cmd::Replay2 {
@@ -206,6 +238,9 @@ fn main() {
             gpu_dense_layers,
             fast_kernels,
             slab_gb,
+            kv_dtype,
+            kv_snapshot_dir,
+            no_kv_snapshot,
             validate,
         } => {
             if fast_kernels {
@@ -224,11 +259,57 @@ fn main() {
                 node,
                 gpu_dense_layers,
                 slab_gb,
+                kv_dtype,
                 validate,
+                kv_snapshot_dir,
+                no_kv_snapshot,
             )
         }
     };
     std::process::exit(code);
+}
+
+/// Resolve `--kv-dtype` (flag wins) or `BEAST_NATIVE_KV_DTYPE`; default
+/// fp16. Unknown values are a usage error (exit 2), never a silent fallback.
+fn resolve_kv_dtype(arg: &Option<String>) -> Result<beast_native::quant::KvDtype, i32> {
+    let raw = arg.clone().or_else(|| {
+        std::env::var("BEAST_NATIVE_KV_DTYPE")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    match raw {
+        None => Ok(beast_native::quant::KvDtype::Fp16),
+        Some(s) => match beast_native::quant::KvDtype::from_name(&s) {
+            Some(dt) => Ok(dt),
+            None => {
+                eprintln!("beast-native-parity: --kv-dtype {s:?}: expected fp16|fp8|fp4");
+                Err(2)
+            }
+        },
+    }
+}
+
+/// N3-3 Step 3: model/hparams/kv-dtype digest for KV snapshots — hparams
+/// plus shard layout identity from the tensor table (shards, tensor count,
+/// total bytes, model-dir leaf name; never a full path).
+fn kv_digest(eng: &Engine, dt: beast_native::quant::KvDtype) -> u64 {
+    let t = &eng.model.table;
+    let leaf = eng
+        .model_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    beast_native::kv_snapshot::digest(
+        &eng.model.hparams,
+        dt,
+        &format!(
+            "{}|{}|{}|{}",
+            t.shards.join(","),
+            t.n_tensors,
+            t.total_tensor_bytes,
+            leaf
+        ),
+    )
 }
 
 /// Opt-in FAST kernel pack (N3-1 Step 2 owner decision 2026-12-22): select
@@ -394,6 +475,28 @@ fn dump_slab_stats(eng: &Engine) {
     }
 }
 
+/// End-of-run N3-3 Step 2 slot-keeping telemetry. `kv_bytes_vram` is the
+/// pinned resident tier's logical fp16 bytes (no separate VRAM KV tier
+/// exists — KV is CPU-resident); `kv_bytes_ddr5` is the cold tier bytes.
+fn dump_kv_stats(backend: &WiredBackend) {
+    let s = backend.kv_stats();
+    eprintln!(
+        "kv-stats: dtype={} kv_bytes_vram={} kv_bytes_ddr5={} kv_hit_rate={:.4} attn_ms_per_tok={:.4} hits={} misses={} prefetch_loads={} prefetches_queued={} evictions={} pinned_rows_per_layer={} cold_layers={}",
+        s.dtype.name(),
+        s.kv_bytes_vram,
+        s.kv_bytes_ddr5,
+        s.kv_hit_rate,
+        s.attn_ms_per_tok,
+        s.hits,
+        s.misses,
+        s.prefetch_loads,
+        s.prefetches_queued,
+        s.evictions,
+        s.pinned_rows_per_layer,
+        s.cold_rows,
+    );
+}
+
 /// Dump the CUDA phase counters + engine ms/forward split (BEAST_NATIVE_GPU_STATS).
 fn dump_gpu_stats() {
     if std::env::var_os("BEAST_NATIVE_GPU_STATS").is_none() {
@@ -435,7 +538,10 @@ fn replay1(
     max_tokens: Option<usize>,
     gpu_dense_layers: Option<usize>,
     slab_gb: Option<usize>,
+    kv_dtype: Option<String>,
     validate: bool,
+    _kv_snapshot_dir: Option<PathBuf>,
+    _no_kv_snapshot: bool,
 ) -> i32 {
     let dir = model_dir(md);
     let tp = table.map(|p| p.to_path_buf()).unwrap_or_else(default_table);
@@ -447,6 +553,10 @@ fn replay1(
         eprintln!("SKIP: tensor table absent {}", tp.display());
         return 0;
     }
+    // Dense recompute rewrites every KV buffer from `cur`, so a snapshot
+    // restore cannot skip any work here; the flag is accepted for CLI
+    // symmetry with replay2 --incr.
+    eprintln!("kv-snapshot: replay1 dense — snapshots not used");
 
     // input tokens from the frozen capture
     let text = match std::fs::read_to_string(diag_in) {
@@ -503,6 +613,11 @@ fn replay1(
         Ok(b) => b,
         Err(e) => return report_err(&e),
     };
+    let dt = match resolve_kv_dtype(&kv_dtype) {
+        Ok(dt) => dt,
+        Err(code) => return code,
+    };
+    backend.set_kv_dtype(dt);
     let hp = eng.model.hparams.clone();
     let node = node.unwrap_or_else(default_node);
 
@@ -515,6 +630,7 @@ fn replay1(
     eprintln!("replay1: prefill wall {:.1}s", t0.elapsed().as_secs_f64());
     dump_gpu_stats();
     dump_slab_stats(&eng);
+    dump_kv_stats(&backend);
 
     let cap = diag_from_logits(&node, &tokens, &logits, hp.eos_id, DIAG_TOPK_K);
     let json = serde_json::to_string_pretty(&cap.to_json()).expect("serialize diag");
@@ -541,7 +657,10 @@ fn replay2(
     node: Option<String>,
     gpu_dense_layers: Option<usize>,
     slab_gb: Option<usize>,
+    kv_dtype: Option<String>,
     validate: bool,
+    kv_snapshot_dir: Option<PathBuf>,
+    no_kv_snapshot: bool,
 ) -> i32 {
     let dir = model_dir(md);
     let tp = table.map(|p| p.to_path_buf()).unwrap_or_else(default_table);
@@ -583,6 +702,11 @@ fn replay2(
         Ok(b) => b,
         Err(e) => return report_err(&e),
     };
+    let dt = match resolve_kv_dtype(&kv_dtype) {
+        Ok(dt) => dt,
+        Err(code) => return code,
+    };
+    backend.set_kv_dtype(dt);
     let hp = eng.model.hparams.clone();
     let node = node.unwrap_or_else(default_node);
 
@@ -603,6 +727,16 @@ fn replay2(
     // N2-1: incremental mode keeps the backend state persistent across
     // forwards (dense prefill first, then append-only single-token steps).
     backend.set_streaming(incr);
+    // N3-3 Step 3: KV snapshots only in --incr mode (see kv_snapshot.rs:
+    // dense recompute rewrites KV per layer, so restore cannot help there).
+    if incr {
+        if let Some(sdir) = beast_native::kv_snapshot::resolve_snapshot_dir(
+            kv_snapshot_dir.as_deref(),
+            no_kv_snapshot,
+        ) {
+            backend.set_kv_snapshot(sdir, kv_digest(&eng, dt));
+        }
+    }
 
     // raw logits dump (f32 LE, appended per forward) — byte-compare dense vs
     // incremental runs to prove delta exactly 0.0.
@@ -622,19 +756,34 @@ fn replay2(
     };
 
     // first prefill: its final-position logits predict token #1 and feed the
-    // diag capture (llama-bench.cpp:2186-2199 semantics)
-    let t0 = Instant::now();
-    let logits0 = match run_forward(&mut eng, &tokens, &mut backend) {
-        Ok(l) => l,
-        Err(e) => return report_err(&e),
-    };
-    let prefill_s = t0.elapsed().as_secs_f64();
-    eprintln!("replay2: prefill wall {prefill_s:.1}s (timing check, ENGINE-DESIGN.md §6.2)");
-    if let Err(e) = dump(&logits0) {
-        eprintln!("replay2: logits dump failed: {e}");
-        return 2;
+    // diag capture (llama-bench.cpp:2186-2199 semantics). N3-3 Step 3 warm
+    // restore: on a snapshot hit the dense prefill is skipped and step 0 of
+    // the loop below replays the last prompt token as a single-token step
+    // over the restored KV (bit-identical logits); `first_logits` captures
+    // it for the diag capture either way.
+    let warm = incr && backend.try_restore_kv_snapshot(&tokens);
+    let mut first_logits: Option<Vec<f32>> = None;
+    if !warm {
+        let t0 = Instant::now();
+        let logits0 = match run_forward(&mut eng, &tokens, &mut backend) {
+            Ok(l) => l,
+            Err(e) => return report_err(&e),
+        };
+        let prefill_s = t0.elapsed().as_secs_f64();
+        eprintln!("replay2: prefill wall {prefill_s:.1}s (timing check, ENGINE-DESIGN.md §6.2)");
+        if let Err(e) = dump(&logits0) {
+            eprintln!("replay2: logits dump failed: {e}");
+            return 2;
+        }
+        if incr {
+            if let Err(e) = backend.save_kv_snapshot(&tokens) {
+                eprintln!("kv-snapshot: save failed ({e}) — continuing without cache");
+            }
+        }
+        first_logits = Some(logits0);
+    } else {
+        eprintln!("replay2: warm restore — dense prefill skipped");
     }
-    let mut cap = diag_from_logits(&node, &tokens, &logits0, hp.eos_id, DIAG_TOPK_K);
 
     // greedy decode. DENSE: full-sequence recompute per step (step 0
     // redundantly re-derives the prefill logits). INCREMENTAL: step 0 reuses
@@ -642,7 +791,11 @@ fn replay2(
     // the just-appended token at its position (bit-identical logits — see
     // engine::run_forward_at / attention::build_attention41_step).
     let mut gen_ids: Vec<u32> = Vec::with_capacity(gen_count);
-    let mut pending: Option<Vec<f32>> = if incr { Some(logits0) } else { None };
+    let mut pending: Option<Vec<f32>> = if incr && !warm {
+        first_logits.clone()
+    } else {
+        None
+    };
     // N3-1 Step 3: STEP-ONLY phase split (the dump_phases averages mix the
     // nt>1 prefill forward in; the dense ms/tok target is the nt=1 decode
     // step). Snapshot around the step loop; forwards counted below.
@@ -671,6 +824,9 @@ fn replay2(
         if let Err(e) = dump(&logits) {
             eprintln!("replay2: logits dump failed: {e}");
             return 2;
+        }
+        if first_logits.is_none() {
+            first_logits = Some(logits.clone());
         }
         let mut logits = logits;
         if ignore_eos {
@@ -740,6 +896,19 @@ fn replay2(
         );
     }
     let greedy: Vec<i32> = gen_ids.iter().map(|&t| t as i32).collect();
+    let mut cap = match first_logits {
+        Some(l) => diag_from_logits(
+            &node,
+            &tokens[..tokens.len() - gen_ids.len().min(tokens.len())],
+            &l,
+            hp.eos_id,
+            DIAG_TOPK_K,
+        ),
+        None => {
+            eprintln!("replay2: no logits produced (gen 0?)");
+            return 2;
+        }
+    };
     cap = cap.with_greedy(greedy);
 
     // greedy TEXT: prompt (newline popped) + detokenized generation — the
@@ -751,6 +920,7 @@ fn replay2(
     }
     dump_gpu_stats();
     dump_slab_stats(&eng);
+    dump_kv_stats(&backend);
 
     let json = serde_json::to_string_pretty(&cap.to_json()).expect("serialize diag");
     match write_out(out, &json) {

@@ -547,6 +547,45 @@ int beast_io_read_batch_direct(beast_io_file *f, const beast_io_job *jobs,
     return rc;
 }
 
+/* N3-3 Step 3: one-shot Direct I/O write. Synchronous WriteFile (no
+ * OVERLAPPED flag needed for a single sequential write); alignment of
+ * offset (0), length and buffer is the caller's contract, validated
+ * here so a bad caller fails loud instead of hitting ERROR_INVALID_USER_BUFFER. */
+int beast_io_write_direct(const char *path, const uint8_t *buf, uint64_t len) {
+    if (!path || !buf || len == 0 || (len & BEAST_IO_ALIGN_MASK) != 0 ||
+        ((uintptr_t)buf & BEAST_IO_ALIGN_MASK) != 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_FLAG_NO_BUFFERING, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    uint64_t done = 0;
+    int rc = 0;
+    while (done < len) {
+        uint64_t rem = len - done;
+        if (rem > BEAST_IO_MAX) rem = BEAST_IO_MAX;
+        DWORD got = 0;
+        if (!WriteFile(h, buf + done, (DWORD)rem, &got, NULL)) {
+            rc = -1;
+            break;
+        }
+        if (got == 0) {
+            SetLastError(ERROR_WRITE_FAULT);
+            rc = -1;
+            break;
+        }
+        done += got;
+    }
+    if (rc == 0 && !FlushFileBuffers(h)) {
+        rc = -1;
+    }
+    CloseHandle(h);
+    return rc;
+}
+
 /* Drain every slot with a submitted-but-unreaped ReadFile (error path only:
  * the I/O cannot be safely cancelled mid-ReadFile, so we wait it out). */
 static void drain(beast_io_file *f) {

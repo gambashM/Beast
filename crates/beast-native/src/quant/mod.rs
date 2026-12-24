@@ -15,6 +15,7 @@ mod dense_gemv;
 mod dequant;
 mod fp16;
 mod gemv;
+mod kv;
 mod matmul;
 mod q8k_gemv;
 mod tables_gen;
@@ -23,6 +24,11 @@ pub use dense_gemv::{dense_matmul, quantize_act_q8_0_soa};
 pub use dequant::{dequantize_row, QuantError};
 pub use fp16::{f32_to_fp16, fp16_to_f32};
 pub use gemv::{expert_matmul, expert_mgemm};
+pub use kv::{
+    accumulate_segment, decode_segment, dot_segment, encode_e2m1, encode_e4m3, encode_row,
+    encode_segment, fp4_e2m1_table, fp8_e4m3_table, packed_row_len, packed_segment_len,
+    packed_segment_offset, KvDtype, FP4_BLOCK, FP4_MAX, FP8_MAX,
+};
 pub use matmul::{
     bf16_bits_to_f32, dot_row, f32_to_bf16_bits, matmul, nearest_int, quantize_act,
     quantize_row_q8_0, quantize_row_q8_k, ActQ, MatmulError, Q8KBlock, Q8_0Block,

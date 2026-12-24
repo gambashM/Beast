@@ -72,7 +72,7 @@ use crate::ops::rmsnorm::{mul_weight_row, rms_norm_row};
 use crate::ops::rope::{rope_apply, rope_apply_back, RopeRegime};
 use crate::ops::softmax::softmax_row_sinks;
 use crate::ops::topk::top_k_indices;
-use crate::quant::{dense_matmul, f32_to_fp16, fp16_to_f32, MatmulError, QuantType};
+use crate::quant::{dense_matmul, f32_to_fp16, fp16_to_f32, KvDtype, MatmulError, QuantType};
 
 /// Attention-layer errors.
 #[derive(Debug, Error)]
@@ -484,6 +484,60 @@ pub struct Dsv4State {
     /// per indexer-source layer (indexed by topk_src): [nt][k_sel] comp-row
     /// ids (None until the source runs).
     topk: Vec<Option<Vec<u32>>>,
+    /// N3-3 Step 1: KV storage dtype. `Fp16` (default) keeps the f32
+    /// (F16-rounded at store) buffers above — byte-identical to the
+    /// pre-N3-3 path. `Fp8`/`Fp4` pack rows into `*_packed` instead and
+    /// attention/indexer reads dequantize fused, per row, inside the
+    /// dot/accumulate loops (`quant::kv`).
+    dtype: KvDtype,
+    /// RoPE tail width (n_rot) — the protected segment suffix of every
+    /// stored row (0 when dtype == Fp16; packed storage is never built).
+    n_rot: usize,
+    /// Packed window K: per layer, concatenated `encode_segment` rows of
+    /// width `window_k_dim` (rope tail `n_rot`).
+    window_k_packed: Vec<Option<Vec<u8>>>,
+    /// Packed comp rows: per source layer, concatenated `encode_row` rows
+    /// of segments [(0, window_k_dim), (window_k_dim, comp_row_dim - window_k_dim)].
+    comp_rows_packed: Vec<Option<Vec<u8>>>,
+    // ---- N3-3 Step 2: hot slot-keeping ----
+    /// Slot-keeping master switch (default on). Off = Step-1 storage
+    /// behaviour only (no resident copies, no prefetch staging).
+    slot_keeping: bool,
+    /// Pinned sink window-K rows: per layer, `n_sink` F16-rounded f32 rows
+    /// (position < n_sink). Built only for compressed dtypes (Fp16 already
+    /// keeps every window row in `window_k`); never evicted.
+    resident_sink: Vec<Option<Vec<Vec<f32>>>>,
+    /// Pinned sliding-window window-K rows: per layer, `(pos, F16-rounded
+    /// row)` ring capped at `n_swa` entries (streaming) or the last `n_swa`
+    /// rows of the dense batch. Oldest non-sink rows evict as the window
+    /// slides. Compressed dtypes only.
+    resident_recent: Vec<Vec<(usize, Vec<f32>)>>,
+    /// First `n_sink` window-K positions are pinned resident. The sink
+    /// logit itself is a per-head scalar in `softmax_row_sinks`
+    /// (ops/softmax.rs:42-54, denominator-only); the codebase has no
+    /// token-indexed sink list, so the pinned "sink tokens" are the
+    /// first `n_sink` positions (classic attention-sink convention).
+    n_sink: usize,
+    /// Sliding-window width (`cfg.n_swa`, 128 real model): window-K rows
+    /// within `n_swa` positions of the current query are pinned resident.
+    n_swa: usize,
+    /// Cold comp rows staged by `drain_prefetch`: `(src, row) -> packed
+    /// row bytes`. Attention reads staged rows from here (hit) instead of
+    /// the packed buffer (miss). Compressed dtypes only.
+    cold_stage: std::collections::BTreeMap<(usize, usize), Vec<u8>>,
+    /// Prefetch queue: `(src, row)` ids awaiting drain, in queue order.
+    prefetch_pending: std::collections::VecDeque<(usize, usize)>,
+    /// Rows already staged or prefetched (dedup for queue/drain).
+    prefetched: std::collections::HashSet<(usize, usize)>,
+    /// Slot-keeping counters (see `KvStats`).
+    kv_hits: u64,
+    kv_misses: u64,
+    kv_prefetch_loads: u64,
+    kv_prefetches_queued: u64,
+    kv_evictions: u64,
+    /// Attention key-scoring time (all three build paths), ns + queries.
+    attn_ns: u64,
+    attn_queries: u64,
     /// k_sel per indexer-source layer = min(n_comp, indexer_top_k).
     topk_k: Vec<usize>,
     /// level-1 candidate block ids at cand_src: [nt][k_b].
@@ -509,8 +563,263 @@ pub struct Dsv4State {
     cand_rows: Option<Vec<Vec<u32>>>,
 }
 
+/// N3-3 Step 2 slot-keeping telemetry (see `Dsv4State::kv_stats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KvStats {
+    /// Pinned resident tier, logical fp16 bytes (not measured VRAM).
+    pub kv_bytes_vram: usize,
+    /// Cold tier bytes (packed comp rows; logical fp16 in Fp16 mode).
+    pub kv_bytes_ddr5: usize,
+    /// Resident/prefetched key reads / all key reads (0..=1).
+    pub kv_hit_rate: f64,
+    /// Attention key-scoring ms per query token.
+    pub attn_ms_per_tok: f64,
+    pub hits: u64,
+    pub misses: u64,
+    pub prefetch_loads: u64,
+    pub prefetches_queued: u64,
+    /// Recent-ring evictions (non-sink rows sliding out of the window).
+    pub evictions: u64,
+    /// Pinned window-K rows per layer (sinks + recent window).
+    pub pinned_rows_per_layer: usize,
+    /// Number of layers/sources with stored comp rows.
+    pub cold_rows: usize,
+    pub dtype: KvDtype,
+}
+
+impl KvStats {
+    /// Additive merge (WiredBackend accumulates across forwards).
+    pub fn add(&mut self, o: &KvStats) {
+        self.kv_bytes_vram = self.kv_bytes_vram.max(o.kv_bytes_vram);
+        self.kv_bytes_ddr5 = self.kv_bytes_ddr5.max(o.kv_bytes_ddr5);
+        self.hits += o.hits;
+        self.misses += o.misses;
+        self.prefetch_loads += o.prefetch_loads;
+        self.prefetches_queued += o.prefetches_queued;
+        self.evictions += o.evictions;
+        self.pinned_rows_per_layer = self.pinned_rows_per_layer.max(o.pinned_rows_per_layer);
+        self.cold_rows = self.cold_rows.max(o.cold_rows);
+        self.dtype = o.dtype;
+        let denom = self.hits + self.misses;
+        self.kv_hit_rate = if denom == 0 {
+            0.0
+        } else {
+            self.hits as f64 / denom as f64
+        };
+        // attn_ms_per_tok is a per-state ratio; accumulation keeps the
+        // latest state's value (parity dumps read the final forward's).
+        self.attn_ms_per_tok = o.attn_ms_per_tok;
+    }
+}
+
+/// N3-3 Step 3: serializable image of a `Dsv4State` (all buffers the
+/// attention kernels read, plus the compressor scratch a streaming step
+/// needs to pool an incomplete trailing group). Excludes the volatile
+/// slot-keeping bookkeeping (prefetch queue / staging / counters) — those
+/// are rebuilt deterministically on restore; the resident-tier ROWS
+/// themselves are included because they are F16-rounded copies that cannot
+/// be re-derived from packed bytes (see `kv_snapshot`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SnapshotFields {
+    pub n_tokens: usize,
+    pub n_layer: usize,
+    pub window_k_dim: usize,
+    pub comp_row_dim: usize,
+    pub n_rot: usize,
+    pub n_sink: usize,
+    pub n_swa: usize,
+    pub slot_keeping: bool,
+    pub dtype: KvDtype,
+    pub window_k: Vec<Option<Vec<f32>>>,
+    pub comp_rows: Vec<Option<Vec<f32>>>,
+    pub topk: Vec<Option<Vec<u32>>>,
+    pub topk_k: Vec<usize>,
+    pub cand_sel: Option<Vec<u32>>,
+    pub cand_k: usize,
+    pub comp_scratch: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+    pub window_k_packed: Vec<Option<Vec<u8>>>,
+    pub comp_rows_packed: Vec<Option<Vec<u8>>>,
+    pub resident_sink: Vec<Option<Vec<Vec<f32>>>>,
+    pub resident_recent: Vec<Vec<(usize, Vec<f32>)>>,
+}
+
 impl Dsv4State {
+    /// N3-3 Step 3: export the serializable image of this state.
+    pub(crate) fn snapshot_fields(&self) -> SnapshotFields {
+        SnapshotFields {
+            n_tokens: self.n_tokens,
+            n_layer: self.window_k.len(),
+            window_k_dim: self.window_k_dim,
+            comp_row_dim: self.comp_row_dim,
+            n_rot: self.n_rot,
+            n_sink: self.n_sink,
+            n_swa: self.n_swa,
+            slot_keeping: self.slot_keeping,
+            dtype: self.dtype,
+            window_k: self.window_k.clone(),
+            comp_rows: self.comp_rows.clone(),
+            topk: self.topk.clone(),
+            topk_k: self.topk_k.clone(),
+            cand_sel: self.cand_sel.clone(),
+            cand_k: self.cand_k,
+            comp_scratch: self.comp_scratch.clone(),
+            window_k_packed: self.window_k_packed.clone(),
+            comp_rows_packed: self.comp_rows_packed.clone(),
+            resident_sink: self.resident_sink.clone(),
+            resident_recent: self.resident_recent.clone(),
+        }
+    }
+
+    /// N3-3 Step 3: install a snapshot image, replacing every data buffer.
+    /// Prefetch/staging/counter state resets to fresh (deterministic rebuild
+    /// on the next attention read); resident rows come from the image.
+    pub(crate) fn install_snapshot(&mut self, f: SnapshotFields) {
+        debug_assert_eq!(f.n_layer, self.window_k.len());
+        self.n_tokens = f.n_tokens;
+        self.window_k_dim = f.window_k_dim;
+        self.comp_row_dim = f.comp_row_dim;
+        self.n_rot = f.n_rot;
+        self.n_sink = f.n_sink;
+        self.n_swa = f.n_swa;
+        self.slot_keeping = f.slot_keeping;
+        self.dtype = f.dtype;
+        self.window_k = f.window_k;
+        self.comp_rows = f.comp_rows;
+        self.topk = f.topk;
+        self.topk_k = f.topk_k;
+        self.cand_sel = f.cand_sel;
+        self.cand_k = f.cand_k;
+        self.comp_scratch = f.comp_scratch;
+        self.window_k_packed = f.window_k_packed;
+        self.comp_rows_packed = f.comp_rows_packed;
+        self.resident_sink = f.resident_sink;
+        self.resident_recent = f.resident_recent;
+        self.cold_stage.clear();
+        self.prefetch_pending.clear();
+        self.prefetched.clear();
+        self.kv_hits = 0;
+        self.kv_misses = 0;
+        self.kv_prefetch_loads = 0;
+        self.kv_prefetches_queued = 0;
+        self.kv_evictions = 0;
+        self.attn_ns = 0;
+        self.attn_queries = 0;
+    }
+
+    /// N3-3 Step 3 (warm restore): drop the LAST token's window-K rows,
+    /// compressor-scratch rows, and any comp row a group completed on
+    /// that token (`n_tokens % ratio == 0` per source, via `ratios`), so
+    /// the streaming step at `n_tokens - 1` re-pushes/re-pools them from
+    /// its own `cur` bit-identically. Requires `n_tokens >= 1`; top-k /
+    /// cand are untouched (the step recomputes its own rows).
+    pub(crate) fn drop_last_token(&mut self, ratios: &[u32]) {
+        assert!(self.n_tokens >= 1, "drop_last_token on empty state");
+        let last = self.n_tokens - 1;
+        if self.dtype == KvDtype::Fp16 {
+            for slot in self.window_k.iter_mut().flatten() {
+                slot.truncate(last * self.window_k_dim);
+            }
+        } else {
+            let rl = self.window_packed_row_len();
+            for slot in self.window_k_packed.iter_mut().flatten() {
+                slot.truncate(last * rl);
+            }
+        }
+        // A comp group completed by the last token (n_tokens % ratio == 0)
+        // must be dropped too: the replay step re-pools it from the
+        // truncated scratch and asserts group order against comp_n_rows.
+        for (src, slot) in self.comp_rows.iter_mut().enumerate() {
+            if let Some(v) = slot {
+                if ratios
+                    .get(src)
+                    .is_some_and(|&r| r > 0 && self.n_tokens.is_multiple_of(r as usize))
+                {
+                    v.truncate(v.len().saturating_sub(self.comp_row_dim));
+                }
+            }
+        }
+        let packed_rl = self.comp_packed_row_len();
+        for (src, slot) in self.comp_rows_packed.iter_mut().enumerate() {
+            if let Some(v) = slot {
+                if ratios
+                    .get(src)
+                    .is_some_and(|&r| r > 0 && self.n_tokens.is_multiple_of(r as usize))
+                {
+                    v.truncate(v.len().saturating_sub(packed_rl));
+                }
+            }
+        }
+        for slot in self.comp_scratch.iter_mut().flatten() {
+            slot.0.truncate(last * self.window_k_dim);
+            slot.1.truncate(last * self.window_k_dim);
+        }
+        for ring in self.resident_recent.iter_mut() {
+            ring.retain(|(p, _)| *p != last);
+        }
+        self.n_tokens = last;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_window_k_for_test(&mut self, il: usize, rows: &[f32]) {
+        self.set_window_k(il, rows);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_comp_row_for_test(&mut self, src: usize, g: usize, row: &[f32]) {
+        self.set_comp_row(src, g, row);
+    }
+
     pub fn new(n_layer: usize, window_k_dim: usize, comp_row_dim: usize, n_tokens: usize) -> Self {
+        Self::with_dtype(
+            n_layer,
+            window_k_dim,
+            comp_row_dim,
+            n_tokens,
+            KvDtype::Fp16,
+            0,
+        )
+    }
+
+    /// N3-3 Step 1: dtype-aware constructor. `dtype == Fp16` is identical
+    /// to `new`; compressed dtypes pack every stored row at store time.
+    /// N3-3 Step 2: slot-keeping on with sink-only pinning (`n_swa = 0`);
+    /// wired uses `with_dtype_window` with the real `cfg.n_swa`.
+    pub fn with_dtype(
+        n_layer: usize,
+        window_k_dim: usize,
+        comp_row_dim: usize,
+        n_tokens: usize,
+        dtype: KvDtype,
+        n_rot: usize,
+    ) -> Self {
+        Self::with_dtype_window(
+            n_layer,
+            window_k_dim,
+            comp_row_dim,
+            n_tokens,
+            dtype,
+            n_rot,
+            1,
+            0,
+        )
+    }
+
+    /// N3-3 Step 2: dtype + slot-keeping window constructor. `n_sink`
+    /// first positions and the most recent `n_swa` window-K positions are
+    /// pinned in the resident (fp16) tier; all other KV stays in the cold
+    /// tier (packed `fp8`/`fp4`, or the fp16 buffer for `Fp16`).
+    #[allow(clippy::too_many_arguments)] // constructor mirrors with_dtype + window
+    pub fn with_dtype_window(
+        n_layer: usize,
+        window_k_dim: usize,
+        comp_row_dim: usize,
+        n_tokens: usize,
+        dtype: KvDtype,
+        n_rot: usize,
+        n_sink: usize,
+        n_swa: usize,
+    ) -> Self {
+        debug_assert!(dtype == KvDtype::Fp16 || n_rot > 0);
         Self {
             n_tokens,
             comp_row_dim,
@@ -524,7 +833,338 @@ impl Dsv4State {
             comp_scratch: (0..n_layer).map(|_| None).collect(),
             topk_rows: (0..n_layer).map(|_| None).collect(),
             cand_rows: None,
+            dtype,
+            n_rot,
+            window_k_packed: (0..n_layer).map(|_| None).collect(),
+            comp_rows_packed: (0..n_layer).map(|_| None).collect(),
+            slot_keeping: true,
+            resident_sink: (0..n_layer).map(|_| None).collect(),
+            resident_recent: vec![Vec::new(); n_layer],
+            n_sink,
+            n_swa,
+            cold_stage: std::collections::BTreeMap::new(),
+            prefetch_pending: std::collections::VecDeque::new(),
+            prefetched: std::collections::HashSet::new(),
+            kv_hits: 0,
+            kv_misses: 0,
+            kv_prefetch_loads: 0,
+            kv_prefetches_queued: 0,
+            kv_evictions: 0,
+            attn_ns: 0,
+            attn_queries: 0,
         }
+    }
+
+    /// N3-3 Step 2: enable/disable slot-keeping (resident copies +
+    /// prefetch staging). Numerics are unaffected either way in Fp16;
+    /// compressed modes read sink/recent rows from the fp16 resident
+    /// tier only when enabled.
+    pub fn set_slot_keeping(&mut self, on: bool) {
+        self.slot_keeping = on;
+    }
+
+    pub fn slot_keeping(&self) -> bool {
+        self.slot_keeping
+    }
+
+    pub fn n_sink(&self) -> usize {
+        self.n_sink
+    }
+
+    pub fn slot_n_swa(&self) -> usize {
+        self.n_swa
+    }
+
+    /// Pinned window-K positions for a sequence of `nt` rows: the first
+    /// `n_sink` positions plus the last `n_swa` positions (no double
+    /// count). The hot set is exactly these positions.
+    fn pinned_positions(nt: usize, n_sink: usize, n_swa: usize) -> usize {
+        let sink = n_sink.min(nt);
+        let recent = n_swa.min(nt.saturating_sub(sink));
+        sink + recent
+    }
+
+    /// Resident (pinned) window-K row `(il, u)`, if kept in the fp16
+    /// resident tier (compressed dtypes only; Fp16 reads `window_k`).
+    pub fn resident_window_row(&self, il: usize, u: usize) -> Option<&[f32]> {
+        if !self.slot_keeping || self.dtype == KvDtype::Fp16 {
+            return None;
+        }
+        if u < self.n_sink {
+            let rows = self.resident_sink.get(il)?.as_ref()?;
+            return rows.get(u).map(|v| v.as_slice());
+        }
+        self.resident_recent
+            .get(il)?
+            .iter()
+            .find(|(p, _)| *p == u)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Queue cold comp rows `(src, j)` for prefetch (slab
+    /// `queue_prefetch` shape: enqueue only, no data movement).
+    /// Already-staged rows are dropped; duplicates are deduped.
+    pub fn queue_prefetch(&mut self, src: usize, rows: &[u32]) {
+        if !self.slot_keeping {
+            return;
+        }
+        for &j in rows {
+            let key = (src, j as usize);
+            if !self.prefetched.contains(&key) && !self.prefetch_pending.contains(&key) {
+                self.prefetch_pending.push_back(key);
+                self.kv_prefetches_queued += 1;
+            }
+        }
+    }
+
+    /// Queue every comp row `0..n_rows` of source `src` (dense schedule:
+    /// ahead of the whole attention section).
+    pub fn queue_prefetch_all(&mut self, src: usize, n_rows: usize) {
+        let rows: Vec<u32> = (0..n_rows as u32).collect();
+        self.queue_prefetch(src, &rows);
+    }
+
+    /// Drain the prefetch queue (slab `drain_prefetch` shape): stage each
+    /// pending packed comp row's bytes for the next attention read.
+    /// Returns the number newly staged. In Fp16 mode rows are marked
+    /// prefetched (the f32 buffer is already in RAM) without staging.
+    pub fn drain_prefetch(&mut self) -> usize {
+        if !self.slot_keeping || self.prefetch_pending.is_empty() {
+            return 0;
+        }
+        let pending: Vec<(usize, usize)> = self.prefetch_pending.drain(..).collect();
+        let mut staged = 0usize;
+        for (src, j) in pending {
+            if self.prefetched.contains(&(src, j)) {
+                continue;
+            }
+            if self.dtype != KvDtype::Fp16 {
+                // Stage a copy of the packed row bytes; attention reads
+                // staged bytes first (hit) — same bytes as a direct fetch.
+                let row = self.comp_packed_row(src, j).to_vec();
+                self.cold_stage.insert((src, j), row);
+            } else if self.comp_n_rows(src) <= j {
+                continue; // row not stored yet: leave unmarked, retry later
+            }
+            self.prefetched.insert((src, j));
+            self.kv_prefetch_loads += 1;
+            staged += 1;
+        }
+        staged
+    }
+
+    /// Queue + drain cold comp rows ahead of an attention read.
+    pub fn prefetch_comp_rows(&mut self, src: usize, rows: &[u32]) -> usize {
+        self.queue_prefetch(src, rows);
+        self.drain_prefetch()
+    }
+
+    /// Staged (prefetched) packed segment bytes of comp row `j`, segment
+    /// `seg`, if drained; else `None` (caller falls back to direct fetch).
+    pub fn comp_staged_segment(&self, src: usize, j: usize, seg: usize) -> Option<&[u8]> {
+        let row = self.cold_stage.get(&(src, j))?;
+        let segs = [
+            (0, self.window_k_dim),
+            (self.window_k_dim, self.comp_row_dim - self.window_k_dim),
+        ];
+        let off = crate::quant::packed_segment_offset(&segs, self.n_rot, self.dtype, seg);
+        let len = crate::quant::packed_segment_len(segs[seg].1, self.n_rot, self.dtype);
+        Some(&row[off..off + len])
+    }
+
+    /// Pure count of one query's key reads for `kv_hit_rate`: window
+    /// keys hit when served from the fp16 resident tier, cold comp
+    /// keys hit when staged by prefetch, else misses (direct
+    /// packed/f32 read). Callers accumulate after their buffer borrows
+    /// end (see `add_key_counts`).
+    fn key_read_counts(&self, il: usize, rd: usize, n_win: usize, n_comp: usize) -> (u64, u64) {
+        if !self.slot_keeping {
+            return (0, 0);
+        }
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for u in 0..n_win {
+            if self.resident_window_row(il, u).is_some() {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        for j in 0..n_comp {
+            let hit = if self.dtype != KvDtype::Fp16 {
+                self.cold_stage.contains_key(&(rd, j))
+            } else {
+                self.prefetched.contains(&(rd, j))
+            };
+            if hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        (hits, misses)
+    }
+
+    fn add_key_counts(&mut self, hits: u64, misses: u64) {
+        self.kv_hits += hits;
+        self.kv_misses += misses;
+    }
+
+    /// Record attention key-scoring time (`ns` over `queries` queries).
+    fn note_attn(&mut self, ns: u64, queries: u64) {
+        self.attn_ns = self.attn_ns.saturating_add(ns);
+        self.attn_queries = self.attn_queries.saturating_add(queries);
+    }
+
+    /// N3-3 Step 2 telemetry snapshot. Definitions:
+    /// - `kv_bytes_vram`: pinned resident tier, logical fp16 bytes
+    ///   (pinned window-K rows x window_k_dim x 2, summed over layers
+    ///   with stored window K). This system has no separate VRAM KV
+    ///   tier (KV is CPU-resident; CUDA is dense GEMV only), so this
+    ///   is the pinned resident pool's byte count — NOT measured VRAM.
+    /// - `kv_bytes_ddr5`: cold tier bytes — packed comp-row buffers
+    ///   (compressed dtypes) or logical fp16 comp-row bytes (Fp16).
+    /// - `kv_hit_rate`: resident/prefetched key reads / all key reads.
+    /// - `attn_ms_per_tok`: attention key-scoring ns / queries.
+    pub fn kv_stats(&self) -> KvStats {
+        let layers_stored = match self.dtype {
+            KvDtype::Fp16 => self.window_k.iter().filter(|o| o.is_some()).count(),
+            _ => self.window_k_packed.iter().filter(|o| o.is_some()).count(),
+        };
+        let pinned = Self::pinned_positions(self.n_tokens, self.n_sink, self.n_swa);
+        let kv_bytes_vram = layers_stored * pinned * self.window_k_dim * 2;
+        let kv_bytes_ddr5: usize = match self.dtype {
+            KvDtype::Fp16 => self
+                .comp_rows
+                .iter()
+                .filter_map(|o| o.as_ref())
+                .map(|v| v.len() * 2)
+                .sum(),
+            _ => self
+                .comp_rows_packed
+                .iter()
+                .filter_map(|o| o.as_ref())
+                .map(Vec::len)
+                .sum(),
+        };
+        let denom = self.kv_hits + self.kv_misses;
+        KvStats {
+            kv_bytes_vram,
+            kv_bytes_ddr5,
+            kv_hit_rate: if denom == 0 {
+                0.0
+            } else {
+                self.kv_hits as f64 / denom as f64
+            },
+            attn_ms_per_tok: if self.attn_queries == 0 {
+                0.0
+            } else {
+                self.attn_ns as f64 / self.attn_queries as f64 / 1e6
+            },
+            hits: self.kv_hits,
+            misses: self.kv_misses,
+            prefetch_loads: self.kv_prefetch_loads,
+            prefetches_queued: self.kv_prefetches_queued,
+            evictions: self.kv_evictions,
+            pinned_rows_per_layer: pinned,
+            cold_rows: match self.dtype {
+                KvDtype::Fp16 => self.comp_rows.iter().filter(|o| o.is_some()).count(),
+                _ => self.comp_rows_packed.iter().filter(|o| o.is_some()).count(),
+            },
+            dtype: self.dtype,
+        }
+    }
+
+    /// Pin one window-K row into the resident tier (compressed dtypes
+    /// only; Fp16's `window_k` is already fp16). Sink rows go to the
+    /// never-evicted sink set; other rows enter the recent ring.
+    fn pin_window_row(&mut self, il: usize, pos: usize, row: &[f32]) {
+        if !self.slot_keeping || self.dtype == KvDtype::Fp16 {
+            return;
+        }
+        let rounded: Vec<f32> = row.iter().map(|&v| f16_round(v)).collect();
+        if pos < self.n_sink {
+            let slot = self.resident_sink[il].get_or_insert_with(Vec::new);
+            if pos >= slot.len() {
+                slot.resize(pos + 1, Vec::new());
+            }
+            slot[pos] = rounded;
+        } else if self.n_swa > 0 {
+            let ring = &mut self.resident_recent[il];
+            if let Some(entry) = ring.iter_mut().find(|(p, _)| *p == pos) {
+                entry.1 = rounded;
+            } else {
+                ring.push((pos, rounded));
+            }
+            // Evict rows that have slid out of the recent window.
+            let keep_from = (pos + 1).saturating_sub(self.n_swa);
+            let before = ring.len();
+            ring.retain(|(p, _)| *p >= keep_from);
+            self.kv_evictions += (before - ring.len()) as u64;
+        }
+    }
+
+    /// N3-3 Step 1: the storage dtype of this state.
+    pub fn kv_dtype(&self) -> KvDtype {
+        self.dtype
+    }
+
+    /// Packed byte length of one window-K row (dtype-aware; fp16 = 2*dim).
+    pub fn window_packed_row_len(&self) -> usize {
+        crate::quant::packed_segment_len(self.window_k_dim, self.n_rot, self.dtype)
+    }
+
+    /// Packed byte length of one comp row (two segments: latent + index key).
+    pub fn comp_packed_row_len(&self) -> usize {
+        crate::quant::packed_row_len(
+            &[
+                (0, self.window_k_dim),
+                (self.window_k_dim, self.comp_row_dim - self.window_k_dim),
+            ],
+            self.n_rot,
+            self.dtype,
+        )
+    }
+
+    /// Packed window-K bytes of layer `il` (compressed dtypes only).
+    pub fn window_k_packed(&self, il: usize) -> Option<&[u8]> {
+        self.window_k_packed.get(il)?.as_deref()
+    }
+
+    /// Packed comp-row bytes of source layer `src` (compressed dtypes only).
+    pub fn comp_rows_packed(&self, src: usize) -> Option<&[u8]> {
+        self.comp_rows_packed.get(src)?.as_deref()
+    }
+
+    /// Packed byte slice of window-K row `u` of layer `il` (compressed only).
+    fn window_packed_row(&self, il: usize, u: usize) -> &[u8] {
+        let bytes = self
+            .window_k_packed(il)
+            .expect("window K packed rows missing");
+        let rl = self.window_packed_row_len();
+        &bytes[u * rl..(u + 1) * rl]
+    }
+
+    /// Packed byte slice of comp row `j` of source `src` (compressed only).
+    fn comp_packed_row(&self, src: usize, j: usize) -> &[u8] {
+        let bytes = self
+            .comp_rows_packed(src)
+            .expect("comp rows packed missing");
+        let rl = self.comp_packed_row_len();
+        &bytes[j * rl..(j + 1) * rl]
+    }
+
+    /// Packed byte slice of segment `seg` (0 = latent, 1 = index key) of
+    /// comp row `j` of source `src`.
+    fn comp_packed_segment(&self, src: usize, j: usize, seg: usize) -> &[u8] {
+        let row = self.comp_packed_row(src, j);
+        let segs = [
+            (0, self.window_k_dim),
+            (self.window_k_dim, self.comp_row_dim - self.window_k_dim),
+        ];
+        let off = crate::quant::packed_segment_offset(&segs, self.n_rot, self.dtype, seg);
+        let len = crate::quant::packed_segment_len(segs[seg].1, self.n_rot, self.dtype);
+        &row[off..off + len]
     }
 
     /// Streaming: commit the step whose position was `n_tokens` (the caller
@@ -535,18 +1175,46 @@ impl Dsv4State {
         self.n_tokens += 1;
     }
 
-    /// Streaming: append one F16-rounded roped window-K row for layer `il`
-    /// at position `n_tokens`. Invariant: the layer's window K holds exactly
-    /// `n_tokens` rows before the push.
+    /// Streaming: append one roped window-K row for layer `il` at position
+    /// `n_tokens`. Fp16: F16-round at store (guardrail #1). Compressed:
+    /// quantize once into the packed buffer (never re-rounded on read).
+    /// Invariant: the layer's window K holds exactly `n_tokens` rows
+    /// before the push.
     fn push_window_k_row(&mut self, il: usize, row: &[f32]) {
         assert_eq!(row.len(), self.window_k_dim);
-        let slot = self.window_k[il].get_or_insert_with(Vec::new);
-        assert_eq!(
-            slot.len(),
-            self.n_tokens * self.window_k_dim,
-            "streaming window K row count != n_tokens at layer {il}"
-        );
-        slot.extend_from_slice(row);
+        if self.dtype == KvDtype::Fp16 {
+            let slot = self.window_k[il].get_or_insert_with(Vec::new);
+            assert_eq!(
+                slot.len(),
+                self.n_tokens * self.window_k_dim,
+                "streaming window K row count != n_tokens at layer {il}"
+            );
+            for &v in row {
+                slot.push(f16_round(v));
+            }
+        } else {
+            let (n_tokens, rl, n_rot, dtype) = (
+                self.n_tokens,
+                self.window_packed_row_len(),
+                self.n_rot,
+                self.dtype,
+            );
+            let slot = self.window_k_packed[il].get_or_insert_with(Vec::new);
+            assert_eq!(
+                slot.len(),
+                n_tokens * rl,
+                "streaming window K packed row count != n_tokens at layer {il}"
+            );
+            crate::quant::encode_segment(row, n_rot, dtype, slot);
+        }
+        // N3-3 Step 2: the just-appended row (position n_tokens) enters
+        // the resident tier when pinned (sink, or recent window).
+        if self.slot_keeping && self.dtype != KvDtype::Fp16 {
+            let pos = self.n_tokens;
+            if pos < self.n_sink || self.n_swa > 0 {
+                self.pin_window_row(il, pos, row);
+            }
+        }
     }
 
     /// Dense capture (called by `build_attention41` at kv-source layers):
@@ -638,7 +1306,35 @@ impl Dsv4State {
 
     fn set_window_k(&mut self, il: usize, rows: &[f32]) {
         assert_eq!(rows.len(), self.n_tokens * self.window_k_dim);
-        self.window_k[il] = Some(rows.to_vec());
+        if self.dtype == KvDtype::Fp16 {
+            self.window_k[il] = Some(rows.iter().map(|&v| f16_round(v)).collect());
+        } else {
+            let mut buf = Vec::with_capacity(self.n_tokens * self.window_packed_row_len());
+            for t in 0..self.n_tokens {
+                crate::quant::encode_segment(
+                    &rows[t * self.window_k_dim..(t + 1) * self.window_k_dim],
+                    self.n_rot,
+                    self.dtype,
+                    &mut buf,
+                );
+            }
+            self.window_k_packed[il] = Some(buf);
+        }
+        // N3-3 Step 2: dense resident pinning — sink rows + last n_swa
+        // rows (fp16 copies; Fp16's window_k already holds them).
+        if self.slot_keeping && self.dtype != KvDtype::Fp16 {
+            let nt = self.n_tokens;
+            let recent_from = nt.saturating_sub(self.n_swa);
+            for t in 0..nt {
+                if t < self.n_sink || t >= recent_from {
+                    self.pin_window_row(
+                        il,
+                        t,
+                        &rows[t * self.window_k_dim..(t + 1) * self.window_k_dim],
+                    );
+                }
+            }
+        }
     }
 
     /// Comp rows of source layer `src`: [n_rows][comp_row_dim].
@@ -648,22 +1344,48 @@ impl Dsv4State {
 
     /// Number of completed comp rows at source layer `src`.
     pub fn comp_n_rows(&self, src: usize) -> usize {
-        match self.comp_rows.get(src).and_then(|o| o.as_ref()) {
-            Some(v) => v.len() / self.comp_row_dim,
-            None => 0,
+        if self.dtype == KvDtype::Fp16 {
+            match self.comp_rows.get(src).and_then(|o| o.as_ref()) {
+                Some(v) => v.len() / self.comp_row_dim,
+                None => 0,
+            }
+        } else {
+            match self.comp_rows_packed.get(src).and_then(|o| o.as_ref()) {
+                Some(v) => v.len() / self.comp_packed_row_len(),
+                None => 0,
+            }
         }
     }
 
-    /// Store one F16-rounded comp row (row `g`, `comp_row_dim` wide). Rows
-    /// must be written in group order 0, 1, 2, ... (dense forward property).
+    /// Store one comp row (row `g`, `comp_row_dim` wide) — Fp16: F16-round
+    /// at store; compressed: quantize once (two segments: latent + index
+    /// key, each with its RoPE tail protected). Rows must be written in
+    /// group order 0, 1, 2, ... (dense forward property).
     fn set_comp_row(&mut self, src: usize, g: usize, row: &[f32]) {
         assert_eq!(row.len(), self.comp_row_dim);
-        let slot = self.comp_rows[src].get_or_insert_with(Vec::new);
-        let need = (g + 1) * self.comp_row_dim;
-        if slot.len() < need {
-            slot.resize(need, 0.0);
+        if self.dtype == KvDtype::Fp16 {
+            let slot = self.comp_rows[src].get_or_insert_with(Vec::new);
+            let need = (g + 1) * self.comp_row_dim;
+            if slot.len() < need {
+                slot.resize(need, 0.0);
+            }
+            for (dst, &v) in slot[g * self.comp_row_dim..need].iter_mut().zip(row.iter()) {
+                *dst = f16_round(v);
+            }
+        } else {
+            let rl = self.comp_packed_row_len();
+            let need = (g + 1) * rl;
+            let slot = self.comp_rows_packed[src].get_or_insert_with(Vec::new);
+            if slot.len() < need {
+                slot.resize(need, 0);
+            }
+            let segs = [
+                (0, self.window_k_dim),
+                (self.window_k_dim, self.comp_row_dim - self.window_k_dim),
+            ];
+            let enc = crate::quant::encode_row(row, &segs, self.n_rot, self.dtype);
+            slot[g * rl..need].copy_from_slice(&enc);
         }
-        slot[g * self.comp_row_dim..need].copy_from_slice(row);
     }
 
     pub fn set_topk(&mut self, src: usize, ids: &[u32], k: usize) {
@@ -876,6 +1598,92 @@ fn attend_head<'a, F>(
     }
 }
 
+/// N3-3 Step 1: packed (fp8/fp4) one-head attention — SAME math/order as
+/// `attend_head`, but the key row is dequantized FUSED inside the dot and
+/// value-accumulate loops over the stored bytes (`quant::kv::dot_segment` /
+/// `accumulate_segment`); no dequantized KV buffer is materialized.
+/// `key(u)` returns the packed segment bytes of key `u` (window-K row, or
+/// the comp-latent segment of comp row `u - window_n`).
+/// N3-3 Step 2: `resident(u)` returns an fp16 resident-tier copy of a
+/// pinned window-K row (sink / sliding-window recent); pinned rows are
+/// dotted/accumulated directly from that copy, cold rows stay fused
+/// over packed bytes (prefetched/staged rows arrive via `key`).
+#[allow(clippy::too_many_arguments)] // packed key closure + dims + dtype + mask/sink
+fn attend_head_packed<'a, F, R>(
+    qh: &[f32],
+    n_keys: usize,
+    key: F,
+    resident: R,
+    dim: usize,
+    n_rot: usize,
+    dt: KvDtype,
+    kq_scale: f32,
+    mask: &[f32],
+    sink: f32,
+    out: &mut [f32],
+) where
+    F: Fn(usize) -> &'a [u8],
+    R: Fn(usize) -> Option<&'a [f32]>,
+{
+    let mut x = vec![0.0f32; n_keys];
+    for (u, xv) in x.iter_mut().enumerate() {
+        *xv = match resident(u) {
+            Some(r) => {
+                let mut d = 0.0f32;
+                for (a, b) in r.iter().zip(qh.iter()) {
+                    d += a * b;
+                }
+                d
+            }
+            None => crate::quant::dot_segment(qh, key(u), dim, n_rot, dt),
+        };
+    }
+    softmax_row_sinks(&mut x, kq_scale, Some(mask), Some(sink));
+    for o in out.iter_mut() {
+        *o = 0.0;
+    }
+    for (u, &p) in x.iter().enumerate() {
+        match resident(u) {
+            Some(r) => {
+                for (o, &kv) in out.iter_mut().zip(r.iter()) {
+                    *o += p * kv;
+                }
+            }
+            None => crate::quant::accumulate_segment(out, p, key(u), dim, n_rot, dt),
+        }
+    }
+}
+
+/// N3-3 Step 1: packed indexer score row — fused dequant of each comp
+/// row's index-key segment (segment 1) inside the head dot loops; same
+/// relu/weight/mask order as `indexer_score_row`.
+#[allow(clippy::too_many_arguments)] // packed indexer row: iq/iw + state + dims
+fn indexer_score_row_packed(
+    iq: &[f32],
+    iw: &[f32],
+    state: &Dsv4State,
+    rd: usize,
+    ieh: usize,
+    n_rot: usize,
+    n_comp: usize,
+    n_vis: usize,
+    out: &mut [f32],
+) {
+    assert_eq!(iw.len() * ieh, iq.len());
+    assert_eq!(out.len(), n_comp);
+    let dt = state.kv_dtype();
+    for (j, oj) in out.iter_mut().enumerate() {
+        let kbytes = state.comp_packed_segment(rd, j, 1);
+        let mut s = 0.0f32;
+        for h in 0..iw.len() {
+            let qh = &iq[h * ieh..(h + 1) * ieh];
+            let d = crate::quant::dot_segment(qh, kbytes, ieh, n_rot, dt);
+            s += d.max(0.0) * iw[h];
+        }
+        *oj = if j < n_vis { s } else { f32::NEG_INFINITY };
+    }
+}
+
 /// `build_attention41` — the per-layer port. Pure over its inputs plus
 /// `state` (which it both reads cross-layer and appends to). Writes the
 /// attention output for layer `il` into `out`.
@@ -1036,9 +1844,7 @@ pub fn build_attention41(
             mul_weight_row(&w.kv_norm, &nrm, &mut tmp);
             let cache = regime.cache(pos[t], n_rot);
             rope_apply(&mut tmp, q_off, n_rot, &cache);
-            for (o, &v) in wk[t * neh..(t + 1) * neh].iter_mut().zip(tmp.iter()) {
-                *o = f16_round(v);
-            }
+            wk[t * neh..(t + 1) * neh].copy_from_slice(&tmp);
         }
         state.set_window_k(il, &wk);
     }
@@ -1112,9 +1918,7 @@ pub fn build_attention41(
             // row = [comp_latent | index_key] (:667), F16 store (:668, cpy_k)
             row[..neh].copy_from_slice(&latent);
             row[neh..].copy_from_slice(&ik);
-            for v in row.iter_mut() {
-                *v = f16_round(*v);
-            }
+
             state.set_comp_row(kv_src as usize, g, &row);
         }
     }
@@ -1128,7 +1932,12 @@ pub fn build_attention41(
     if ratio != 0 && is_topk_src && n_comp > 0 {
         let idx_qb = w.idx_qb.as_ref().unwrap();
         let idx_proj = w.idx_proj.as_ref().unwrap();
-        let rows = state.comp_rows(rd).unwrap(); // n_comp > 0 checked above
+        // Fp16 reads f32 rows; packed dtypes dequantize fused per row.
+        let rows = if state.kv_dtype() == KvDtype::Fp16 {
+            Some(state.comp_rows(rd).unwrap()) // n_comp > 0 checked above
+        } else {
+            None
+        };
 
         // iq/iw per query (:711-716)
         let mut iq = vec![0.0f32; nt * nih * ieh];
@@ -1184,16 +1993,29 @@ pub fn build_attention41(
 
         for t in 0..nt {
             let n_vis = ((pos[t] as usize) + 1) / r; // (pos+1)/ratio (:521)
-            indexer_score_row(
-                &iq[t * nih * ieh..],
-                &iw[t * nih..],
-                rows,
-                comp_dim,
-                neh,
-                n_comp,
-                n_vis,
-                &mut score,
-            );
+            match rows {
+                Some(rows) => indexer_score_row(
+                    &iq[t * nih * ieh..],
+                    &iw[t * nih..],
+                    rows,
+                    comp_dim,
+                    neh,
+                    n_comp,
+                    n_vis,
+                    &mut score,
+                ),
+                None => indexer_score_row_packed(
+                    &iq[t * nih * ieh..],
+                    &iw[t * nih..],
+                    state,
+                    rd,
+                    ieh,
+                    n_rot,
+                    n_comp,
+                    n_vis,
+                    &mut score,
+                ),
+            }
 
             if pick_blk {
                 // level-1: pick the candidate blocks (:755-764)
@@ -1225,14 +2047,28 @@ pub fn build_attention41(
 
     // ---- attention: window ∪ comp rows, dense (:688-930) ----
     // k_rot is null with -ctk f16 (:816-820 skipped; llama-kv-cache.cpp:303-320)
+    // N3-3 Step 2: prefetch cold comp rows ahead of the attention read
+    // (queue all visible comp rows of rd, drain into the staging tier).
+    if ratio != 0 && n_comp > 0 {
+        state.queue_prefetch_all(rd, n_comp);
+        state.drain_prefetch();
+    }
     let mut attn = vec![0.0f32; nt * cfg.n_head * neh];
+    let attn_t0 = std::time::Instant::now();
     {
-        let wk = state.window_k(il).unwrap(); // stored F16-rounded above
-        let use_comp = ratio != 0 && n_comp > 0;
-        let comp = if use_comp {
-            state.comp_rows(rd).unwrap()
+        // N3-3 Step 1: compressed dtypes read packed bytes fused; fp16
+        // keeps the f32 (F16-rounded) slices below, bit-identical.
+        let packed = state.kv_dtype() != KvDtype::Fp16;
+        let wk = if packed {
+            None
         } else {
-            &[0.0f32; 0][..]
+            Some(state.window_k(il).unwrap()) // stored F16-rounded above
+        };
+        let use_comp = ratio != 0 && n_comp > 0;
+        let comp = if packed || !use_comp {
+            None
+        } else {
+            Some(state.comp_rows(rd).unwrap())
         };
         let k_sel = if use_comp {
             state.topk_k(topk_src as usize)
@@ -1256,8 +2092,15 @@ pub fn build_attention41(
         let n_keys = nt + if use_comp { n_comp } else { 0 };
         let mut mask_row = vec![0.0f32; n_keys];
         let mut sel_flag = vec![false; n_comp];
+        // N3-3 Step 2: key-read hit/miss accounting, accumulated after
+        // the loop (top_ids borrows state immutably inside it).
+        let mut kr_hits = 0u64;
+        let mut kr_misses = 0u64;
 
         for t in 0..nt {
+            let (h, m) = state.key_read_counts(il, rd, nt, if use_comp { n_comp } else { 0 });
+            kr_hits += h;
+            kr_misses += m;
             window_mask_row(pos, t, cfg.n_swa, &mut mask_row[..nt]);
             if use_comp {
                 // sel_mask = -inf everywhere, 0 at top-k ids, + visibility
@@ -1281,38 +2124,77 @@ pub fn build_attention41(
                     };
                 }
             }
-            let key = |u: usize| -> &[f32] {
-                if u < nt {
-                    &wk[u * neh..(u + 1) * neh]
-                } else {
-                    let j = u - nt;
-                    // C++ dense path (deepseek41.cpp:900-901): comp_k =
-                    // ggml_view_4d(comp_all, n_embd_head, 1, n_comp, ..., 0)
-                    // — offset 0, width n_embd_head → the comp LATENT half.
-                    // Row layout is [latent neh | ik ieh] (concat order,
-                    // deepseek41.cpp:667); the ik tail feeds the INDEXER
-                    // score only (indexer_score_row), never the attention
-                    // dot. Slicing the tail instead panics on the real model
-                    // (ieh 128 != neh 512) and is silently wrong whenever
-                    // ieh == neh.
-                    &comp[j * comp_dim..j * comp_dim + neh]
+            if packed {
+                // Packed keys: window-K rows / comp LATENT segment (segment
+                // 0; the ik tail feeds the indexer only — see below).
+                // N3-3 Step 2: staged (prefetched) comp segments first;
+                // pinned window rows read from the fp16 resident tier.
+                let key = |u: usize| -> &[u8] {
+                    if u < nt {
+                        state.window_packed_row(il, u)
+                    } else if let Some(seg) = state.comp_staged_segment(rd, u - nt, 0) {
+                        seg
+                    } else {
+                        state.comp_packed_segment(rd, u - nt, 0)
+                    }
+                };
+                let resident = |u: usize| state.resident_window_row(il, u);
+                #[allow(clippy::needless_borrows_for_generic_args)]
+                for h in 0..cfg.n_head {
+                    attend_head_packed(
+                        &q[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
+                        n_keys,
+                        &key,
+                        &resident,
+                        neh,
+                        n_rot,
+                        state.kv_dtype(),
+                        cfg.kq_scale,
+                        &mask_row,
+                        w.sinks[h],
+                        &mut attn
+                            [t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
+                    );
                 }
-            };
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            // `key` closure is reused across heads; by-value would move it on head 0
-            for h in 0..cfg.n_head {
-                attend_head(
-                    &q[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                    n_keys,
-                    &key,
-                    cfg.kq_scale,
-                    &mask_row,
-                    w.sinks[h],
-                    &mut attn[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                );
+            } else {
+                let wk = wk.unwrap();
+                let comp = comp.unwrap_or(&[]);
+                let key = |u: usize| -> &[f32] {
+                    if u < nt {
+                        &wk[u * neh..(u + 1) * neh]
+                    } else {
+                        let j = u - nt;
+                        // C++ dense path (deepseek41.cpp:900-901): comp_k =
+                        // ggml_view_4d(comp_all, n_embd_head, 1, n_comp, ..., 0)
+                        // — offset 0, width n_embd_head → the comp LATENT half.
+                        // Row layout is [latent neh | ik ieh] (concat order,
+                        // deepseek41.cpp:667); the ik tail feeds the INDEXER
+                        // score only (indexer_score_row), never the attention
+                        // dot. Slicing the tail instead panics on the real model
+                        // (ieh 128 != neh 512) and is silently wrong whenever
+                        // ieh == neh.
+                        &comp[j * comp_dim..j * comp_dim + neh]
+                    }
+                };
+                #[allow(clippy::needless_borrows_for_generic_args)]
+                // `key` closure is reused across heads; by-value would move it on head 0
+                for h in 0..cfg.n_head {
+                    attend_head(
+                        &q[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
+                        n_keys,
+                        &key,
+                        cfg.kq_scale,
+                        &mask_row,
+                        w.sinks[h],
+                        &mut attn
+                            [t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
+                    );
+                }
             }
         }
+        state.add_key_counts(kr_hits, kr_misses);
     }
+    state.note_attn(attn_t0.elapsed().as_nanos() as u64, nt as u64);
 
     // ---- inverse rope (:932-936): per-head, like the forward ----
     {
@@ -1554,9 +2436,6 @@ pub fn build_attention41_step(
         rms_norm_row(&wk, eps, &mut nrm2);
         mul_weight_row(&w.kv_norm, &nrm2, &mut wk);
         rope_apply(&mut wk, q_off, n_rot, &cache);
-        for v in wk.iter_mut() {
-            *v = f16_round(*v);
-        }
         state.push_window_k_row(il, &wk);
     }
 
@@ -1616,9 +2495,7 @@ pub fn build_attention41_step(
             // row = [comp_latent | index_key] (:667), F16 store (:668)
             row[..neh].copy_from_slice(&latent);
             row[neh..].copy_from_slice(&ik);
-            for v in row.iter_mut() {
-                *v = f16_round(*v);
-            }
+
             state.set_comp_row(kv_src as usize, g, &row);
         }
     }
@@ -1630,7 +2507,11 @@ pub fn build_attention41_step(
     if ratio != 0 && is_topk_src && n_comp > 0 {
         let idx_qb = w.idx_qb.as_ref().unwrap();
         let idx_proj = w.idx_proj.as_ref().unwrap();
-        let rows = state.comp_rows(rd).unwrap(); // n_comp > 0 checked above
+        let rows = if state.kv_dtype() == KvDtype::Fp16 {
+            Some(state.comp_rows(rd).unwrap()) // n_comp > 0 checked above
+        } else {
+            None
+        };
 
         // iq/iw for this query (:984-1014)
         let mut iq = vec![0.0f32; nih * ieh];
@@ -1653,7 +2534,14 @@ pub fn build_attention41_step(
         let bs = cfg.cand_block_size;
         let n_vis = ((pos as usize) + 1) / r; // (pos+1)/ratio (:521)
         let mut score = vec![0.0f32; n_comp];
-        indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score);
+        match rows {
+            Some(rows) => {
+                indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score)
+            }
+            None => {
+                indexer_score_row_packed(&iq, &iw, state, rd, ieh, n_rot, n_comp, n_vis, &mut score)
+            }
+        }
 
         if pick_blk {
             // level-1: pick the candidate blocks (:755-764)
@@ -1677,19 +2565,36 @@ pub fn build_attention41_step(
     }
 
     // ---- attention: window ∪ comp rows, ONE query (dense :1077-1166) ----
+    // N3-3 Step 2: prefetch this query's top-k cold comp rows ahead of
+    // the attention read (queue top-k ids, drain into staging).
+    if ratio != 0 && n_comp > 0 {
+        if let Some(ids) = state.topk_row(topk_src as usize, pos as usize) {
+            let ids = ids.to_vec();
+            state.queue_prefetch(rd, &ids);
+        }
+        state.drain_prefetch();
+    }
     let mut attn = vec![0.0f32; cfg.n_head * neh];
+    let attn_t0 = std::time::Instant::now();
+    let (kr_hits, kr_misses);
     {
-        let wk = state.window_k(il).unwrap(); // includes the row pushed above
-        assert_eq!(
-            wk.len(),
-            (pos as usize + 1) * neh,
-            "streaming window K row count at attention"
-        );
-        let use_comp = ratio != 0 && n_comp > 0;
-        let comp = if use_comp {
-            state.comp_rows(rd).unwrap()
+        let packed = state.kv_dtype() != KvDtype::Fp16;
+        let wk = if packed {
+            None
         } else {
-            &[0.0f32; 0][..]
+            let wk = state.window_k(il).unwrap(); // includes the row pushed above
+            assert_eq!(
+                wk.len(),
+                (pos as usize + 1) * neh,
+                "streaming window K row count at attention"
+            );
+            Some(wk)
+        };
+        let use_comp = ratio != 0 && n_comp > 0;
+        let comp = if packed || !use_comp {
+            None
+        } else {
+            Some(state.comp_rows(rd).unwrap())
         };
         let top_ids: &[u32] = if use_comp {
             state
@@ -1730,30 +2635,67 @@ pub fn build_attention41_step(
                 };
             }
         }
-        let key = |u: usize| -> &[f32] {
-            if u < n_win {
-                &wk[u * neh..(u + 1) * neh]
-            } else {
-                let j = u - n_win;
-                // comp LATENT half (dense :1135-1151)
-                &comp[j * comp_dim..j * comp_dim + neh]
+        // N3-3 Step 2: key-read hit/miss accounting (once per query;
+        // accumulated after the attention block, wk/comp borrow state).
+        (kr_hits, kr_misses) =
+            state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
+        if packed {
+            let key = |u: usize| -> &[u8] {
+                if u < n_win {
+                    state.window_packed_row(il, u)
+                } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
+                    seg
+                } else {
+                    state.comp_packed_segment(rd, u - n_win, 0)
+                }
+            };
+            let resident = |u: usize| state.resident_window_row(il, u);
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            for h in 0..cfg.n_head {
+                attend_head_packed(
+                    &q[h * neh..(h + 1) * neh],
+                    n_keys,
+                    &key,
+                    &resident,
+                    neh,
+                    n_rot,
+                    state.kv_dtype(),
+                    cfg.kq_scale,
+                    &mask_row,
+                    w.sinks[h],
+                    &mut attn[h * neh..(h + 1) * neh],
+                );
             }
-        };
-        #[allow(clippy::needless_borrows_for_generic_args)]
-        // `key` closure is reused across heads; by-value would move it on head 0
-        // (same as the dense path)
-        for h in 0..cfg.n_head {
-            attend_head(
-                &q[h * neh..(h + 1) * neh],
-                n_keys,
-                &key,
-                cfg.kq_scale,
-                &mask_row,
-                w.sinks[h],
-                &mut attn[h * neh..(h + 1) * neh],
-            );
+        } else {
+            let wk = wk.unwrap();
+            let comp = comp.unwrap_or(&[]);
+            let key = |u: usize| -> &[f32] {
+                if u < n_win {
+                    &wk[u * neh..(u + 1) * neh]
+                } else {
+                    let j = u - n_win;
+                    // comp LATENT half (dense :1135-1151)
+                    &comp[j * comp_dim..j * comp_dim + neh]
+                }
+            };
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            // `key` closure is reused across heads; by-value would move it on head 0
+            // (same as the dense path)
+            for h in 0..cfg.n_head {
+                attend_head(
+                    &q[h * neh..(h + 1) * neh],
+                    n_keys,
+                    &key,
+                    cfg.kq_scale,
+                    &mask_row,
+                    w.sinks[h],
+                    &mut attn[h * neh..(h + 1) * neh],
+                );
+            }
         }
+        state.add_key_counts(kr_hits, kr_misses);
     }
+    state.note_attn(attn_t0.elapsed().as_nanos() as u64, 1);
 
     // ---- inverse rope (:1168-1181) ----
     {
@@ -2052,9 +2994,6 @@ pub fn build_attention41_step_fused(
         rms_norm_row(&wk, eps, &mut nrm2);
         mul_weight_row(&w.kv_norm, &nrm2, &mut wk);
         rope_apply(&mut wk, q_off, n_rot, &cache);
-        for v in wk.iter_mut() {
-            *v = f16_round(*v);
-        }
         state.push_window_k_row(il, &wk);
     }
 
@@ -2097,9 +3036,7 @@ pub fn build_attention41_step_fused(
             rope_apply(&mut latent, q_off, n_rot, &gcache);
             row[..neh].copy_from_slice(&latent);
             row[neh..].copy_from_slice(&ik);
-            for v in row.iter_mut() {
-                *v = f16_round(*v);
-            }
+
             state.set_comp_row(kv_src as usize, g, &row);
         }
     }
@@ -2143,7 +3080,11 @@ pub fn build_attention41_step_fused(
     // boundary pushes a new row first). ----
     let n_comp = if ratio != 0 { state.comp_n_rows(rd) } else { 0 };
     if ratio != 0 && is_topk_src && n_comp > 0 {
-        let rows = state.comp_rows(rd).unwrap(); // n_comp > 0 checked above
+        let rows = if state.kv_dtype() == KvDtype::Fp16 {
+            Some(state.comp_rows(rd).unwrap()) // n_comp > 0 checked above
+        } else {
+            None
+        };
 
         for h in 0..nih {
             rope_apply(&mut iq[h * ieh..(h + 1) * ieh], ik_off, n_rot, &cache);
@@ -2161,7 +3102,14 @@ pub fn build_attention41_step_fused(
         let bs = cfg.cand_block_size;
         let n_vis = ((pos as usize) + 1) / r; // (pos+1)/ratio (:521)
         let mut score = vec![0.0f32; n_comp];
-        indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score);
+        match rows {
+            Some(rows) => {
+                indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score)
+            }
+            None => {
+                indexer_score_row_packed(&iq, &iw, state, rd, ieh, n_rot, n_comp, n_vis, &mut score)
+            }
+        }
 
         if pick_blk {
             let sel = select_cand_blocks(
@@ -2183,19 +3131,36 @@ pub fn build_attention41_step_fused(
     }
 
     // ---- attention: window ∪ comp rows, ONE query (dense :1077-1166; host) ----
+    // N3-3 Step 2: prefetch this query's top-k cold comp rows ahead of
+    // the attention read (same schedule as build_attention41_step).
+    if ratio != 0 && n_comp > 0 {
+        if let Some(ids) = state.topk_row(topk_src as usize, pos as usize) {
+            let ids = ids.to_vec();
+            state.queue_prefetch(rd, &ids);
+        }
+        state.drain_prefetch();
+    }
     let mut attn = vec![0.0f32; cfg.n_head * neh];
+    let attn_t0 = std::time::Instant::now();
+    let (kr_hits, kr_misses);
     {
-        let wk_rows = state.window_k(il).unwrap(); // includes the row pushed above
-        assert_eq!(
-            wk_rows.len(),
-            (pos as usize + 1) * neh,
-            "streaming window K row count at attention"
-        );
-        let use_comp = ratio != 0 && n_comp > 0;
-        let comp = if use_comp {
-            state.comp_rows(rd).unwrap()
+        let packed = state.kv_dtype() != KvDtype::Fp16;
+        let wk_rows = if packed {
+            None
         } else {
-            &[0.0f32; 0][..]
+            let wk_rows = state.window_k(il).unwrap(); // includes the row pushed above
+            assert_eq!(
+                wk_rows.len(),
+                (pos as usize + 1) * neh,
+                "streaming window K row count at attention"
+            );
+            Some(wk_rows)
+        };
+        let use_comp = ratio != 0 && n_comp > 0;
+        let comp = if packed || !use_comp {
+            None
+        } else {
+            Some(state.comp_rows(rd).unwrap())
         };
         let top_ids: &[u32] = if use_comp {
             state
@@ -2232,27 +3197,64 @@ pub fn build_attention41_step_fused(
                 };
             }
         }
-        let key = |u: usize| -> &[f32] {
-            if u < n_win {
-                &wk_rows[u * neh..(u + 1) * neh]
-            } else {
-                let j = u - n_win;
-                &comp[j * comp_dim..j * comp_dim + neh]
+        // N3-3 Step 2: key-read hit/miss accounting (once per query;
+        // accumulated after the attention block, wk/comp borrow state).
+        (kr_hits, kr_misses) =
+            state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
+        if packed {
+            let key = |u: usize| -> &[u8] {
+                if u < n_win {
+                    state.window_packed_row(il, u)
+                } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
+                    seg
+                } else {
+                    state.comp_packed_segment(rd, u - n_win, 0)
+                }
+            };
+            let resident = |u: usize| state.resident_window_row(il, u);
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            for h in 0..cfg.n_head {
+                attend_head_packed(
+                    &q[h * neh..(h + 1) * neh],
+                    n_keys,
+                    &key,
+                    &resident,
+                    neh,
+                    n_rot,
+                    state.kv_dtype(),
+                    cfg.kq_scale,
+                    &mask_row,
+                    w.sinks[h],
+                    &mut attn[h * neh..(h + 1) * neh],
+                );
             }
-        };
-        #[allow(clippy::needless_borrows_for_generic_args)]
-        for h in 0..cfg.n_head {
-            attend_head(
-                &q[h * neh..(h + 1) * neh],
-                n_keys,
-                &key,
-                cfg.kq_scale,
-                &mask_row,
-                w.sinks[h],
-                &mut attn[h * neh..(h + 1) * neh],
-            );
+        } else {
+            let wk_rows = wk_rows.unwrap();
+            let comp = comp.unwrap_or(&[]);
+            let key = |u: usize| -> &[f32] {
+                if u < n_win {
+                    &wk_rows[u * neh..(u + 1) * neh]
+                } else {
+                    let j = u - n_win;
+                    &comp[j * comp_dim..j * comp_dim + neh]
+                }
+            };
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            for h in 0..cfg.n_head {
+                attend_head(
+                    &q[h * neh..(h + 1) * neh],
+                    n_keys,
+                    &key,
+                    cfg.kq_scale,
+                    &mask_row,
+                    w.sinks[h],
+                    &mut attn[h * neh..(h + 1) * neh],
+                );
+            }
         }
+        state.add_key_counts(kr_hits, kr_misses);
     }
+    state.note_attn(attn_t0.elapsed().as_nanos() as u64, 1);
 
     // ---- inverse rope (:1168-1181; host) ----
     {
@@ -3237,5 +4239,64 @@ mod tests {
         let mut out_c = vec![0.0f32; nt * 8];
         build_attention41(&cfg, &routing, 3, &cur, &pos, &w, &mut state_c, &mut out_c).unwrap();
         assert_ne!(out_pristine, out_c, "latent half must be the attention key");
+    }
+
+    // ---- N3-3 Step 3: real-prefill snapshot round-trip (nt=8) ----
+    #[test]
+    fn snapshot_roundtrip_after_real_prefill_all_dtypes() {
+        let cfg = tiny_cfg();
+        let routing = tiny_routing();
+        let nt = 8usize;
+        let cur = lcg(8 * nt, 1234);
+        let pos: Vec<i32> = (0..nt as i32).collect();
+        let tokens: Vec<u32> = (5..5 + nt as u32).collect();
+        let weights = [
+            tiny_weights_plain(100),
+            tiny_weights_plain(200),
+            tiny_weights_source(300),
+            tiny_weights_plain(400),
+        ];
+        for dt in [KvDtype::Fp16, KvDtype::Fp8, KvDtype::Fp4] {
+            let mut state = Dsv4State::with_dtype_window(4, 8, 16, nt, dt, 4, 1, 2);
+            for (il, w) in weights.iter().enumerate() {
+                let mut out = vec![0.0f32; 8 * nt];
+                build_attention41(&cfg, &routing, il, &cur, &pos, w, &mut state, &mut out)
+                    .unwrap_or_else(|e| panic!("prefill layer {il} {dt:?}: {e}"));
+                assert!(out.iter().all(|v| v.is_finite()));
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "beast-snap-prefill-{}-{}",
+                dt.name(),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let bin = crate::kv_snapshot::save(&state, &dir, &tokens, 0xBEEF).unwrap();
+            assert!(bin.exists());
+            let mut got = Dsv4State::with_dtype_window(4, 8, 16, nt, dt, 4, 1, 2);
+            assert_eq!(
+                crate::kv_snapshot::load(
+                    &mut got,
+                    &dir,
+                    &tokens,
+                    0xBEEF,
+                    crate::kv_snapshot::ExpectedGeometry {
+                        n_layer: 4,
+                        window_k_dim: 8,
+                        comp_row_dim: 16,
+                        n_rot: 4,
+                        n_sink: 1,
+                        n_swa: 2,
+                        dtype: dt,
+                    }
+                ),
+                crate::kv_snapshot::LoadOutcome::Hit
+            );
+            assert_eq!(
+                got.snapshot_fields(),
+                state.snapshot_fields(),
+                "{dt:?}: restored state differs from prefill state"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

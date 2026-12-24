@@ -375,7 +375,16 @@ pub struct WiredBackend {
     /// being processed). Feeds the engram n-gram window for single-token
     /// steps (the step call only carries the NEW token).
     history: Vec<u32>,
+    /// N3-3 Step 1: KV storage dtype for every `Dsv4State` this backend
+    /// creates (default Fp16 — bit-exact; `set_kv_dtype` before forwards).
+    kv_dtype: crate::quant::KvDtype,
+    /// N3-3 Step 2: cumulative slot-keeping telemetry across forwards
+    /// (each forward creates a fresh `Dsv4State`; parity dumps this).
+    kv_stats_accum: crate::attention::KvStats,
     streaming: bool,
+    /// N3-3 Step 3: KV-snapshot cache dir + digest, when configured
+    /// (parity `--incr` only). `None` = snapshots disabled.
+    kv_snapshot: Option<(std::path::PathBuf, u64)>,
     engram: EngramIo,
     /// Reusable pread scratch (resized to the largest merged page range per
     /// gather — engram_inject.rs `max_plan_len`).
@@ -398,6 +407,9 @@ impl WiredBackend {
             state: None,
             history: Vec::new(),
             streaming: false,
+            kv_snapshot: None,
+            kv_dtype: crate::quant::KvDtype::Fp16,
+            kv_stats_accum: crate::attention::KvStats::default(),
             engram,
             scratch: Vec::new(),
         })
@@ -415,6 +427,119 @@ impl WiredBackend {
         self.streaming = on;
         if !on {
             self.history.clear();
+        }
+    }
+
+    /// N3-3 Step 2: cumulative slot-keeping telemetry across forwards.
+    pub fn kv_stats(&self) -> crate::attention::KvStats {
+        self.kv_stats_accum
+    }
+
+    fn accumulate_kv_stats(&mut self) {
+        if let Some(st) = self.state.as_ref() {
+            let s = st.kv_stats();
+            self.kv_stats_accum.add(&s);
+        }
+    }
+
+    /// N3-3 Step 1: select KV storage dtype (`Fp16` default). Takes effect
+    /// on the next `begin_forward` state creation; compressed modes are
+    /// opt-in and gated by G1v2 vs the frozen oracle.
+    /// N3-3 Step 3: configure the KV-snapshot cache (dir + digest). Takes
+    /// effect on the next `save_kv_snapshot` / `try_restore_kv_snapshot`.
+    pub fn set_kv_snapshot(&mut self, dir: std::path::PathBuf, digest: u64) {
+        self.kv_snapshot = Some((dir, digest));
+    }
+
+    fn snapshot_geometry(&self) -> crate::kv_snapshot::ExpectedGeometry {
+        crate::kv_snapshot::ExpectedGeometry {
+            n_layer: self.cfg.n_layer,
+            window_k_dim: self.cfg.n_embd_head,
+            comp_row_dim: self.cfg.comp_row_dim(),
+            n_rot: self.cfg.n_rot,
+            n_sink: 1,
+            n_swa: self.cfg.n_swa,
+            dtype: self.kv_dtype,
+        }
+    }
+
+    /// N3-3 Step 3: persist the current (post-prefill) state for
+    /// `tokens`. No-op when unconfigured or no state. Failures are
+    /// reported to the caller (parity logs and continues cold).
+    pub fn save_kv_snapshot(&self, tokens: &[u32]) -> std::io::Result<()> {
+        let Some((dir, digest)) = &self.kv_snapshot else {
+            return Ok(());
+        };
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        if state.n_tokens() != tokens.len() {
+            return Err(std::io::Error::other(format!(
+                "kv-snapshot: state n_tokens {} != prompt {}",
+                state.n_tokens(),
+                tokens.len()
+            )));
+        }
+        let bin = crate::kv_snapshot::save(state, dir, tokens, *digest)?;
+        eprintln!(
+            "kv-snapshot: saved {} ({} tokens)",
+            bin.display(),
+            tokens.len()
+        );
+        Ok(())
+    }
+
+    /// N3-3 Step 3: warm restore for the streaming prefill. On a
+    /// prefix+digest+CRC hit, installs the snapshot with its last token
+    /// dropped (next step at `pos == n_tokens` replays it bit-identically)
+    /// and returns true. Any miss leaves the backend untouched.
+    pub fn try_restore_kv_snapshot(&mut self, tokens: &[u32]) -> bool {
+        let Some((dir, digest)) = self.kv_snapshot.clone() else {
+            return false;
+        };
+        if !self.streaming || tokens.len() < 2 {
+            return false;
+        }
+        let expect = self.snapshot_geometry();
+        let mut fresh = Dsv4State::with_dtype_window(
+            expect.n_layer,
+            expect.window_k_dim,
+            expect.comp_row_dim,
+            tokens.len(),
+            expect.dtype,
+            expect.n_rot,
+            expect.n_sink,
+            expect.n_swa,
+        );
+        if crate::kv_snapshot::load_warm(
+            &mut fresh,
+            &dir,
+            tokens,
+            digest,
+            expect,
+            &self.routing.ratio,
+        ) {
+            eprintln!(
+                "kv-snapshot: warm restore HIT ({} tokens, prefill skipped)",
+                tokens.len()
+            );
+            self.history.clear();
+            self.history.extend_from_slice(&tokens[..tokens.len() - 1]);
+            self.state = Some(fresh);
+            true
+        } else {
+            eprintln!("kv-snapshot: warm restore miss — cold prefill");
+            false
+        }
+    }
+
+    pub fn set_kv_dtype(&mut self, dt: crate::quant::KvDtype) {
+        self.kv_dtype = dt;
+        if dt != crate::quant::KvDtype::Fp16 {
+            eprintln!(
+                "kv-dtype: {} (opt-in compressed KV; Fp16 default is bit-exact)",
+                dt.name()
+            );
         }
     }
 
@@ -516,11 +641,17 @@ impl SublayerBackend for WiredBackend {
         }
         // Dense recompute: ONE fresh state per forward (engine.rs seam contract;
         // Dsv4State::new(n_layer, window_k_dim, comp_row_dim, n_tokens)).
-        self.state = Some(Dsv4State::new(
+        // N3-3 Step 2: hot slot-keeping with the real sliding window
+        // (cfg.n_swa, 128) and first-token sink pinning.
+        self.state = Some(Dsv4State::with_dtype_window(
             self.cfg.n_layer,
             self.cfg.n_embd_head,    // window K row width (512 real model)
             self.cfg.comp_row_dim(), // n_embd_head + indexer_head_size (640)
             tokens.len(),
+            self.kv_dtype,
+            self.cfg.n_rot,
+            1, // n_sink: first-token attention sink
+            self.cfg.n_swa,
         ));
         self.history.clear();
         self.history.extend_from_slice(tokens);
@@ -724,6 +855,7 @@ impl SublayerBackend for WiredBackend {
                 &mut out,
             )
             .map_err(|e| shape_err(format!("wired attention-step(layer {il}): {e}")))?;
+            self.accumulate_kv_stats();
             return Ok(out);
         }
         // dense single-sequence recompute: positions are 0..nt-1 (i64 → i32)
@@ -740,6 +872,7 @@ impl SublayerBackend for WiredBackend {
             &mut out,
         )
         .map_err(|e| shape_err(format!("wired attention(layer {il}): {e}")))?;
+        self.accumulate_kv_stats();
         Ok(out)
     }
 
@@ -788,6 +921,7 @@ impl SublayerBackend for WiredBackend {
                     hc_attn,
                 )
                 .map_err(|e| shape_err(format!("wired attention-fused-step(layer {il}): {e}")))?;
+                self.accumulate_kv_stats();
                 return Ok((out, hc_row));
             }
             // Fallback: legacy step + the HC row via one fused gemv.
@@ -804,6 +938,7 @@ impl SublayerBackend for WiredBackend {
                 &mut out,
             )
             .map_err(|e| shape_err(format!("wired attention-fused-fallback(layer {il}): {e}")))?;
+            self.accumulate_kv_stats();
             return Ok((out, hc_row));
         }
         // nt > 1 reaching the fused seam is a caller bug (the engine only
@@ -822,6 +957,7 @@ impl SublayerBackend for WiredBackend {
             &mut out,
         )
         .map_err(|e| shape_err(format!("wired attention-fused-dense(layer {il}): {e}")))?;
+        self.accumulate_kv_stats();
         Ok((out, hc_row))
     }
 }
@@ -1628,6 +1764,67 @@ mod tests {
             out_dense[3 * blk..4 * blk],
             "streaming engram != dense last row"
         );
+    }
+
+    #[test]
+    fn warm_restore_step_matches_dense_bitwise() {
+        // N3-3 Step 3: cold streaming prefill (nt=4 — even, so the ratio-2
+        // source completes a comp group on the last token) → snapshot
+        // save → fresh backend warm restore → single-token step at pos 3
+        // must be bit-identical to the dense full-forward last position.
+        let nt = 4usize;
+        let cur_full: Vec<f32> = fill(8 * nt, 555);
+        let toks: Vec<u32> = (5..5 + nt as u32).collect();
+        let mut w = mock_weights_all_layers();
+
+        let mut bd = mock_backend();
+        SublayerBackend::begin_forward(&mut bd, &toks, &pos_i64(nt)).unwrap();
+        let mut dense_out: Vec<Vec<f32>> = Vec::new();
+        for il in 0..4 {
+            dense_out.push(
+                SublayerBackend::attention41(&mut bd, &mut w, il, &cur_full, &toks, &pos_i64(nt))
+                    .unwrap(),
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "beast-warm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut bs = mock_backend();
+        bs.set_streaming(true);
+        bs.set_kv_snapshot(dir.clone(), 77);
+        SublayerBackend::begin_forward(&mut bs, &toks, &pos_i64(nt)).unwrap();
+        for il in 0..4 {
+            SublayerBackend::attention41(&mut bs, &mut w, il, &cur_full, &toks, &pos_i64(nt))
+                .unwrap();
+        }
+        bs.save_kv_snapshot(&toks).unwrap();
+
+        let mut bw = mock_backend();
+        bw.set_streaming(true);
+        bw.set_kv_snapshot(dir.clone(), 77);
+        assert!(bw.try_restore_kv_snapshot(&toks), "warm restore must hit");
+        assert_eq!(bw.state.as_ref().unwrap().n_tokens(), nt - 1);
+        SublayerBackend::begin_forward(&mut bw, &[toks[3]], &[3]).unwrap();
+        for (il, d) in dense_out.iter().enumerate() {
+            let o = SublayerBackend::attention41(
+                &mut bw,
+                &mut w,
+                il,
+                &cur_full[3 * 8..4 * 8],
+                &[toks[3]],
+                &[3],
+            )
+            .unwrap();
+            assert_eq!(o, d[3 * 8..4 * 8], "warm layer {il} pos 3 != dense");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

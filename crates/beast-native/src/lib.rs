@@ -20,6 +20,7 @@ pub mod engram_inject;
 pub mod gguf;
 pub mod gpu;
 pub mod hc;
+pub mod kv_snapshot;
 pub mod loader;
 pub mod moe;
 pub mod ops;

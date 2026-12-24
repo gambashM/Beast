@@ -17,6 +17,14 @@ pub fn alignment() -> usize {
     0
 }
 
+/// N3-3 Step 3 KV-snapshot write: always `Unsupported` on the stub.
+pub fn write_direct_file(_path: &Path, _buf: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "beast-ffi: native Direct I/O lib not built on this target",
+    ))
+}
+
 /// Stub handle: cannot be opened. Exists so call sites compile and degrade
 /// at runtime instead of failing the build.
 #[derive(Debug)]
