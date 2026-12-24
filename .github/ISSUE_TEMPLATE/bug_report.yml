@@ -1,0 +1,79 @@
+name: Bug report
+description: Something is wrong: wrong output, parity failure, crash, or performance regression
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: OS / build
+      description: OS and version, compiler (cl / clang-cl), build profile (debug / release).
+      placeholder: "Windows 11, MSVC 14.50, release"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU / GPU / RAM
+      description: CPU model, GPU (e.g. RTX 2070 sm_75), RAM size, NVMe model.
+      placeholder: "AMD Ryzen 7 7800X3D, RTX 2070, 64 GB DDR5, WD_BLACK SN850X"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit SHA
+      description: The exact commit the bug was reproduced on.
+      placeholder: "0178e1f"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model / GGUF quant
+      description: Model directory and quantization (e.g. DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, 6 shards).
+      placeholder: "DeepSeek-V4.1-Flash-1214, UD-IQ2_XXS"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction command
+      description: Exact command line (including env vars such as BEAST_NATIVE_NO_SLAB / BEAST_NATIVE_NO_Q8K_KERNEL) that reproduces the issue.
+      placeholder: |
+        beast-native-parity replay2 --prompt scripts/native/gate0-prompt.txt --gen 8 --ignore-eos --incr --dump-logits out.bin
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened (e.g. SHA A728EC0BAC4E... anchor, coherent generation, exit 0).
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead (error text, wrong logits, hang, crash, timing).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Parity / crash logs
+      description: Paste relevant stderr, SHA256 of any dump, G1v2 gate output (cosine / KL_sym), and `git grep -i <username>`-style leak checks if applicable. Attach crash dumps as files if available.
+      render: true
+  - type: checkboxes
+    id: gates
+    attributes:
+      label: Gates checked before filing
+      options:
+        - label: SHA A728EC0B anchor check run (default mode)
+          required: false
+        - label: G1v2 gate run (replay1 nt=8)
+          required: false
+        - label: `cargo test --workspace` run
+          required: false
+        - label: Reproduced on a clean/quiet machine (no co-tenant saturating CPU/GPU)
+          required: false
