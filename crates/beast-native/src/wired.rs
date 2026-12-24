@@ -430,6 +430,93 @@ impl WiredBackend {
         }
     }
 
+    /// N3-4 Step 1: HCA state for the current single-token step at
+    /// `pos`, from this backend's `Dsv4State` — the exact production
+    /// points: comp row = `state.comp_rows(20)` last row (ratio 1, one
+    /// row per token, F16-rounded at store by `set_comp_row`);
+    /// topk32 = Layer-32 indexer selections (`topk_row(32, pos)` in
+    /// streaming, flat `topk(32)` row in dense); cand = Layer-20
+    /// candidate blocks (`cand_row(pos)` streaming, `cand_sel` flat
+    /// row dense). During a step `n_tokens == pos`, so the comp row
+    /// for `pos` is the last stored row.
+    fn hca_capture(
+        &self,
+        pos: usize,
+    ) -> Result<Option<crate::stage2_client::HcaState>, EngineError> {
+        let Some(state) = &self.state else {
+            return Ok(None);
+        };
+        // Routing guard: the capture only matches a start_layer==33
+        // HCA stack (L33 kv_src=20, topk_src=32, cand_src=20).
+        if self.routing.kv_src.get(33).copied() != Some(20)
+            || self.routing.topk_src.get(33).copied() != Some(32)
+            || self.cfg.cand_src != 20
+        {
+            return Err(shape_err(format!(
+                "wired hca_state: routing kv_src[33]={:?} topk_src[33]={:?} \
+                 cand_src={} != 20/32/20",
+                self.routing.kv_src.get(33),
+                self.routing.topk_src.get(33),
+                self.cfg.cand_src
+            )));
+        }
+        let comp_dim = self.cfg.comp_row_dim();
+        if comp_dim != self.hp.n_embd_head + self.hp.indexer_head_size {
+            return Err(shape_err(format!(
+                "wired hca_state: comp_dim {comp_dim} != {} + {}",
+                self.hp.n_embd_head, self.hp.indexer_head_size
+            )));
+        }
+        if pos >= state.comp_n_rows(20) {
+            return Err(shape_err(format!(
+                "wired hca_state: pos {pos} >= comp_n_rows(20) {}",
+                state.comp_n_rows(20)
+            )));
+        }
+        let Some(rows) = state.comp_rows(20) else {
+            return Err(shape_err("wired hca_state: comp_rows(20) missing".into()));
+        };
+        let comp_row = rows[pos * comp_dim..(pos + 1) * comp_dim].to_vec();
+        let topk32: Vec<u32> = match state.topk_row(32, pos) {
+            Some(r) => r.to_vec(),
+            None => {
+                let k = state.topk_k(32);
+                let Some(flat) = state.topk(32) else {
+                    return Err(shape_err("wired hca_state: Layer-32 top-k missing".into()));
+                };
+                if k == 0 || flat.len() < (pos + 1) * k {
+                    return Err(shape_err(format!(
+                        "wired hca_state: topk(32) len {} / k {k} for pos {pos}",
+                        flat.len()
+                    )));
+                }
+                flat[pos * k..(pos + 1) * k].to_vec()
+            }
+        };
+        let cand: Vec<u32> = match state.cand_row(pos) {
+            Some(r) => r.to_vec(),
+            None => {
+                let k = state.cand_k();
+                let Some(flat) = state.cand_sel() else {
+                    return Err(shape_err("wired hca_state: cand_sel missing".into()));
+                };
+                if flat.len() < (pos + 1) * k {
+                    return Err(shape_err(format!(
+                        "wired hca_state: cand_sel len {} < (pos+1)*k {k} for pos {pos}",
+                        flat.len()
+                    )));
+                }
+                flat[pos * k..(pos + 1) * k].to_vec()
+            }
+        };
+        Ok(Some(crate::stage2_client::HcaState {
+            comp_rows: comp_row,
+            comp_dim,
+            topk32,
+            cand,
+        }))
+    }
+
     /// N3-3 Step 2: cumulative slot-keeping telemetry across forwards.
     pub fn kv_stats(&self) -> crate::attention::KvStats {
         self.kv_stats_accum
@@ -606,6 +693,13 @@ impl WiredBackend {
 }
 
 impl SublayerBackend for WiredBackend {
+    fn hca_state_for_position(
+        &self,
+        pos: usize,
+    ) -> Result<Option<crate::stage2_client::HcaState>, EngineError> {
+        self.hca_capture(pos)
+    }
+
     fn begin_forward(&mut self, tokens: &[u32], pos: &[i64]) -> Result<(), EngineError> {
         // Streaming continuation (N2-1): a single-token forward at the next
         // append position continues the persistent state. `pos == n_tokens`

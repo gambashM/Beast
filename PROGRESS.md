@@ -259,6 +259,37 @@ NOT yet claimed: parity.
   ceiling-first). The scalar reference engine is correct; N2's job is speed within the chaos
   envelope, never bit-parity with a single frozen oracle sample.
 
+### N3-4 Integration Step 2 (2026-12-23) - shard manifest: Mac subset = 00002 + 00004 + 00005; `gguf_stage2.rs` needs NO patch
+
+Read-only GGUF header parse of all 7 shards (coordinator). Target tensors only in
+**00002** (output.weight Q6_K + output_norm F32), **00004** (blk.33-35 + blk.36
+partial, 88 tensors), **00005** (blk.36 rest + blk.37-39, 89 tensors) — target bytes
+**30.33 GiB**; whole-shard copy **107.42 GiB** (46.52 + 45.61 + 15.29) vs ~280 GiB
+full model. Type ground truth (Windows `QuantType` enum): 22 = IQ2_S (82 B),
+30 = BF16 — `gguf_stage2.rs`'s table matches exactly; loader inclusive by layer
+range; `exp_probs_b_vl` inert on both sides (Windows engine reads only
+`exp_probs_b.bias`). All L33-39 types (0, 13, 14, 18, 22, 30) executable. Step 1
+(Windows Stage-1 TCP client) delegated next.
+
+### N3-4 Integration (2026-12-23) - Windows Stage-1 TCP client wired + verified; shard manifest done; commit + STOP
+
+Step 1 (sub-agent): `stage2_client.rs` (std-only, TCP_NODELAY, exact 60-byte BMT1
+framing + CRC32, reimplemented against `transport.rs` — no beast-metal dep),
+`hidden` = inp[..n_embd] (HC channel 0), `hc_residual` = full inp [hc x n_embd],
+`pre_prev` NOT shipped (Stage-2-internal), wire dtype FP16, prefill per-token
+forced (server `step` takes one token), HCA capture points (comp row kv_src=20,
+topk32 layer-32, cand layer-20), start-layer guard (33 only), engine dispatch
+`run_forward_at_inner_ex(..., split)` (single-token, L33-39 + head never read),
+per-token `stage2:` timing logs. Loopback tests 11/11 (coordinator re-verified).
+SHA `A728EC0B` EXACT (LF prompt — the public working-tree prompt is CRLF/autocrlf;
+modified == clean-HEAD baseline proved preservation). Workspace 23 blocks green
+(re-verified). Step 2 (manifest, coordinator): Mac subset = shards **00002 +
+00004 + 00005** (107.42 GiB whole; 30.33 GiB target bytes); `gguf_stage2.rs`
+needs NO patch (type table matches the engine's QuantType ground truth;
+exp_probs_b_vl inert both sides). **N3-4 COMPLETE — commit on
+`feat/n3-4-integration` + STOP for owner (live distributed parity/speed run is
+owner-side on the Mac).**
+
 ### N3-3 COMPLETE (2026-12-23) - KV compression + slot-keeping + SSD snapshots: all gates verified; STOP for N3-3 approval
 
 **Step 1 (FP8 E4M3 + RoPE-protected FP4, fused dequant):** G1v2 PASS all modes

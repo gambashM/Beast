@@ -26,5 +26,6 @@ pub mod moe;
 pub mod ops;
 pub mod quant;
 pub mod slab;
+pub mod stage2_client;
 pub mod tokenizer;
 pub mod wired;

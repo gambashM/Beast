@@ -185,6 +185,15 @@ enum Cmd {
         no_kv_snapshot: bool,
         #[arg(long)]
         validate: bool,
+        /// N3-4 Step 1: Stage-2 server address (HOST:PORT, e.g.
+        /// 192.0.2.10:7701). When set, L0..start_layer run locally
+        /// per-token and L33..39 + head run on beast-stage2; when
+        /// omitted, execution is 100% local (SHA-exact default).
+        #[arg(long)]
+        stage2_addr: Option<String>,
+        /// Stage-2 entry layer (default 33; only 33 supported).
+        #[arg(long, default_value_t = 33)]
+        stage2_start_layer: usize,
     },
 }
 
@@ -242,6 +251,8 @@ fn main() {
             kv_snapshot_dir,
             no_kv_snapshot,
             validate,
+            stage2_addr,
+            stage2_start_layer,
         } => {
             if fast_kernels {
                 select_fast_kernels_pack();
@@ -263,6 +274,8 @@ fn main() {
                 validate,
                 kv_snapshot_dir,
                 no_kv_snapshot,
+                stage2_addr.as_deref(),
+                stage2_start_layer,
             )
         }
     };
@@ -528,6 +541,177 @@ fn dump_gpu_stats() {
     beast_native::gpu::dump_phases();
 }
 
+/// N3-4 Step 1: distributed replay2. Stage-2 `step` is one token per
+/// call, so the prompt is shipped PER-TOKEN (L0..32 locally + one
+/// request per position, in order) — a batched L0..32 prefill cannot
+/// be shipped because the server appends one KV/comp row per request.
+/// Greedy token = response `selected_token` (full-logits debug mode
+/// allows --ignore-eos biasing + diag/dump; token-only mode hard-
+/// errors on --ignore-eos instead of guessing the next-best token).
+#[allow(clippy::too_many_arguments)]
+fn replay2_stage2(
+    eng: &mut Engine,
+    tok: &beast_native::tokenizer::Tokenizer,
+    backend: &mut WiredBackend,
+    prompt: &str,
+    addr: &str,
+    start_layer: usize,
+    gen_count: usize,
+    ignore_eos: bool,
+    dump_logits: Option<&Path>,
+    out: Option<&Path>,
+    out_text: Option<&Path>,
+    node: &str,
+    hp: &beast_native::loader::Deepseek41Hparams,
+) -> i32 {
+    use beast_native::engine::run_forward_at_stage2;
+    use beast_native::stage2_client::{Stage2Client, Stage2Response};
+    let mut tokens = tok.encode_with(prompt, false, true);
+    eprintln!(
+        "stage2: {addr} start_layer={start_layer} prompt={} tokens gen={gen_count}",
+        tokens.len()
+    );
+    let mut client = match Stage2Client::connect(addr, start_layer) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("beast-native-parity: stage2 connect {addr}: {e}");
+            return 2;
+        }
+    };
+    backend.set_streaming(true);
+    let step = |eng: &mut Engine,
+                backend: &mut WiredBackend,
+                client: &mut Stage2Client,
+                tok_id: u32,
+                pos: usize|
+     -> Result<Stage2Response, EngineError> {
+        run_forward_at_stage2(eng, &[tok_id], &[pos as i64], backend, client, start_layer)
+    };
+    let mut pending: Option<Stage2Response> = None;
+    let mut first_full_logits: Option<Vec<f32>> = None;
+    let prompt_len = tokens.len();
+    for (pos, &tok_id) in tokens[..prompt_len].iter().enumerate() {
+        match step(eng, backend, &mut client, tok_id, pos) {
+            Ok(r) => {
+                if pos + 1 == prompt_len {
+                    if r.full_logits.is_some() {
+                        first_full_logits = r.full_logits.clone();
+                    }
+                    pending = Some(r);
+                }
+            }
+            Err(e) => return report_err(&e),
+        }
+    }
+    let mut gen_ids: Vec<u32> = Vec::with_capacity(gen_count);
+    for step_idx in 0..gen_count {
+        let Some(resp) = pending.take() else {
+            eprintln!("stage2: no pending response at step {step_idx}");
+            return 2;
+        };
+        let next: u32 = if ignore_eos {
+            match resp.full_logits.as_ref() {
+                Some(logits) => {
+                    let mut logits = logits.clone();
+                    apply_eog_bias(&mut logits, |i| tok.is_eog(i as u32));
+                    greedy_argmax(&logits) as u32
+                }
+                None => {
+                    eprintln!(
+                        "stage2: --ignore-eos requires server --full-logits \
+                         (selected_token alone cannot re-rank EOG ids)"
+                    );
+                    return 2;
+                }
+            }
+        } else {
+            resp.selected_token
+        };
+        if !ignore_eos && tok.is_eog(next) {
+            eprintln!("replay2: EOG at step {step_idx} — stopping");
+            break;
+        }
+        gen_ids.push(next);
+        if step_idx == 0 {
+            eprintln!("replay2: token #1 = {next}");
+        }
+        if step_idx + 1 < gen_count {
+            tokens.push(next);
+            let pos = tokens.len() - 1;
+            match step(eng, backend, &mut client, next, pos) {
+                Ok(r) => {
+                    if dump_logits.is_some() {
+                        if let Some(full) = &r.full_logits {
+                            if let Err(e) = write_logits_dump(dump_logits, full) {
+                                eprintln!("replay2: logits dump failed: {e}");
+                                return 2;
+                            }
+                        }
+                    }
+                    pending = Some(r);
+                }
+                Err(e) => return report_err(&e),
+            }
+        }
+    }
+    if let Some(full) = &first_full_logits {
+        if let Err(e) = write_logits_dump(dump_logits, full) {
+            eprintln!("replay2: logits dump failed: {e}");
+            return 2;
+        }
+    }
+    let text = format!("{}{}", prompt, tok.decode(&gen_ids, false));
+    if let Err(e) = write_out(out_text, &text) {
+        eprintln!("beast-native-parity: text write failed: {e}");
+        return 2;
+    }
+    dump_gpu_stats();
+    dump_slab_stats(eng);
+    dump_kv_stats(backend);
+    match &first_full_logits {
+        Some(logits) => {
+            let mut cap = diag_from_logits(
+                node,
+                &tokens[..tokens.len() - gen_ids.len().min(tokens.len())],
+                logits,
+                hp.eos_id,
+                DIAG_TOPK_K,
+            );
+            cap = cap.with_greedy(gen_ids.iter().map(|&t| t as i32).collect());
+            let json = serde_json::to_string_pretty(&cap.to_json()).expect("serialize diag");
+            match write_out(out, &json) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("beast-native-parity: write failed: {e}");
+                    2
+                }
+            }
+        }
+        None => {
+            eprintln!(
+                "stage2: no full logits from server — diag JSON skipped \
+                 (token-only mode; rerun with server --full-logits for diag)"
+            );
+            0
+        }
+    }
+}
+
+fn write_logits_dump(dump_logits: Option<&Path>, logits: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
+    let Some(p) = dump_logits else {
+        return Ok(());
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)?;
+    for &v in logits {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)] // CLI flag bundle (parsed by clap)
 fn replay1(
     diag_in: &Path,
@@ -661,6 +845,8 @@ fn replay2(
     validate: bool,
     kv_snapshot_dir: Option<PathBuf>,
     no_kv_snapshot: bool,
+    stage2_addr: Option<&str>,
+    stage2_start_layer: usize,
 ) -> i32 {
     let dir = model_dir(md);
     let tp = table.map(|p| p.to_path_buf()).unwrap_or_else(default_table);
@@ -692,7 +878,14 @@ fn replay2(
         Ok(e) => e,
         Err(e) => return report_err(&e),
     };
-    attach_gpu(&mut eng, gpu_dense_layers);
+    // Distributed mode owns the output head remotely: skip GPU-dense
+    // attach (it uploads output.weight into VRAM unconditionally);
+    // the slab stays lazy (L33+ experts are never fetched locally).
+    if beast_native::stage2_client::stage2_enabled(stage2_addr) {
+        eprintln!("stage2: GPU-dense attach skipped (Stage-2 owns L{stage2_start_layer}.. + head)");
+    } else {
+        attach_gpu(&mut eng, gpu_dense_layers);
+    }
     attach_slab(&mut eng, slab_gb);
     let tok = match eng.tokenizer() {
         Ok(t) => t,
@@ -709,6 +902,33 @@ fn replay2(
     backend.set_kv_dtype(dt);
     let hp = eng.model.hparams.clone();
     let node = node.unwrap_or_else(default_node);
+
+    // N3-4 Step 1: distributed mode takes over from here (per-token
+    // Stage-1 L0..32 + Stage-2 ship). Local path below is untouched.
+    if beast_native::stage2_client::stage2_enabled(stage2_addr) {
+        let Some(addr) = stage2_addr else {
+            unreachable!()
+        };
+        if let Err(e) = beast_native::stage2_client::validate_start_layer(stage2_start_layer) {
+            eprintln!("beast-native-parity: {e}");
+            return 2;
+        }
+        return replay2_stage2(
+            &mut eng,
+            &tok,
+            &mut backend,
+            &prompt,
+            addr,
+            stage2_start_layer,
+            gen_count,
+            ignore_eos,
+            dump_logits,
+            out,
+            out_text,
+            &node,
+            &hp,
+        );
+    }
 
     // -f path tokenization: parse_special=true (common/arg.cpp:1402), no BOS/EOS
     let mut tokens = tok.encode_with(&prompt, false, true);

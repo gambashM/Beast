@@ -68,6 +68,8 @@ pub enum EngineError {
     Tok(#[from] crate::tokenizer::TokError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Stage2(#[from] crate::stage2_client::Stage2Error),
     /// Shape/length invariant violated by the orchestration or a backend.
     #[error("engine: shape error: {0}")]
     Shape(String),
@@ -539,6 +541,20 @@ pub trait SublayerBackend {
         tokens: &[u32],
         pos: &[i64],
     ) -> Result<Vec<f32>, EngineError>;
+
+    /// N3-4 Step 1: HCA state for the current single-token step at
+    /// `pos` (Stage-1 -> Stage-2 split at L33): the Layer-20 comp row
+    /// for this token, Layer-32 indexer `topk32`, and Layer-20
+    /// candidate block ids. Default: `None` (backend does not capture
+    /// HCA; the distributed path fails loud). `WiredBackend` reads
+    /// these from its `Dsv4State` (see `wired.rs`).
+    fn hca_state_for_position(
+        &self,
+        pos: usize,
+    ) -> Result<Option<crate::stage2_client::HcaState>, EngineError> {
+        let _ = pos;
+        Ok(None)
+    }
 
     /// N3-1 Step 3: FUSED attention decode step (nt == 1 only). Runs the
     /// projection sub-blocks on the global `DenseStream` (one H2D/D2H+sync
@@ -1558,6 +1574,54 @@ fn run_forward_at_inner(
     pos: &[i64],
     backend: &mut dyn SublayerBackend,
 ) -> Result<Vec<f32>, EngineError> {
+    match run_forward_at_inner_ex(w, tokens, pos, backend, None)? {
+        ForwardOutcome::Logits(l) => Ok(l),
+        // Unreachable: split is None on this path.
+        ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
+            "run_forward_at_inner: Stage2 outcome without split".into(),
+        )),
+    }
+}
+
+enum ForwardOutcome {
+    Logits(Vec<f32>),
+    Stage2(crate::stage2_client::Stage2Response),
+}
+
+/// N3-4 Step 1: single-token Stage-1 forward + Stage-2 ship.
+/// Executes layers `0..start_layer` locally (start_layer must be 33 —
+/// the HCA capture assumes the L33-39 ratio-1 stack), captures the
+/// Layer-20 HCA state, ships `hidden` (HC channel 0) + the full HC
+/// residual stream + HCA payload, and returns the Stage-2 response.
+/// `pre_prev` is NOT shipped: Stage-2 keeps it internally
+/// (`Stage2Runner::pre_prev`, chained across `step` calls).
+/// `start_layer` != 33 fails loud in the client, before any work.
+pub fn run_forward_at_stage2(
+    w: &mut dyn WeightSource,
+    tokens: &[u32],
+    pos: &[i64],
+    backend: &mut dyn SublayerBackend,
+    client: &mut crate::stage2_client::Stage2Client,
+    start_layer: usize,
+) -> Result<crate::stage2_client::Stage2Response, EngineError> {
+    crate::stage2_client::validate_start_layer(start_layer)?;
+    match run_forward_at_inner_ex(w, tokens, pos, backend, Some((client, start_layer)))? {
+        ForwardOutcome::Stage2(r) => Ok(r),
+        ForwardOutcome::Logits(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2: local outcome with split set".into(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_forward_at_inner_ex(
+    w: &mut dyn WeightSource,
+    tokens: &[u32],
+    pos: &[i64],
+    backend: &mut dyn SublayerBackend,
+    split: Option<(&mut crate::stage2_client::Stage2Client, usize)>,
+) -> Result<ForwardOutcome, EngineError> {
+    let stage1_t0 = std::time::Instant::now();
     let hp = w.hparams().clone();
     let nt = tokens.len();
     if nt == 0 {
@@ -1576,6 +1640,41 @@ fn run_forward_at_inner(
             "hc_mult {hc} != {} (deepseek4.cpp:412 GGML_ASSERT)",
             hc::HC_MULT
         )));
+    }
+    if let Some((_, start_layer)) = split {
+        // Stage-2 `step` consumes ONE token per call and appends one
+        // comp row / window-K row per position, so the split forward
+        // is single-token only: callers ship prompt tokens one by one
+        // (batched L0..32 prefill cannot be shipped — server `step`
+        // requires `hidden.len() == n_embd`).
+        if nt != 1 || pos[0] < 0 {
+            return Err(EngineError::Shape(format!(
+                "stage2 split: single-token forward required (nt {nt}, pos {:?})",
+                pos
+            )));
+        }
+        if start_layer >= hp.n_layer {
+            return Err(EngineError::Shape(format!(
+                "stage2 split: start_layer {start_layer} >= n_layer {}",
+                hp.n_layer
+            )));
+        }
+        // HCA capture guard: L33-39 must be compress-ratio-1 layers
+        // reading Layer-20 comp rows with Layer-32 top-k (cand from
+        // Layer 20). A different model layout fails loud, not wrong.
+        if hp.compress_ratios.len() < hp.n_layer
+            || hp.compress_ratios[33..hp.n_layer].iter().any(|&r| r != 1)
+            || !hp.kv_source_layers.contains(&20)
+            || !hp.indexer_source_layers.contains(&32)
+            || !hp.indexer_source_layers.contains(&36)
+            || hp.indexer_cand_src != 20
+        {
+            return Err(EngineError::Shape(
+                "stage2 split: model layout is not the L33-39 ratio-1 HCA \
+                 stack (Layer-20 comp, Layer-32 top-k, Layer-20 cand)"
+                    .into(),
+            ));
+        }
     }
     backend.begin_forward(tokens, pos)?;
 
@@ -1597,8 +1696,13 @@ fn run_forward_at_inner(
     // UNTOUCHED — BEAST_NATIVE_NO_GPU_FUSED, nt > 1 (prefill / dense
     // recompute) or a non-resident layer run the exact legacy orchestration.
     let fused_ok = nt == 1 && crate::gpu::fused_enabled() && w.gpu_dense().is_some();
+    // N3-4 split: stop at start_layer — layers start_layer..n_layer and
+    // the output head are never touched, so their weights are never read
+    // (lazy WeightSource: no pread, no slab fetch, no GPU upload in the
+    // distributed path). Local path: layer_limit == hp.n_layer, unchanged.
+    let layer_limit = split.as_ref().map_or(hp.n_layer, |(_, s)| *s);
 
-    for il in 0..hp.n_layer {
+    for il in 0..layer_limit {
         // 2a. engram inject — PLE layers only (deepseek41.cpp:1141-1145)
         if hp.engram_index(il) >= 0 {
             let before = if tr.enabled() {
@@ -1777,6 +1881,51 @@ fn run_forward_at_inner(
         inp = inp3;
     }
 
+    // N3-4 split: ship the residual stream entering start_layer and
+    // return the Stage-2 response. `inp` here is the post-hc_post
+    // stream [n_embd, HC, nt=1] at `e + h*n_embd` (see layer body
+    // docs): hc_residual = the full stream, hidden = channel 0
+    // (`inp[..n_embd]`) — Stage-2 uses it only as the fallback when
+    // hc_residual is absent (stage2.rs `step`), and its first-layer
+    // identity collapse reads residual[..n_embd]. This is NOT a
+    // hc_pre-collapsed activation; pre_prev stays Stage-2-internal.
+    if let Some((client, start_layer)) = split {
+        let stage1_ms = stage1_t0.elapsed().as_secs_f64() * 1e3;
+        let position = pos[0] as usize;
+        let hca = backend.hca_state_for_position(position)?.ok_or_else(|| {
+            EngineError::Shape(
+                "stage2 split: backend did not capture HCA state (Layer-20 comp / \
+                     Layer-32 top-k / Layer-20 cand)"
+                    .into(),
+            )
+        })?;
+        if hca.comp_dim != hp.n_embd_head + hp.indexer_head_size
+            || hca.comp_rows.len() != hca.comp_dim
+        {
+            return Err(EngineError::Shape(format!(
+                "stage2 split: HCA comp row shape {}x{} != 1 x {}",
+                hca.comp_rows.len(),
+                hca.comp_dim,
+                hp.n_embd_head + hp.indexer_head_size
+            )));
+        }
+        let hidden: Vec<f32> = inp[..n_embd].to_vec();
+        let hc_residual: Vec<f32> = inp.clone();
+        let resp = client.step(&hidden, Some(&hc_residual), Some(&hca), position)?;
+        eprintln!(
+            "stage2: pos={position} start_layer={start_layer} stage1_ms={stage1_ms:.3} \
+             lan_rtt_ms={:.3} stage2_compute_ms={:.3} stage2_serialize_ms={:.3} \
+             total_ms={:.3} token={} k={}",
+            resp.rtt_us as f64 / 1e3,
+            resp.t_compute_us as f64 / 1e3,
+            resp.t_serialize_us as f64 / 1e3,
+            stage1_ms + resp.rtt_us as f64 / 1e3,
+            resp.selected_token,
+            resp.ids.len()
+        );
+        return Ok(ForwardOutcome::Stage2(resp));
+    }
+
     // 3. output head (:1230-1246). No hc_head: collapse with the LAST FFN's
     //    pre-mix (:1235-1236), output_norm (:1239), output Q6_K matmul (:1243).
     let pre = pre_prev.expect("layer 0 always sets pre_prev");
@@ -1863,7 +2012,7 @@ fn run_forward_at_inner(
         },
     )?;
     tr.dump("logits", "len=n_vocab", &logits);
-    Ok(logits)
+    Ok(ForwardOutcome::Logits(logits))
 }
 
 impl Engine {
@@ -1887,6 +2036,18 @@ impl Engine {
         backend: &mut dyn SublayerBackend,
     ) -> Result<Vec<f32>, EngineError> {
         run_forward_at(self, tokens, pos, backend)
+    }
+
+    /// N3-4 Step 1: Stage-1 forward (L0..start_layer) + Stage-2 ship.
+    pub fn forward_at_stage2(
+        &mut self,
+        tokens: &[u32],
+        pos: &[i64],
+        backend: &mut dyn SublayerBackend,
+        client: &mut crate::stage2_client::Stage2Client,
+        start_layer: usize,
+    ) -> Result<crate::stage2_client::Stage2Response, EngineError> {
+        run_forward_at_stage2(self, tokens, pos, backend, client, start_layer)
     }
 }
 
