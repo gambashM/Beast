@@ -257,15 +257,21 @@ over 4 steps and reproduces step 0 on reconnect.
 
 ### Remaining deviations
 
-- RoPE in both attention paths uses the plain cache; the real
-  compressed regime (`freq_scale` 1/16, `corr_dims` [15, 25],
-  `freq_base` 160000) is not yet implemented — the HCA path is
-  exact-math only under the plain cache on synthetic geometry.
+- Compressed RoPE (resolved in the polish commit): `RopeRegime` in
+  `src/rope.rs` ports beast-native `ops/rope.rs` exactly — plain regime
+  for ratio-0/window mode, compressed YaRN for HCA (freq_base 160000,
+  freq_scale 1/16, ext_factor 1.0, attn_factor cancelling mscale,
+  betas 32/1, n_ctx_orig 65536, corr_dims [15, 25] at n_rot 64). One
+  host cache builder feeds both the GPU `rope` kernel and
+  `forward_cpu`. GPU vs CPU parity at pos 0/17/4096/65536:
+  max_rel <= 1e-6, cosine >= 0.999999, zero NaN/Inf; HCA+IQ
+  multi-layer parity still passes with compressed RoPE enabled.
 - The indexer layer's `idx_qb`/`idx_proj` run as F32 synthetic weights
   in tests; the real file stores them BF16 (runner handles BF16 via
   host-side activation conversion).
 - GGUF loader still validated only by synthetic fixtures; no real
-  DeepSeek-V4.1 shard was available locally.
+  DeepSeek-V4.1 shard was available locally — the only remaining
+  unverified item.
 - `max_seq` cap for the HCA kernel is 2048 total keys; real
   128-window + up to 512 comp rows fits comfortably.
 
@@ -275,3 +281,8 @@ over 4 steps and reproduces step 0 on reconnect.
 (40 lib + 17 GPU parity + 6 stage-2 parity + 3 loopback).
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
 clean. Still isolated: `git status` shows only `crates/beast-metal/`.
+
+### Polish: compressed RoPE
+
+`cargo test -j 4` and `--release`: **71 passed, 0 failed** each
+(44 lib + 18 GPU parity + 6 stage-2 parity + 3 loopback).

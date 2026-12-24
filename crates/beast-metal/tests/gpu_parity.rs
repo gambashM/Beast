@@ -196,6 +196,68 @@ fn gemm_iq3_xxs_parity() {
 }
 
 #[test]
+fn rope_compressed_gpu_vs_cpu() {
+    // Compressed (YaRN) regime: GPU `rope` kernel fed by the host cache
+    // builder vs pure-Rust `rope_apply`, short and long positions.
+    // Gate: max_rel <= 1e-6, cosine >= 0.999999, zero NaN/Inf.
+    use beast_metal::arena::Arena;
+    use beast_metal::parity::parity;
+    use beast_metal::rope::{rope_apply, rope_cache_compressed};
+    let Some(c) = ctx() else { return };
+    let (row_len, offset, n_dims) = (512usize, 448usize, 64usize);
+    for pos in [0usize, 17, 4096, 65_536] {
+        let mut rng = Lcg(0x0090_1000_0000_0000_u64 ^ (pos as u64));
+        let row: Vec<f32> = (0..row_len).map(|_| rng.next_f32(-2.5, 2.5)).collect();
+        let cache = rope_cache_compressed(pos, n_dims, 160_000.0, 16.0, 32.0, 1.0, 65_536);
+        let mut want = row.clone();
+        rope_apply(&mut want, offset, n_dims, &cache);
+        let mut arena = Arena::new(&c, 1 << 16).unwrap();
+        let slice = arena.alloc(row_len * 4, 16).unwrap();
+        let arena_buf = arena.buffer().clone();
+        c.buffer_write(
+            &arena_buf,
+            &beast_metal::context::f32_bytes(&row),
+            slice.offset,
+        )
+        .unwrap();
+        kernels::rope_into(
+            &c,
+            &arena_buf,
+            slice.offset,
+            row_len,
+            1,
+            offset,
+            n_dims,
+            &cache,
+            false,
+            &mut arena,
+        )
+        .unwrap();
+        let mut bytes = vec![0u8; row_len * 4];
+        c.buffer_read(&arena_buf, &mut bytes, slice.offset).unwrap();
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|ch| f32::from_bits(u32::from_le_bytes(*ch)))
+            .collect();
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "pos {pos}: non-finite GPU output"
+        );
+        assert!(
+            want.iter().all(|v| v.is_finite()),
+            "pos {pos}: non-finite CPU output"
+        );
+        let p = parity(&got, &want);
+        assert!(p.max_rel <= 1e-6, "pos {pos}: max_rel {} > 1e-6", p.max_rel);
+        assert!(p.cosine >= 0.999999, "pos {pos}: cosine {}", p.cosine);
+        // Outside the rotate window the kernel must not touch the row.
+        assert_eq!(&got[..offset], &row[..offset], "pos {pos}: prefix modified");
+    }
+}
+
+#[test]
 fn iq_dequant_matches_golden_bit_exact() {
     // CPU dequant vs the frozen-oracle goldens (read-only, sibling crate).
     // File format: 'BNQ1' | u32 gguf_type | u32 n_blocks | u32 block_bytes |

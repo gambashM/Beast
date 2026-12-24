@@ -32,7 +32,7 @@ use crate::kernels::{
 };
 use crate::ops::{argmax, rms_norm_weighted, swiglu_clamp, top_k_indices};
 use crate::quant::{dequantize_row, gemm_cpu, QuantType};
-use crate::rope::{f16_round, rope_apply, rope_apply_back, rope_cache_plain};
+use crate::rope::{f16_round, rope_apply, rope_apply_back, RopeRegime};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +58,13 @@ pub struct Stage2Config {
     pub expert_weights_scale: f32,
     pub swiglu_limit: f32,
     pub rope_freq_base: f32,
+    /// Compressed (YaRN) RoPE regime, used when `hca` (ratio > 0).
+    /// Real values: scaling factor 16 (freq_scale 1/16), betas 32/1,
+    /// n_ctx_orig 65536 -> corr_dims [15, 25] at n_rot 64.
+    pub rope_scaling_factor: f32,
+    pub rope_beta_fast: f32,
+    pub rope_beta_slow: f32,
+    pub rope_orig_ctx: i32,
     /// HCA (ratio-1) attention: consume Layer-20 compressed rows + indexer
     /// selections instead of the window-only path. Real L33-39: true.
     pub hca: bool,
@@ -94,6 +101,10 @@ impl Stage2Config {
             expert_weights_scale: 1.5,
             swiglu_limit: 10.0,
             rope_freq_base: 10_000.0,
+            rope_scaling_factor: 1.0,
+            rope_beta_fast: 0.0,
+            rope_beta_slow: 0.0,
+            rope_orig_ctx: 0,
             hca: false,
             indexer_n_head: 4,
             indexer_head_dim: 8,
@@ -108,6 +119,12 @@ impl Stage2Config {
     pub fn synthetic_hca() -> Self {
         let mut cfg = Self::synthetic();
         cfg.hca = true;
+        // Compressed YaRN regime (real L33-39 values).
+        cfg.rope_freq_base = 160_000.0;
+        cfg.rope_scaling_factor = 16.0;
+        cfg.rope_beta_fast = 32.0;
+        cfg.rope_beta_slow = 1.0;
+        cfg.rope_orig_ctx = 65_536;
         cfg
     }
 
@@ -138,6 +155,10 @@ impl Stage2Config {
             expert_weights_scale: 1.5,
             swiglu_limit: 10.0,
             rope_freq_base: 160_000.0,
+            rope_scaling_factor: 16.0,
+            rope_beta_fast: 32.0,
+            rope_beta_slow: 1.0,
+            rope_orig_ctx: 65_536,
             hca: true,
             indexer_n_head: 32,
             indexer_head_dim: 128,
@@ -831,6 +852,24 @@ fn attend_head_hca_cpu(
     }
 }
 
+/// RoPE regime for a config: compressed YaRN when `hca` (ratio > 0),
+/// plain otherwise (deepseek41.cpp:598-605). One cache builder feeds
+/// both the GPU `rope` kernel and the `forward_cpu` reference.
+fn rope_cache_cfg(cfg: &Stage2Config, pos: usize) -> Vec<f32> {
+    let regime = if cfg.hca {
+        RopeRegime::compressed(
+            cfg.rope_freq_base,
+            cfg.rope_scaling_factor,
+            cfg.rope_beta_fast,
+            cfg.rope_beta_slow,
+            cfg.rope_orig_ctx,
+        )
+    } else {
+        RopeRegime::plain(cfg.rope_freq_base)
+    };
+    regime.cache(pos as i32, cfg.n_rot)
+}
+
 /// Indexer top-k for the indexer layer (L36 real): `iq = RoPE(idx_qb·qr)`,
 /// `iw = idx_proj·cur / sqrt(nih*ihd)`, score comp indexer tails with
 /// `Σ_h relu(dot) * iw[h]`, visibility `j < n_vis`, candidate-block
@@ -859,7 +898,7 @@ fn indexer_topk_cpu(
     let n_comp = comp_cache.len() / comp_dim;
     let mut iq = vec![0.0f32; nih * ihd];
     cpu_gemm(idx_qb, qr, &mut iq)?;
-    let cache = rope_cache_plain(pos, cfg.n_rot, cfg.rope_freq_base);
+    let cache = rope_cache_cfg(cfg, pos);
     for h in 0..nih {
         rope_apply(
             &mut iq[h * ihd..(h + 1) * ihd],
@@ -991,7 +1030,7 @@ pub fn forward_cpu(
         // Q + RoPE
         let mut q = vec![0.0f32; cfg.n_head * hd];
         cpu_gemm(&layer.q_b, &qr_raw, &mut q)?;
-        let cache = rope_cache_plain(pos, cfg.n_rot, cfg.rope_freq_base);
+        let cache = rope_cache_cfg(cfg, pos);
         for h in 0..cfg.n_head {
             rope_apply(
                 &mut q[h * hd..(h + 1) * hd],
@@ -1620,7 +1659,7 @@ impl Stage2Runner {
             .collect();
         let mut pre_prev: Option<Vec<f32>> = self.pre_prev.clone();
         let mut last_ffn_pre: Vec<f32> = Vec::new();
-        let cache = rope_cache_plain(pos, cfg.n_rot, cfg.rope_freq_base);
+        let cache = rope_cache_cfg(&cfg, pos);
         let kq_scale = 1.0 / (cfg.head_dim as f32).sqrt();
         // HCA: append this step's Layer-20 comp rows into the cache
         // (reset already happened via pos==0 above). Latent part is
