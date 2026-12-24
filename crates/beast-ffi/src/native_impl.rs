@@ -34,6 +34,7 @@ extern "C" {
         max_outstanding: u32,
     ) -> c_int;
     fn beast_io_last_error(f: *mut c_void) -> *const c_char;
+    fn beast_io_write_direct(path: *const c_char, buf: *const u8, len: u64) -> c_int;
 }
 
 /// True when the native Direct I/O library was built into this crate.
@@ -46,6 +47,36 @@ pub fn available() -> bool {
 pub fn alignment() -> usize {
     // SAFETY: no arguments; returns a constant.
     unsafe { beast_io_alignment() as usize }
+}
+
+/// N3-3 Step 3: one-shot page-aligned Direct I/O write of a whole file.
+/// `buf.len()` must be a multiple of 4096 and `buf` 4 KiB-aligned (the
+/// caller allocates the aligned buffer); the C side validates both.
+pub fn write_direct_file(path: &Path, buf: &[u8]) -> io::Result<()> {
+    if buf.is_empty()
+        || !buf.len().is_multiple_of(4096)
+        || !(buf.as_ptr() as usize).is_multiple_of(4096)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "write_direct_file: buf must be 4 KiB-aligned and a multiple of 4096 bytes",
+        ));
+    }
+    let s = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not valid Unicode (CreateFileA boundary)",
+        )
+    })?;
+    let c_path = CString::new(s)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+    // SAFETY: c_path is NUL-terminated; buf is valid for len bytes and
+    // 4 KiB-aligned (checked above); the C contract is upheld.
+    let rc = unsafe { beast_io_write_direct(c_path.as_ptr(), buf.as_ptr(), buf.len() as u64) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// An open read-only Direct I/O handle over one file. Single-threaded by

@@ -74,6 +74,15 @@ int beast_io_read_batch(beast_io_file *f, const beast_io_job *jobs, uint32_t n_j
 int beast_io_read_batch_direct(beast_io_file *f, const beast_io_job *jobs,
                                uint32_t n_jobs, uint32_t max_outstanding);
 
+/* N3-3 Step 3: one-shot page-aligned Direct I/O WRITE (KV snapshots).
+ * Creates/truncates `path` with FILE_FLAG_NO_BUFFERING and writes `len`
+ * bytes (must be a multiple of 4096) from a 4 KiB-aligned `buf` at
+ * offset 0, then FlushFileBuffers. Caller owns durability of the
+ * subsequent rename (atomic publish). Returns 0 on success; -1 on
+ * failure (GetLastError carries the reason; Rust maps it to
+ * std::io::Error::last_os_error). */
+int beast_io_write_direct(const char *path, const uint8_t *buf, uint64_t len);
+
 const char *beast_io_last_error(beast_io_file *f);
 
 #ifdef __cplusplus

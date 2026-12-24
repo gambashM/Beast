@@ -259,6 +259,50 @@ NOT yet claimed: parity.
   ceiling-first). The scalar reference engine is correct; N2's job is speed within the chaos
   envelope, never bit-parity with a single frozen oracle sample.
 
+### N3-3 COMPLETE (2026-12-23) - KV compression + slot-keeping + SSD snapshots: all gates verified; STOP for N3-3 approval
+
+**Step 1 (FP8 E4M3 + RoPE-protected FP4, fused dequant):** G1v2 PASS all modes
+(fp8 0.991224/0.447162, fp4 0.992968/0.532778 vs frozen oracle); SHA EXACT.
+**Step 2 (hot slot-keeping):** resident fp16 sink+recent ring, cold packed fp8/fp4
+comp rows, prefetch mirrors slab; G1v2 fp8 0.995672/0.629813, fp4 0.995149/0.322407.
+**Step 3 (SSD KV snapshots):** page-aligned `BEASTKV1` format, FNV-1a64 prefix hash +
+digest + CRC32, atomic `.tmp` write-and-rename via new `beast_io_write_direct`, warm
+restore bit-identical (warm[k]==cold[k+1] all 8 blocks verified byte-for-byte; prefill
+skipped: 64.5 s cold -> 17.5 s warm in my window). SHA EXACT both configs; G1v2 all
+modes PASS (identical to Step 2 numbers). Workspace 22 blocks green (re-verified),
+clippy/fmt 0, no unsafe, frozen 0/0, username grep clean. **N3-3 COMPLETE — STOP for
+N3-3 approval (no push/PR per owner).**
+
+### N3-3 Step 2 (2026-12-23) - hot slot-keeping + telemetry: G1v2 PASS all 3 modes, SHA EXACT, tests 4/4
+
+Resident (pinned fp16) tier: sink (first 1 window-K position, classic convention — no
+sink-token list exists in code) + recent ring capped at `n_swa` (128); cold tier = packed
+fp8/fp4 comp rows, dequantized fused; prefetch mirrors slab queue/drain (dedup, no-op
+re-drain). Resident tier is fp16 regardless of `--kv-dtype` (fp16 mode: accounting-only,
+bit-exact by construction). Telemetry: kv_bytes_vram (pinned pool logical bytes, NOT
+measured VRAM), kv_bytes_ddr5 (cold packed), kv_hit_rate, attn_ms_per_tok. G1v2
+(coordinator-verified vs frozen oracle): fp16 0.992659/0.436218 (baseline), **fp8
+0.995672/0.629813**, **fp4 0.995149/0.322407** — all PASS; SHA `A728EC0B` EXACT both
+configs. Tests 4/4 (coordinator re-verified); workspace 22 blocks green. Prefetch has no
+measurable in-process effect (bytes already in RAM — latency benefit needs a DDR5-backed
+cold tier later). Step 3 (SSD KV snapshots) next.
+
+### N3-3 Step 1 (2026-12-23) - FP8 E4M3 + RoPE-protected FP4 KV, fused dequant: absolute G1v2 PASS all 3 modes, SHA EXACT
+
+`quant::kv::KvDtype { Fp16 (default), Fp8, Fp4 }`; packed buffers beside the existing
+f32 ones (Fp16 never touches the packed path -> default byte-identical). FP8: 1 byte +
+per-segment f32 scale (516 B/512-d, 1.98x); FP4: 2-bit payload prefix + f16 scale/32-block,
+RoPE tail in FP8 (320 B/512-d, 3.20x; comp 640: 648 B / 424 B). Fused `dot_segment` /
+`accumulate_segment` decode inside score/value loops (no materialized KV). Golden tests
+8/8 (round-trip bounds, threaded==serial bit-for-bit, footprint ratios). **Absolute G1v2
+(coordinator, frozen oracle from legacy archive):** fp16 0.992659/0.436218, **fp8
+0.991224/0.447162**, **fp4 0.992968/0.532778** — all PASS. SHA `A728EC0B` EXACT both
+configs (LF prompt; public working-tree gate0-prompt.txt is CRLF/autocrlf — anchor runs
+must use the LF prompt). No CUDA attention kernel exists (CPU scalar only); AVX-512
+scoring path deferred (needs C FFI kernel). `dequant_goldens_bit_exact` flake pre-existing
+(files untouched; passes alone). Workspace 21 blocks green (re-verified). Step 2 (hot
+slot-keeping) next.
+
 ### N3-2 COMPLETE (2026-12-23) - E2E wiring verified: hard gates PASS, honest speedup ~1.4-1.7x; STOP for N3-3 approval
 
 **E2E wiring (sub-agent):** `moe_gemv` (routed -> `expert_matmul_q8k`, shared -> `dense_matmul`,

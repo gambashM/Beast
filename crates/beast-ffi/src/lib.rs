@@ -27,12 +27,12 @@
 #[cfg(beast_ffi_native)]
 mod native_impl;
 #[cfg(beast_ffi_native)]
-pub use native_impl::{alignment, available, DirectIoFile};
+pub use native_impl::{alignment, available, write_direct_file, DirectIoFile};
 
 #[cfg(not(beast_ffi_native))]
 mod stub_impl;
 #[cfg(not(beast_ffi_native))]
-pub use stub_impl::{alignment, available, DirectIoFile};
+pub use stub_impl::{alignment, available, write_direct_file, DirectIoFile};
 
 // N2-1 Step 3: the Zen 4 AVX-512 routed-expert kernel pack (native/kernels-cpu).
 // Self-degrading: `have_avx512()`/`expert_gemv`/`expert_mgemm` fall back to
