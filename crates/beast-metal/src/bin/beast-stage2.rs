@@ -186,7 +186,7 @@ fn main() -> std::process::ExitCode {
             eprintln!("beast-stage2: weights + KV exceed 90% working-set budget");
             return std::process::ExitCode::FAILURE;
         }
-        match Stage2Runner::new_from_loaded(ctx, &loaded, cfg) {
+        match Stage2Runner::new_from_loaded(ctx, loaded, cfg) {
             Ok(r) => r,
             Err(e) => return err(e),
         }

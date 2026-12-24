@@ -311,195 +311,6 @@ impl Stage2Weights {
         self.layers.iter().map(layer_bytes).sum::<usize>() + self.output.bytes.len()
     }
 
-    fn from_loaded(loaded: &LoadedStage2, cfg: &Stage2Config) -> Result<Self, MetalError> {
-        cfg.validate()?;
-        let need = |name: &str| -> Result<&crate::gguf_stage2::LoadedTensor, MetalError> {
-            loaded
-                .get(name)
-                .ok_or_else(|| MetalError::invalid(format!("from_loaded: missing {name}")))
-        };
-        let tensor = |name: &str, rows: usize, cols: usize| -> Result<Tensor, MetalError> {
-            let t = need(name)?;
-            let (r, c) = t
-                .matrix_shape()
-                .ok_or_else(|| MetalError::invalid(format!("{name}: not a matrix")))?;
-            if (r, c) != (rows, cols) {
-                return Err(MetalError::invalid(format!(
-                    "{name}: shape {r}x{c} != {rows}x{cols}"
-                )));
-            }
-            let wt = match t.ty {
-                0 => QuantType::F32,
-                8 => QuantType::Q8_0,
-                13 => QuantType::Q5_K,
-                14 => QuantType::Q6_K,
-                16 => QuantType::IQ2_XXS,
-                18 => QuantType::IQ3_XXS,
-                22 => QuantType::IQ2_S,
-                30 => QuantType::BF16,
-                other => {
-                    return Err(MetalError::invalid(format!(
-                        "{name}: GGUF type {other} ({}) is not executable by this crate",
-                        t.type_name().unwrap_or("?")
-                    )));
-                }
-            };
-            let bytes = t
-                .bytes
-                .clone()
-                .ok_or_else(|| MetalError::invalid(format!("{name}: not buffered")))?;
-            Ok(Tensor {
-                wt,
-                bytes,
-                n_rows: rows,
-                n_cols: cols,
-            })
-        };
-        let f32vec = |name: &str, len: usize| -> Result<Vec<f32>, MetalError> {
-            let v = loaded.f32(name)?;
-            if v.len() != len {
-                return Err(MetalError::invalid(format!(
-                    "{name}: len {} != {len}",
-                    v.len()
-                )));
-            }
-            Ok(v)
-        };
-
-        // 3-D expert tensor -> per-expert matrices. GGUF shape is
-        // [cols, rows, n_experts] (dim0-contiguous), so expert e occupies
-        // bytes [e*rows*row_bytes, (e+1)*rows*row_bytes).
-        let expert_mat =
-            |name: &str, rows: usize, cols: usize| -> Result<Vec<Tensor>, MetalError> {
-                let t = need(name)?;
-                if t.shape.len() != 3
-                    || t.shape[0] as usize != cols
-                    || t.shape[1] as usize != rows
-                    || t.shape[2] as usize != cfg.n_experts
-                {
-                    return Err(MetalError::invalid(format!(
-                        "{name}: expert shape {:?} != [cols={cols}, rows={rows}, experts={}]",
-                        t.shape, cfg.n_experts
-                    )));
-                }
-                let wt = match t.ty {
-                    13 => QuantType::Q5_K,
-                    14 => QuantType::Q6_K,
-                    16 => QuantType::IQ2_XXS,
-                    18 => QuantType::IQ3_XXS,
-                    22 => QuantType::IQ2_S,
-                    other => {
-                        return Err(MetalError::invalid(format!(
-                            "{name}: expert GGUF type {other} ({}) is not executable",
-                            t.type_name().unwrap_or("?")
-                        )));
-                    }
-                };
-                let bytes = t
-                    .bytes
-                    .clone()
-                    .ok_or_else(|| MetalError::invalid(format!("{name}: not buffered")))?;
-                let row_bytes = cols / wt.block_elems() * wt.block_bytes();
-                if bytes.len() != cfg.n_experts * rows * row_bytes {
-                    return Err(MetalError::bad_shape(
-                        "expert_mat: bytes",
-                        bytes.len(),
-                        cfg.n_experts * rows * row_bytes,
-                    ));
-                }
-                Ok((0..cfg.n_experts)
-                    .map(|e| Tensor {
-                        wt,
-                        bytes: bytes[e * rows * row_bytes..(e + 1) * rows * row_bytes].to_vec(),
-                        n_rows: rows,
-                        n_cols: cols,
-                    })
-                    .collect())
-            };
-
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for li in 0..cfg.n_layers {
-            let il = loaded.start_layer as usize + li;
-            let lw = |suffix: &str| format!("blk.{il}.{suffix}");
-            let gates = expert_mat(&lw("ffn_gate_exps.weight"), cfg.n_ff, cfg.n_embd)?;
-            let ups = expert_mat(&lw("ffn_up_exps.weight"), cfg.n_ff, cfg.n_embd)?;
-            let downs = expert_mat(&lw("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff)?;
-            let experts = gates
-                .into_iter()
-                .zip(ups)
-                .zip(downs)
-                .map(|((gate, up), down)| Expert { gate, up, down })
-                .collect();
-            layers.push(LayerWeights {
-                attn_norm: f32vec(&lw("attn_norm.weight"), cfg.n_embd)?,
-                q_a: tensor(&lw("attn_q_a.weight"), cfg.q_lora_rank, cfg.n_embd)?,
-                q_a_norm: f32vec(&lw("attn_q_a_norm.weight"), cfg.q_lora_rank)?,
-                q_b: tensor(
-                    &lw("attn_q_b.weight"),
-                    cfg.n_head * cfg.head_dim,
-                    cfg.q_lora_rank,
-                )?,
-                attn_kv: tensor(&lw("attn_kv.weight"), cfg.head_dim, cfg.n_embd)?,
-                kv_a_norm: f32vec(&lw("attn_kv_a_norm.weight"), cfg.head_dim)?,
-                sinks: f32vec(&lw("attn_sinks.weight"), cfg.n_head)?,
-                wo_a: tensor(
-                    &lw("attn_output_a.weight"),
-                    cfg.o_groups * cfg.o_lora_rank,
-                    (cfg.n_head / cfg.o_groups) * cfg.head_dim,
-                )?,
-                wo_b: tensor(
-                    &lw("attn_output_b.weight"),
-                    cfg.n_embd,
-                    cfg.o_groups * cfg.o_lora_rank,
-                )?,
-                ffn_norm: f32vec(&lw("ffn_norm.weight"), cfg.n_embd)?,
-                router: tensor(&lw("ffn_gate_inp.weight"), cfg.n_experts, cfg.n_embd)?,
-                router_bias: f32vec(&lw("exp_probs_b.bias"), cfg.n_experts)?,
-                gate_shexp: tensor(&lw("ffn_gate_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
-                up_shexp: tensor(&lw("ffn_up_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
-                down_shexp: tensor(&lw("ffn_down_shexp.weight"), cfg.n_embd, cfg.n_ff)?,
-                experts,
-                hc_attn_fn: tensor(
-                    &lw("hc_attn_fn.weight"),
-                    hc_mix_dim(cfg.hc),
-                    cfg.hc * cfg.n_embd,
-                )?,
-                hc_attn_scale: f32vec(&lw("hc_attn_scale.weight"), 3)?,
-                hc_attn_base: f32vec(&lw("hc_attn_base.weight"), hc_mix_dim(cfg.hc))?,
-                hc_ffn_fn: tensor(
-                    &lw("hc_ffn_fn.weight"),
-                    hc_mix_dim(cfg.hc),
-                    cfg.hc * cfg.n_embd,
-                )?,
-                hc_ffn_scale: f32vec(&lw("hc_ffn_scale.weight"), 3)?,
-                hc_ffn_base: f32vec(&lw("hc_ffn_base.weight"), hc_mix_dim(cfg.hc))?,
-                idx_qb: if cfg.hca && li == cfg.indexer_layer {
-                    Some(tensor(
-                        &lw("indexer.attn_q_b.weight"),
-                        cfg.indexer_n_head * cfg.indexer_head_dim,
-                        cfg.q_lora_rank,
-                    )?)
-                } else {
-                    None
-                },
-                idx_proj: if cfg.hca && li == cfg.indexer_layer {
-                    Some(tensor(
-                        &lw("indexer.proj.weight"),
-                        cfg.indexer_n_head,
-                        cfg.n_embd,
-                    )?)
-                } else {
-                    None
-                },
-            });
-        }
-        Ok(Self {
-            layers,
-            output_norm: f32vec("output_norm.weight", cfg.n_embd)?,
-            output: tensor("output.weight", cfg.vocab, cfg.n_embd)?,
-        })
-    }
-
     pub fn synthetic(cfg: &Stage2Config, seed: u64) -> Self {
         Self::synthetic_impl(cfg, seed, None)
     }
@@ -1247,6 +1058,7 @@ struct ResidentLayer {
     wo_b: ResidentWeight,
     ffn_norm: crate::ffi::Buffer,
     router: ResidentWeight,
+    router_bias: Vec<f32>,
     gate_shexp: ResidentWeight,
     up_shexp: ResidentWeight,
     down_shexp: ResidentWeight,
@@ -1275,7 +1087,8 @@ pub struct StepOutput {
 pub struct Stage2Runner {
     ctx: MetalContext,
     cfg: Stage2Config,
-    weights: Stage2Weights,
+    /// Total Stage-2 weight bytes (descriptors / synthetic model).
+    weight_bytes: usize,
     resident: Vec<ResidentLayer>,
     output_norm: crate::ffi::Buffer,
     output: ResidentWeight,
@@ -1302,7 +1115,7 @@ impl Stage2Runner {
             return Err(MetalError::invalid("runner: layer count != cfg.n_layers"));
         }
         let snap = ctx.memory_snapshot();
-        let weight_bytes = weights.weight_bytes() as u64;
+        let weight_bytes = weights.weight_bytes();
         eprintln!(
             "stage2: device={} weights={weight_bytes} bytes kv={} bytes phys_footprint={:?} metal_allocated={} recommended={}",
             ctx.device_name(),
@@ -1344,6 +1157,7 @@ impl Stage2Runner {
                         l.router.n_rows,
                         l.router.n_cols,
                     )?,
+                    router_bias: l.router_bias.clone(),
                     gate_shexp: upload(
                         l.gate_shexp.wt,
                         &l.gate_shexp.bytes,
@@ -1419,7 +1233,7 @@ impl Stage2Runner {
         Ok(Self {
             ctx,
             cfg,
-            weights,
+            weight_bytes,
             resident,
             output_norm: output_norm_buf,
             output: output_w,
@@ -1440,13 +1254,219 @@ impl Stage2Runner {
         Self::new(ctx, cfg, weights)
     }
 
+    /// Build the runner from a GGUF inventory (`LoadedStage2`, consumed
+    /// by value). Every weight is uploaded exactly once, directly from
+    /// its shard file into its final page-aligned `MTLBuffer`; 3-D
+    /// expert tensors become one shared buffer with per-expert
+    /// `byte_offset` views. No host `Vec` copy of the weights is ever
+    /// materialized, so the post-load `MemoryGuard` check below runs
+    /// with only the GPU buffers (plus kilobyte-scale norm vectors)
+    /// alive.
     pub fn new_from_loaded(
         ctx: MetalContext,
-        loaded: &LoadedStage2,
+        loaded: LoadedStage2,
         cfg: Stage2Config,
     ) -> Result<Self, MetalError> {
-        let weights = Stage2Weights::from_loaded(loaded, &cfg)?;
-        Self::new(ctx, cfg, weights)
+        cfg.validate()?;
+        let weight_bytes = loaded.buffered_bytes as usize;
+        let need = |name: &str| -> Result<&crate::gguf_stage2::LoadedTensor, MetalError> {
+            loaded
+                .get(name)
+                .ok_or_else(|| MetalError::invalid(format!("from_loaded: missing {name}")))
+        };
+        let wt_of = |ty: u32| -> Result<QuantType, MetalError> {
+            Ok(match ty {
+                0 => QuantType::F32,
+                8 => QuantType::Q8_0,
+                13 => QuantType::Q5_K,
+                14 => QuantType::Q6_K,
+                16 => QuantType::IQ2_XXS,
+                18 => QuantType::IQ3_XXS,
+                22 => QuantType::IQ2_S,
+                30 => QuantType::BF16,
+                other => {
+                    return Err(MetalError::invalid(format!(
+                        "GGUF type {other} is not executable by this crate"
+                    )));
+                }
+            })
+        };
+        let upload = |name: &str, rows: usize, cols: usize| -> Result<ResidentWeight, MetalError> {
+            let d = need(name)?;
+            let (r, c) = d
+                .matrix_shape()
+                .ok_or_else(|| MetalError::invalid(format!("{name}: not a matrix")))?;
+            if (r, c) != (rows, cols) {
+                return Err(MetalError::invalid(format!(
+                    "{name}: shape {r}x{c} != {rows}x{cols}"
+                )));
+            }
+            ResidentWeight::upload_file(
+                &ctx,
+                &d.path,
+                d.file_offset,
+                d.nbytes,
+                wt_of(d.ty)?,
+                rows,
+                cols,
+            )
+        };
+        let f32buf = |name: &str, len: usize| -> Result<crate::ffi::Buffer, MetalError> {
+            let v = loaded.f32(name)?;
+            if v.len() != len {
+                return Err(MetalError::invalid(format!(
+                    "{name}: len {} != {len}",
+                    v.len()
+                )));
+            }
+            ctx.make_buffer(&f32_bytes(&v))
+        };
+        let f32vec = |name: &str, len: usize| -> Result<Vec<f32>, MetalError> {
+            let v = loaded.f32(name)?;
+            if v.len() != len {
+                return Err(MetalError::invalid(format!(
+                    "{name}: len {} != {len}",
+                    v.len()
+                )));
+            }
+            Ok(v)
+        };
+        // 3-D expert tensor -> one buffer, n_experts offset views.
+        let expert_stack =
+            |name: &str, rows: usize, cols: usize| -> Result<Vec<ResidentWeight>, MetalError> {
+                let d = need(name)?;
+                if d.shape.len() != 3
+                    || d.shape[0] as usize != cols
+                    || d.shape[1] as usize != rows
+                    || d.shape[2] as usize != cfg.n_experts
+                {
+                    return Err(MetalError::invalid(format!(
+                        "{name}: expert shape {:?} != [cols={cols}, rows={rows}, experts={}]",
+                        d.shape, cfg.n_experts
+                    )));
+                }
+                ResidentWeight::upload_expert_stack(
+                    &ctx,
+                    &d.path,
+                    d.file_offset,
+                    d.nbytes,
+                    wt_of(d.ty)?,
+                    rows,
+                    cols,
+                    cfg.n_experts,
+                )
+            };
+        let mut resident: Vec<ResidentLayer> = Vec::with_capacity(cfg.n_layers);
+        for li in 0..cfg.n_layers {
+            let il = loaded.start_layer as usize + li;
+            let lw = |suffix: &str| format!("blk.{il}.{suffix}");
+            let gates = expert_stack(&lw("ffn_gate_exps.weight"), cfg.n_ff, cfg.n_embd)?;
+            let ups = expert_stack(&lw("ffn_up_exps.weight"), cfg.n_ff, cfg.n_embd)?;
+            let downs = expert_stack(&lw("ffn_down_exps.weight"), cfg.n_embd, cfg.n_ff)?;
+            resident.push(ResidentLayer {
+                attn_norm: f32buf(&lw("attn_norm.weight"), cfg.n_embd)?,
+                q_a: upload(&lw("attn_q_a.weight"), cfg.q_lora_rank, cfg.n_embd)?,
+                q_a_norm: f32buf(&lw("attn_q_a_norm.weight"), cfg.q_lora_rank)?,
+                q_b: upload(
+                    &lw("attn_q_b.weight"),
+                    cfg.n_head * cfg.head_dim,
+                    cfg.q_lora_rank,
+                )?,
+                attn_kv: upload(&lw("attn_kv.weight"), cfg.head_dim, cfg.n_embd)?,
+                kv_a_norm: f32buf(&lw("attn_kv_a_norm.weight"), cfg.head_dim)?,
+                sinks: f32buf(&lw("attn_sinks.weight"), cfg.n_head)?,
+                wo_a: upload(
+                    &lw("attn_output_a.weight"),
+                    cfg.o_groups * cfg.o_lora_rank,
+                    (cfg.n_head / cfg.o_groups) * cfg.head_dim,
+                )?,
+                wo_b: upload(
+                    &lw("attn_output_b.weight"),
+                    cfg.n_embd,
+                    cfg.o_groups * cfg.o_lora_rank,
+                )?,
+                ffn_norm: f32buf(&lw("ffn_norm.weight"), cfg.n_embd)?,
+                router: upload(&lw("ffn_gate_inp.weight"), cfg.n_experts, cfg.n_embd)?,
+                router_bias: f32vec(&lw("exp_probs_b.bias"), cfg.n_experts)?,
+                gate_shexp: upload(&lw("ffn_gate_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
+                up_shexp: upload(&lw("ffn_up_shexp.weight"), cfg.n_ff, cfg.n_embd)?,
+                down_shexp: upload(&lw("ffn_down_shexp.weight"), cfg.n_embd, cfg.n_ff)?,
+                experts: gates
+                    .into_iter()
+                    .zip(ups)
+                    .zip(downs)
+                    .map(|((g, u), d)| (g, u, d))
+                    .collect(),
+                hc_attn_fn: upload(
+                    &lw("hc_attn_fn.weight"),
+                    hc_mix_dim(cfg.hc),
+                    cfg.hc * cfg.n_embd,
+                )?,
+                hc_attn_scale: f32vec(&lw("hc_attn_scale.weight"), 3)?,
+                hc_attn_base: f32vec(&lw("hc_attn_base.weight"), hc_mix_dim(cfg.hc))?,
+                hc_ffn_fn: upload(
+                    &lw("hc_ffn_fn.weight"),
+                    hc_mix_dim(cfg.hc),
+                    cfg.hc * cfg.n_embd,
+                )?,
+                hc_ffn_scale: f32vec(&lw("hc_ffn_scale.weight"), 3)?,
+                hc_ffn_base: f32vec(&lw("hc_ffn_base.weight"), hc_mix_dim(cfg.hc))?,
+                idx_qb: if cfg.hca && li == cfg.indexer_layer {
+                    Some(upload(
+                        &lw("indexer.attn_q_b.weight"),
+                        cfg.indexer_n_head * cfg.indexer_head_dim,
+                        cfg.q_lora_rank,
+                    )?)
+                } else {
+                    None
+                },
+                idx_proj: if cfg.hca && li == cfg.indexer_layer {
+                    Some(upload(
+                        &lw("indexer.proj.weight"),
+                        cfg.indexer_n_head,
+                        cfg.n_embd,
+                    )?)
+                } else {
+                    None
+                },
+            });
+        }
+        let kv_caches = (0..cfg.n_layers)
+            .map(|_| ctx.make_buffer_len(cfg.max_seq * cfg.head_dim * 4))
+            .collect::<Result<Vec<_>, _>>()?;
+        let arena_capacity = if cfg.n_embd > 512 {
+            64 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+        let arena = Arena::new(&ctx, arena_capacity)?;
+        let output_norm_buf = f32buf("output_norm.weight", cfg.n_embd)?;
+        let output_w = upload("output.weight", cfg.vocab, cfg.n_embd)?;
+        // `loaded` (descriptors only) is dropped here; the guard below
+        // measures the single-copy steady state.
+        let snap = ctx.memory_snapshot();
+        eprintln!(
+            "stage2: device={} weights={weight_bytes} bytes kv={} bytes phys_footprint={:?} metal_allocated={} recommended={}",
+            ctx.device_name(),
+            cfg.n_layers * cfg.max_seq * cfg.head_dim * 4,
+            snap.phys_footprint,
+            snap.metal_allocated,
+            snap.recommended_max_working_set
+        );
+        ctx.check_phys_footprint_budget(snap.recommended_max_working_set.saturating_mul(9) / 10)?;
+        Ok(Self {
+            ctx,
+            cfg,
+            weight_bytes,
+            resident,
+            output_norm: output_norm_buf,
+            output: output_w,
+            kv_caches,
+            arena,
+            next_pos: 0,
+            pre_prev: None,
+            hca_comp: Vec::new(),
+        })
     }
 
     pub fn config(&self) -> &Stage2Config {
@@ -1454,7 +1474,7 @@ impl Stage2Runner {
     }
 
     pub fn weight_bytes(&self) -> usize {
-        self.weights.weight_bytes()
+        self.weight_bytes
     }
 
     pub fn kv_len(&self) -> usize {
@@ -1652,8 +1672,7 @@ impl Stage2Runner {
         self.write_f32(&arena_buf, inp.offset, &residual)?;
 
         let router_biases: Vec<Vec<f32>> = self
-            .weights
-            .layers
+            .resident
             .iter()
             .map(|l| l.router_bias.clone())
             .collect();

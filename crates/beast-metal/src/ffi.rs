@@ -123,6 +123,58 @@ pub fn buffer_write(buffer: &Buffer, src: &[u8], offset: usize) -> Result<(), Me
     Ok(())
 }
 
+/// Fill `nbytes` of `buffer`'s shared contents at offset 0 directly from
+/// `file` at absolute `file_offset`, in 1 MiB `pread` chunks. No host
+/// `Vec` staging: the file bytes land once, in the final `MTLBuffer`.
+/// The buffer's length must be >= `nbytes` (callers page-round it).
+#[cfg(target_os = "macos")]
+pub fn buffer_fill_from_file(
+    buffer: &Buffer,
+    file: &std::fs::File,
+    file_offset: u64,
+    nbytes: u64,
+) -> Result<(), MetalError> {
+    use std::os::unix::fs::FileExt;
+    if nbytes > buffer_length(buffer) as u64 {
+        return Err(MetalError::invalid(
+            "buffer_fill_from_file: nbytes > buffer length",
+        ));
+    }
+    // SAFETY: StorageModeShared buffers are CPU/GPU visible; the caller
+    // guarantees no GPU work is in flight on this buffer (dispatches are
+    // synchronous in this crate's safe layer).
+    let dst_base = buffer.contents().as_ptr().cast::<u8>();
+    let mut done = 0u64;
+    while done < nbytes {
+        let want = (nbytes - done).min(1 << 20);
+        // SAFETY: dst_base + done + want is within buffer_length (checked
+        // above); read_at never writes past `want` bytes.
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(dst_base.add(done as usize), want as usize) };
+        let mut got = 0usize;
+        while got < want as usize {
+            match file.read_at(&mut dst[got..], file_offset + done + got as u64) {
+                Ok(0) => {
+                    return Err(MetalError::invalid(format!(
+                        "buffer_fill_from_file: EOF at {} (wanted {nbytes} bytes)",
+                        file_offset + done + got as u64
+                    )));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return Err(MetalError::invalid(format!(
+                        "buffer_fill_from_file: read_at at {}: {e}",
+                        file_offset + done + got as u64
+                    )));
+                }
+            }
+        }
+        done += want;
+    }
+    Ok(())
+}
+
 /// Copy the buffer's shared contents at `offset` into `dst`.
 pub fn buffer_read(buffer: &Buffer, dst: &mut [u8], offset: usize) -> Result<(), MetalError> {
     if offset + dst.len() > buffer_length(buffer) {

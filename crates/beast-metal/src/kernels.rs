@@ -212,7 +212,7 @@ pub fn gemm(
                     BufferBinding::new(act.d, 2),
                     BufferBinding::new(y.clone(), 3),
                 ],
-                &[m as u32, n_rows as u32, n_cols as u32],
+                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
                 grid,
                 128,
             )?;
@@ -227,7 +227,7 @@ pub fn gemm(
                     BufferBinding::new(act.d, 2),
                     BufferBinding::new(y.clone(), 3),
                 ],
-                &[m as u32, n_rows as u32, n_cols as u32],
+                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
                 grid,
                 128,
             )?;
@@ -242,7 +242,7 @@ pub fn gemm(
                     BufferBinding::new(act.d, 2),
                     BufferBinding::new(y.clone(), 3),
                 ],
-                &[m as u32, n_rows as u32, n_cols as u32],
+                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
                 grid,
                 128,
             )?;
@@ -262,7 +262,7 @@ pub fn gemm(
                     BufferBinding::new(act.d, 2),
                     BufferBinding::new(y.clone(), 3),
                 ],
-                &[m as u32, n_rows as u32, n_cols as u32],
+                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
                 grid,
                 128,
             )?;
@@ -515,12 +515,21 @@ pub fn bf16_decode(bits: &[u16]) -> Vec<f32> {
 use crate::arena::Arena;
 
 /// A weight matrix uploaded once and reused across decode steps.
+///
+/// `buffer` is always the final, page-aligned `StorageModeShared`
+/// `MTLBuffer`. For members of a 3-D expert stack (`ffn_*_exps`), one
+/// buffer holds the whole stack and `byte_offset` selects expert `e`'s
+/// slice (`e * rows * row_bytes`); the quant kernels take that offset
+/// as a `u64` param and bind the buffer at offset 0, so no copy-slicing
+/// into per-expert buffers ever happens. Standalone tensors have
+/// `byte_offset == 0`.
 #[derive(Clone)]
 pub struct ResidentWeight {
     pub buffer: crate::ffi::Buffer,
     pub wt: QuantType,
     pub n_rows: usize,
     pub n_cols: usize,
+    pub byte_offset: u64,
 }
 
 impl ResidentWeight {
@@ -531,24 +540,102 @@ impl ResidentWeight {
         n_rows: usize,
         n_cols: usize,
     ) -> Result<Self, MetalError> {
-        let be = wt.block_elems();
-        if !n_cols.is_multiple_of(be) || n_rows == 0 || n_cols == 0 {
-            return Err(MetalError::invalid("ResidentWeight: bad geometry"));
-        }
-        let row_bytes = n_cols / be * wt.block_bytes();
-        if bytes.len() != n_rows * row_bytes {
-            return Err(MetalError::bad_shape(
-                "ResidentWeight: bytes",
-                bytes.len(),
-                n_rows * row_bytes,
-            ));
-        }
+        Self::validate_geometry(wt, n_rows, n_cols, bytes.len() as u64)?;
         Ok(Self {
             buffer: upload(ctx, bytes)?,
             wt,
             n_rows,
             n_cols,
+            byte_offset: 0,
         })
+    }
+
+    fn validate_geometry(
+        wt: QuantType,
+        n_rows: usize,
+        n_cols: usize,
+        nbytes: u64,
+    ) -> Result<usize, MetalError> {
+        let be = wt.block_elems();
+        if !n_cols.is_multiple_of(be) || n_rows == 0 || n_cols == 0 {
+            return Err(MetalError::invalid("ResidentWeight: bad geometry"));
+        }
+        let row_bytes = n_cols / be * wt.block_bytes();
+        if nbytes != n_rows as u64 * row_bytes as u64 {
+            return Err(MetalError::bad_shape(
+                "ResidentWeight: bytes",
+                nbytes as usize,
+                n_rows * row_bytes,
+            ));
+        }
+        Ok(row_bytes)
+    }
+
+    /// Allocate the final buffer once and fill it directly from a GGUF
+    /// shard file at `file_offset` (1 MiB `pread` chunks into the
+    /// buffer's `contents()`) — no host `Vec` staging copy.
+    pub fn upload_file(
+        ctx: &MetalContext,
+        path: &std::path::Path,
+        file_offset: u64,
+        nbytes: u64,
+        wt: QuantType,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<Self, MetalError> {
+        Self::validate_geometry(wt, n_rows, n_cols, nbytes)?;
+        let len = (nbytes as usize).div_ceil(4096) * 4096;
+        let buffer = ctx.make_buffer_len(len)?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| MetalError::invalid(format!("open {}: {e}", path.display())))?;
+        crate::ffi::buffer_fill_from_file(&buffer, &file, file_offset, nbytes)?;
+        Ok(Self {
+            buffer,
+            wt,
+            n_rows,
+            n_cols,
+            byte_offset: 0,
+        })
+    }
+
+    /// Upload one 3-D expert tensor (`[cols, rows, n_experts]`,
+    /// dim0-contiguous) into a **single** `MTLBuffer` and return one
+    /// `ResidentWeight` view per expert, all sharing that buffer and
+    /// distinguished only by `byte_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_expert_stack(
+        ctx: &MetalContext,
+        path: &std::path::Path,
+        file_offset: u64,
+        nbytes: u64,
+        wt: QuantType,
+        n_rows: usize,
+        n_cols: usize,
+        n_experts: usize,
+    ) -> Result<Vec<Self>, MetalError> {
+        let row_bytes = Self::validate_geometry(wt, n_rows, n_cols, nbytes / n_experts as u64)?;
+        let expert_bytes = n_rows * row_bytes;
+        if nbytes != n_experts as u64 * expert_bytes as u64 {
+            return Err(MetalError::bad_shape(
+                "upload_expert_stack: nbytes",
+                nbytes as usize,
+                n_experts * expert_bytes,
+            ));
+        }
+        let len = (nbytes as usize).div_ceil(4096) * 4096;
+        let buffer = ctx.make_buffer_len(len)?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| MetalError::invalid(format!("open {}: {e}", path.display())))?;
+        crate::ffi::buffer_fill_from_file(&buffer, &file, file_offset, nbytes)?;
+        Ok((0..n_experts)
+            .map(|e| Self {
+                buffer: buffer.clone(),
+                wt,
+                n_rows,
+                n_cols,
+                byte_offset: e as u64 * expert_bytes as u64,
+            })
+            .collect())
     }
 
     pub fn row_bytes(&self) -> usize {
@@ -581,9 +668,31 @@ pub fn gemm_resident(
     if m == 0 {
         return Err(MetalError::invalid("gemm_resident: m == 0"));
     }
+    if w.byte_offset != 0
+        && !matches!(
+            w.wt,
+            QuantType::Q8_0
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ3_XXS
+                | QuantType::IQ2_S
+        )
+    {
+        return Err(MetalError::invalid(
+            "gemm_resident: byte_offset only supported for quantized weights",
+        ));
+    }
     let (n_rows, n_cols) = (w.n_rows, w.n_cols);
     let grid = round_up(m * n_rows, 128);
     let params = &[m as u32, n_rows as u32, n_cols as u32];
+    let quant_params = &[
+        m as u32,
+        n_rows as u32,
+        n_cols as u32,
+        w.byte_offset as u32,
+        (w.byte_offset >> 32) as u32,
+    ];
     match w.wt {
         QuantType::F32 => {
             ctx.dispatch_sync(
@@ -687,7 +796,7 @@ pub fn gemm_resident(
                     BufferBinding::at(arena.buffer().clone(), d_s.offset, 2),
                     BufferBinding::at(y.clone(), y_off, 3),
                 ],
-                params,
+                quant_params,
                 grid,
                 128,
             )?;

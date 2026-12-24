@@ -472,11 +472,14 @@ kernel void gemm_q8_0(const device uchar *w [[buffer(0)]], const device uchar *a
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 32u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 34u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 34u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
@@ -496,17 +499,20 @@ kernel void gemm_q8_0(const device uchar *w [[buffer(0)]], const device uchar *a
 // Reconstructs the signed 6-bit values, then accumulates one integer sum per
 // 16-element scale group — algebraically identical to beast-native's
 // dot_q6_k (8-lane aux32 grouping), differing only in f32 rounding stage.
-// params: [m, n_rows, n_cols]
+// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_q6_k(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                       const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 210u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 210u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
@@ -544,17 +550,20 @@ kernel void gemm_q6_k(const device uchar *w [[buffer(0)]], const device uchar *a
 // Reconstructs 5-bit values, then accumulates one integer (value, act)
 // sum and one act sum per 32-element scale/min group — algebraically
 // identical to beast-native's dot_q5_k.
-// params: [m, n_rows, n_cols]
+// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_q5_k(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                       const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 176u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 176u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
@@ -615,17 +624,20 @@ kernel void gemm_q5_k(const device uchar *w [[buffer(0)]], const device uchar *a
 
 // IQ2_XXS weights: 66-byte blocks (fp16 d @0, qs u16[32] @2).
 // Activation Q8_K as in gemm_q6_k. Mirrors dot_iq2_xxs (quants.c:1017).
-// params: [m, n_rows, n_cols]
+// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq2_xxs(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                          const device uint *params [[buffer(4)]],
                          const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 66u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 66u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
@@ -660,17 +672,20 @@ kernel void gemm_iq2_xxs(const device uchar *w [[buffer(0)]], const device uchar
 
 // IQ2_S weights: 82-byte blocks (fp16 d @0, qs u8[64] @2, qh u8[8] @66,
 // scales u8[8] @74). Activation Q8_K. Mirrors dot_iq2_s (quants.c:1109).
-// params: [m, n_rows, n_cols]
+// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq2_s(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                        const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                        const device uint *params [[buffer(4)]],
                        const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 82u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 82u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
@@ -717,17 +732,20 @@ kernel void gemm_iq2_s(const device uchar *w [[buffer(0)]], const device uchar *
 
 // IQ3_XXS weights: 98-byte blocks (fp16 d @0, qs u8[96] @2; scales_and_signs
 // = qs+64). Activation Q8_K. Mirrors dot_iq3_xxs (quants.c:1161).
-// params: [m, n_rows, n_cols]
+// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq3_xxs(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                          const device uint *params [[buffer(4)]],
                          const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  // params[3..5): u64 byte offset of this matrix inside a shared
+  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
   const uint r = tid % n_rows;
-  const device uchar *wrow = w + uint(r) * n_blocks * 98u;
+  const device uchar *wrow = w + w_off + uint(r) * n_blocks * 98u;
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {

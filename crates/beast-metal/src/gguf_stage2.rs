@@ -5,17 +5,18 @@
 //! section (all scalar/array value types 0..=12), then tensor infos, then
 //! the data section aligned to `general.alignment` (default 32).
 //!
-//! `load_stage2` parses every shard header in a model directory but only
-//! *reads tensor data* for the requested layer range (`start_layer..end_layer`)
-//! plus `output_norm.weight` and `output.weight`. IQ*/Q2_K routed-expert
-//! tensors in that range are inventoried (metadata only) and never buffered
-//! — they total ~32 GiB for L33-39 and are not executable by this crate;
-//! `stage2::Stage2Weights::from_loaded` rejects them explicitly.
-//!
-//! Loaded bytes are staged into page-aligned `StorageModeShared` buffers
-//! by `upload_page_aligned` (buffer length rounded up to 4096, written
-//! with `buffer_write` at offset 0 — never `newBufferWithBytesNoCopy` on
-//! unaligned file offsets).
+//! `load_stage2` parses every shard header in a model directory and
+//! inventories the requested layer range (`start_layer..end_layer`) plus
+//! `output_norm.weight` and `output.weight` — tensor *data is never
+//! read* here. Each selected tensor becomes a `LoadedTensor` descriptor
+//! (shard path, absolute `file_offset`, shape, type, byte count) so the
+//! GPU path can fill the final page-aligned `StorageModeShared`
+//! `MTLBuffer` directly from the shard file exactly once (see
+//! `kernels::ResidentWeight::upload_file` / `upload_expert_stack` and
+//! `ffi::buffer_fill_from_file`). Keeping a second host `Vec` copy of
+//! the ~30 GiB Stage-2 weights doubled `phys_footprint` past the
+//! working-set budget. Small F32 vectors (norms, biases) are read on
+//! demand via `LoadedTensor::read_f32` and are kilobyte-scale.
 
 use crate::error::MetalError;
 use std::collections::BTreeMap;
@@ -24,7 +25,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
-const PAGE: usize = 4096;
 
 /// GGUF type index -> (block_bytes, block_elems, name). Only types present
 /// in the DeepSeek-V4.1 UD-IQ2_XXS census (beast-native quant/mod.rs) are
@@ -299,9 +299,10 @@ pub fn parse_shard_header(path: &Path) -> Result<ShardHeader, MetalError> {
     })
 }
 
-/// One selected Stage-2 tensor. `bytes` is `Some` for executable types
-/// (F32/BF16/Q8_0/Q5_K/Q6_K/IQ2_XXS/IQ3_XXS/IQ2_S); other types are
-/// inventoried with `bytes: None` and never buffered.
+/// One selected Stage-2 tensor: a descriptor only. Tensor data is read
+/// from `path` at absolute `file_offset` by the consumer (directly into
+/// an `MTLBuffer` for weights, or via `read_bytes`/`read_f32` for the
+/// kilobyte-scale F32 vectors).
 #[derive(Debug, Clone)]
 pub struct LoadedTensor {
     pub name: String,
@@ -309,13 +310,50 @@ pub struct LoadedTensor {
     pub ty: u32,
     pub nbytes: u64,
     pub shard: String,
-    pub bytes: Option<Vec<u8>>,
+    pub path: PathBuf,
+    pub file_offset: u64,
 }
 
 impl LoadedTensor {
     pub fn type_name(&self) -> Option<&'static str> {
         gguf_type_info(self.ty).map(|x| x.2)
     }
+    /// Read this tensor's bytes from its shard file (caller owns the
+    /// copy; use `ResidentWeight::upload_file` for GPU weights instead).
+    pub fn read_bytes(&self) -> Result<Vec<u8>, MetalError> {
+        let mut f = File::open(&self.path)
+            .map_err(|e| MetalError::invalid(format!("open {}: {e}", self.path.display())))?;
+        f.seek(SeekFrom::Start(self.file_offset))
+            .map_err(|e| MetalError::invalid(format!("seek {}: {e}", self.path.display())))?;
+        let mut buf = vec![0u8; self.nbytes as usize];
+        f.read_exact(&mut buf)
+            .map_err(|e| MetalError::invalid(format!("read tensor {}: {e}", self.name)))?;
+        Ok(buf)
+    }
+
+    /// Decode this tensor as F32 (norms / biases / sinks).
+    pub fn read_f32(&self) -> Result<Vec<f32>, MetalError> {
+        if self.ty != 0 {
+            return Err(MetalError::invalid(format!(
+                "tensor {} is not F32 (type {})",
+                self.name, self.ty
+            )));
+        }
+        let bytes = self.read_bytes()?;
+        if !bytes.len().is_multiple_of(4) {
+            return Err(MetalError::invalid(format!(
+                "tensor {}: bad byte length",
+                self.name
+            )));
+        }
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
+            .collect())
+    }
+
     /// GGUF dim0-contiguous matrix geometry: rows = product(shape[1..]),
     /// cols = shape[0]. `None` for 1-D tensors.
     pub fn matrix_shape(&self) -> Option<(usize, usize)> {
@@ -333,7 +371,8 @@ pub struct LoadedStage2 {
     pub start_layer: u32,
     pub end_layer: u32,
     pub tensors: Vec<LoadedTensor>,
-    /// Bytes of executable tensor data actually buffered.
+    /// Bytes of executable tensor data to be uploaded by the consumer
+    /// (pre-flight budget accounting; nothing is buffered here).
     pub buffered_bytes: u64,
     /// Bytes of non-executable tensors inventoried only.
     pub inventoried_only_bytes: u64,
@@ -344,30 +383,9 @@ impl LoadedStage2 {
         self.tensors.iter().find(|t| t.name == name)
     }
     pub fn f32(&self, name: &str) -> Result<Vec<f32>, MetalError> {
-        let t = self
-            .get(name)
-            .ok_or_else(|| MetalError::invalid(format!("missing tensor {name}")))?;
-        let bytes = t
-            .bytes
-            .as_ref()
-            .ok_or_else(|| MetalError::invalid(format!("tensor {name} was not buffered")))?;
-        if t.ty != 0 {
-            return Err(MetalError::invalid(format!(
-                "tensor {name} is not F32 (type {})",
-                t.ty
-            )));
-        }
-        if !bytes.len().is_multiple_of(4) {
-            return Err(MetalError::invalid(format!(
-                "tensor {name}: bad byte length"
-            )));
-        }
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
-            .collect())
+        self.get(name)
+            .ok_or_else(|| MetalError::invalid(format!("missing tensor {name}")))?
+            .read_f32()
     }
 }
 
@@ -407,9 +425,10 @@ fn shard_files(path: &Path) -> Result<Vec<PathBuf>, MetalError> {
     Ok(files)
 }
 
-/// Parse all shard headers under `path` (file or directory) and load only
-/// the Stage-2 tensor range. `max_buffered_bytes` gates executable data
-/// *before* any tensor bytes are read (fail cleanly, Jetsam-aware).
+/// Parse all shard headers under `path` (file or directory) and
+/// inventory the Stage-2 tensor range. `max_buffered_bytes` gates the
+/// executable byte total from metadata alone, before any tensor data
+/// is read (fail cleanly, Jetsam-aware).
 /// Defaults: `start_layer=33, end_layer=40` via `load_stage2_default`.
 #[allow(clippy::too_many_arguments)]
 pub fn load_stage2(
@@ -444,25 +463,14 @@ pub fn load_stage2(
             } else {
                 inventoried_only_bytes += info.nbytes;
             }
-            let bytes = if info.is_executable() {
-                let mut buf = vec![0u8; info.nbytes as usize];
-                let mut f = File::open(&file)
-                    .map_err(|e| MetalError::invalid(format!("open {file:?}: {e}")))?;
-                f.seek(SeekFrom::Start(header.data_offset + info.offset))
-                    .map_err(|e| MetalError::invalid(format!("seek {file:?}: {e}")))?;
-                f.read_exact(&mut buf)
-                    .map_err(|e| MetalError::invalid(format!("read tensor {}: {e}", info.name)))?;
-                Some(buf)
-            } else {
-                None
-            };
             tensors.push(LoadedTensor {
                 name: info.name.clone(),
                 shape: info.shape.clone(),
                 ty: info.ty,
                 nbytes: info.nbytes,
                 shard: shard_name.clone(),
-                bytes,
+                path: file.clone(),
+                file_offset: header.data_offset + info.offset,
             });
         }
     }
@@ -481,22 +489,6 @@ pub fn load_stage2_default(
     max_buffered_bytes: u64,
 ) -> Result<LoadedStage2, MetalError> {
     load_stage2(path, 33, 40, max_buffered_bytes)
-}
-
-/// Stage `bytes` into a page-aligned `StorageModeShared` `MTLBuffer`:
-/// length rounded up to a 4096-byte page, written at offset 0. Never uses
-/// `newBufferWithBytesNoCopy` on unaligned file offsets.
-#[cfg(target_os = "macos")]
-pub fn upload_page_aligned(
-    ctx: &crate::context::MetalContext,
-    bytes: &[u8],
-) -> Result<crate::ffi::Buffer, MetalError> {
-    let len = bytes.len().div_ceil(PAGE) * PAGE;
-    let buf = ctx.make_buffer_len(len)?;
-    if !bytes.is_empty() {
-        ctx.buffer_write(&buf, bytes, 0)?;
-    }
-    Ok(buf)
 }
 
 #[cfg(test)]
@@ -541,7 +533,7 @@ mod tests {
         );
         let norm = loaded.get("blk.33.attn_norm.weight").unwrap();
         assert_eq!(
-            norm.bytes.as_ref().unwrap(),
+            norm.read_bytes().unwrap().as_slice(),
             &[0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40]
         ); // 1.0, 2.0
         assert!(loaded.get("blk.32.attn_norm.weight").is_none());
@@ -601,8 +593,9 @@ mod tests {
     #[test]
     fn iq_expert_tensor_is_buffered() {
         // 3-D IQ2_S expert tensor [cols=256, rows=2, experts=2] (328 B):
-        // must be buffered (executable) with its shape preserved so
-        // Stage2Weights::from_loaded can slice per-expert matrices.
+        // must be inventoried (executable) with its shape preserved so
+        // ResidentWeight::upload_expert_stack can bind one buffer and
+        // index experts by byte offset.
         let dir = std::env::temp_dir().join(format!("beast-metal-gguf-iq-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("iq.gguf");
@@ -626,7 +619,7 @@ mod tests {
         let loaded = load_stage2(&path, 33, 40, 1 << 20).unwrap();
         let t = loaded.get("blk.33.ffn_gate_exps.weight").unwrap();
         assert_eq!(t.shape, vec![256, 2, 2]);
-        assert_eq!(t.bytes.as_ref().unwrap().len(), 328);
+        assert_eq!(t.read_bytes().unwrap().len(), 328);
         assert_eq!(loaded.buffered_bytes, 328);
         assert_eq!(loaded.inventoried_only_bytes, 0);
         let _ = std::fs::remove_dir_all(&dir);
