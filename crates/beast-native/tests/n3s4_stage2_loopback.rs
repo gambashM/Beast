@@ -391,3 +391,38 @@ fn fp16_wire_dtype_is_half_bytes() {
     let _ = Duration::from_secs(1);
     let _ = TcpStream::connect_timeout;
 }
+
+// N3-4 regression (live Windows <-> Mac failure): the Stage-2 prefill loop
+// must ship EVERY prompt token (pos 0,1,2,3 for a 4-token prompt) AND every
+// generated token (pos 4,5 for gen=2) to the server, in order. The mock
+// server enforces the position contract (pos == next_pos, or pos == 0 to
+// reset) and records every frame's position; a skipped/duplicate position
+// would either trip the server's assertion or show up in the recorded list.
+#[test]
+fn loopback_multi_token_prompt_plus_gen_positions_monotonic() {
+    let (addr, handle) = spawn_mock(false);
+    let mut client = Stage2Client::connect(&addr, 33).unwrap();
+    let hidden = sample_hidden();
+    let hc = sample_hc();
+    let hca = sample_hca();
+
+    // Prompt: 4 tokens (pos 0..3), each shipped with HCA state.
+    for pos in 0..4u32 {
+        let r = client
+            .step(&hidden, Some(&hc), Some(&hca), pos as usize)
+            .unwrap();
+        assert_eq!(r.selected_token, 42);
+        assert_eq!(r.position, pos);
+    }
+    // Decode: 2 generated tokens (pos 4, 5) — mirrors replay2_stage2's
+    // pending-response loop (the response to prompt token 3 feeds gen 0).
+    for pos in 4..6u32 {
+        let r = client
+            .step(&hidden, Some(&hc), Some(&hca), pos as usize)
+            .unwrap();
+        assert_eq!(r.selected_token, 42);
+        assert_eq!(r.position, pos);
+    }
+    drop(client);
+    assert_eq!(handle.join().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+}

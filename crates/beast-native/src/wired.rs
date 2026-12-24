@@ -708,6 +708,28 @@ impl SublayerBackend for WiredBackend {
         // happens here, at the START of the next step — during a step
         // n_tokens stays at the step's position so every layer's append
         // invariant holds).
+        // Streaming from scratch or restart (e.g. the N3-4 Stage-2 split,
+        // which has no dense prefill): create an EMPTY state
+        // (n_tokens = 0) so the first single-token step's append invariant
+        // (pos == n_tokens) holds. The dense-reset path below would wrongly
+        // seed n_tokens = tokens.len() = 1, making the streaming step's
+        // `pos == n_tokens` check fail on pos 0. The continuation check
+        // below then takes the streaming path (pos == n) and pushes the
+        // token. (A pos-0 restart with nt == 1 also lands here — the same
+        // empty-state semantics, not a dense reset.)
+        if self.streaming && tokens.len() == 1 && pos.len() == 1 && pos[0] == 0 {
+            self.state = Some(Dsv4State::with_dtype_window(
+                self.cfg.n_layer,
+                self.cfg.n_embd_head,
+                self.cfg.comp_row_dim(),
+                0,
+                self.kv_dtype,
+                self.cfg.n_rot,
+                1,
+                self.cfg.n_swa,
+            ));
+            self.history.clear();
+        }
         if self.streaming {
             if let Some(st) = self.state.as_ref() {
                 let n = st.n_tokens();
@@ -1436,6 +1458,33 @@ mod tests {
         // of the tokens)
         SublayerBackend::begin_forward(&mut b, &[1, 2, 3, 4, 5], &[0, 1, 2, 3, 4]).unwrap();
         assert_eq!(b.state.as_ref().unwrap().n_tokens(), 5);
+    }
+
+    // N3-4 regression: streaming from scratch (no dense prefill — the
+    // Stage-2 split path) must initialize an EMPTY state (n_tokens = 0),
+    // not the dense-reset seeding (n_tokens = tokens.len() = 1), which
+    // broke the streaming append invariant on pos 0 ("step pos 0 !=
+    // state.n_tokens 1"). Positions advance monotonically 0,1,2,3,4 with
+    // commit_step firing at the start of each subsequent call.
+    #[test]
+    fn streaming_from_scratch_advances_monotonically() {
+        let mut b = mock_backend();
+        b.set_streaming(true);
+        for pos in 0..5usize {
+            SublayerBackend::begin_forward(&mut b, &[10 + pos as u32], &[pos as i64]).unwrap();
+            // During a step n_tokens stays at the step's position; the
+            // commit lands at the START of the next call.
+            assert_eq!(
+                b.state.as_ref().unwrap().n_tokens(),
+                pos,
+                "n_tokens after begin_forward(pos={pos})"
+            );
+            assert_eq!(b.history.len(), pos + 1, "history after pos={pos}");
+        }
+        // Restart at pos 0 (new sequence): fresh empty state, no error.
+        SublayerBackend::begin_forward(&mut b, &[42], &[0]).unwrap();
+        assert_eq!(b.state.as_ref().unwrap().n_tokens(), 0);
+        assert_eq!(b.history, vec![42]);
     }
 
     #[test]
