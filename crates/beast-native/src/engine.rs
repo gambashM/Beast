@@ -46,7 +46,7 @@ use crate::hc;
 use crate::loader::{Deepseek41Hparams, LoadError, Model, TensorInfo};
 use crate::moe::{self, MoeConfig};
 use crate::ops::rmsnorm::{mul_weight_row, rms_norm_row};
-use crate::quant::{dequantize_row, matmul, MatmulError, QuantError, QuantType};
+use crate::quant::{dense_matmul, dequantize_row, MatmulError, QuantError, QuantType};
 use crate::tokenizer::Tokenizer;
 
 /// Engine-level errors (weight access, orchestration shapes, unwired agents).
@@ -89,6 +89,19 @@ pub struct Engine {
     /// `quant::matmul` path for every dense matmul (the parity baseline).
     /// Attach with `Engine::attach_gpu_dense` (or `BEAST_NATIVE_NO_GPU_DENSE`).
     pub gpu: Option<crate::gpu::GpuDense>,
+    /// N3-2 Step 3: routed-expert slab (32 GiB default; attach with
+    /// `Engine::attach_slab`). `None` = engram Direct I/O batch path
+    /// (`read_experts_batch`, the `BEAST_NATIVE_NO_SLAB=1` control).
+    pub slab: Option<SlabState>,
+}
+
+/// N3-2 Step 3 slab state owned by `Engine`: the single-owner `Slab`, the
+/// per-shard Direct I/O handles its `DirectIoReader` borrows, and the model
+/// dir. Single-owner `&mut self` throughout (see `slab.rs` threading note).
+pub struct SlabState {
+    pub slab: crate::slab::Slab,
+    pub handles: std::collections::BTreeMap<String, beast_ffi::DirectIoFile>,
+    pub dir: PathBuf,
 }
 
 /// Lazy weight access for the forward, so the orchestration is testable with
@@ -152,6 +165,21 @@ pub trait WeightSource {
         }
         Ok(())
     }
+
+    /// N3-2 Step 3: the routed-expert slab, when attached (Engine only;
+    /// mocks default to `None` -> legacy `read_experts_batch` path).
+    fn slab_state(&mut self) -> Option<&mut SlabState> {
+        None
+    }
+
+    /// (shard, offset, nbytes) of a named tensor — slab key material
+    /// (offset = tensor.offset + expert * (nbytes / n_experts)).
+    fn tensor_meta(&self, name: &str) -> Result<(String, u64, u64), EngineError> {
+        let _ = name;
+        Err(EngineError::Shape(
+            "tensor_meta: not implemented for this WeightSource".into(),
+        ))
+    }
 }
 
 impl Engine {
@@ -163,6 +191,7 @@ impl Engine {
             model,
             model_dir: model_dir.to_path_buf(),
             gpu: None,
+            slab: None,
         })
     }
 
@@ -187,6 +216,56 @@ impl Engine {
         let report = g.report.clone();
         self.gpu = Some(g);
         Ok(report)
+    }
+
+    /// N3-2 Step 3: attach the routed-expert slab. `capacity_gb`: CLI
+    /// `--slab-gb` (takes precedence), else `BEAST_NATIVE_SLAB_GB`, else the
+    /// 32 GiB default. `BEAST_NATIVE_NO_SLAB=1` or capacity 0 disables it
+    /// (experts fetch through `read_experts_batch` — the "before" control).
+    /// Returns true when a slab was attached.
+    pub fn attach_slab(&mut self, capacity_gb: Option<usize>) -> std::io::Result<bool> {
+        if std::env::var_os("BEAST_NATIVE_NO_SLAB").is_some() {
+            self.slab = None;
+            eprintln!("slab: OFF (BEAST_NATIVE_NO_SLAB) — Direct I/O batch expert path");
+            return Ok(false);
+        }
+        let gb = capacity_gb
+            .or_else(|| {
+                std::env::var("BEAST_NATIVE_SLAB_GB")
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+            })
+            .unwrap_or(32);
+        if gb == 0 {
+            self.slab = None;
+            eprintln!("slab: OFF (--slab-gb 0)");
+            return Ok(false);
+        }
+        let capacity_bytes = gb
+            .checked_mul(1 << 30)
+            .ok_or_else(|| std::io::Error::other("slab: --slab-gb overflow"))?;
+        let cfg = crate::slab::SlabConfig {
+            capacity_bytes,
+            ..crate::slab::SlabConfig::default()
+        };
+        let slab =
+            crate::slab::Slab::new(cfg).map_err(|e| std::io::Error::other(format!("slab: {e}")))?;
+        eprintln!(
+            "slab: {gb} GiB capacity, QD {}, block {} MiB",
+            slab.config().qd,
+            slab.config().block_bytes >> 20
+        );
+        self.slab = Some(SlabState {
+            slab,
+            handles: std::collections::BTreeMap::new(),
+            dir: self.model_dir.clone(),
+        });
+        Ok(true)
+    }
+
+    /// Slab telemetry snapshot, when attached (parity bin end-of-run dump).
+    pub fn slab_stats(&self) -> Option<crate::slab::SlabStats> {
+        self.slab.as_ref().map(|s| s.slab.stats())
     }
 
     /// Look up a tensor by its GGUF name (e.g. "blk.0.attn_q_a.weight").
@@ -244,7 +323,9 @@ impl Engine {
             )));
         }
         let bytes = self.model.read_tensor_vec(&info)?;
-        matmul(qt, &bytes, n_rows, n_cols, x, y)?;
+        crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+            dense_matmul(qt, &bytes, n_rows, n_cols, x, y)
+        })?;
         Ok(())
     }
 
@@ -274,6 +355,13 @@ impl Engine {
 }
 
 impl WeightSource for Engine {
+    fn slab_state(&mut self) -> Option<&mut SlabState> {
+        self.slab.as_mut()
+    }
+    fn tensor_meta(&self, name: &str) -> Result<(String, u64, u64), EngineError> {
+        let info = self.tensor(name)?;
+        Ok((info.shard.clone(), info.offset, info.nbytes))
+    }
     fn hparams(&self) -> &Deepseek41Hparams {
         &self.model.hparams
     }
@@ -614,6 +702,138 @@ fn moe_cfg(hp: &Deepseek41Hparams, il: usize) -> Result<MoeConfig, EngineError> 
     })
 }
 
+/// N3-2 E2E: routed-expert compute for one layer — expert-major (route
+/// already done by caller), returns per-(token, slot) outputs. Slab path
+/// (when `WeightSource::slab_state` is Some): keys
+/// `(shard, tensor.offset + expert * (nbytes / n_experts), nbytes / n_experts)`
+/// for gate/up/down, one-chunk-ahead prefetch (`queue_prefetch` +
+/// `drain_prefetch` before the next chunk's `fetch_batch_with`), kernels run
+/// INSIDE the `fetch_batch_with` callback while the slab borrow lives.
+/// Fallback (no slab / `BEAST_NATIVE_NO_SLAB`): the legacy
+/// `read_experts_batch` loop — identical bytes, identical `slot_output` (now
+/// kernel-dispatched via `moe::expert_ffn`'s `moe_gemv`, bit-exact).
+/// Aggregation stays with the caller (slot order is load-bearing).
+#[allow(clippy::too_many_arguments)]
+fn routed_expert_slots(
+    w: &mut dyn WeightSource,
+    il: usize,
+    cfg: &MoeConfig,
+    input: &[f32],
+    sels: &[crate::ops::moe::MoeSelection],
+    gate_qt: QuantType,
+    up_qt: QuantType,
+    down_qt: QuantType,
+) -> Result<Vec<Vec<Vec<f32>>>, EngineError> {
+    let n_embd = input.len() / sels.len().max(1);
+    let nt = sels.len();
+    let mut slots: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); cfg.n_expert_used]; nt];
+    let groups = moe::group_by_expert(sels);
+    if groups.is_empty() {
+        return Ok(slots);
+    }
+    let pairs: Vec<(usize, &Vec<(usize, usize)>)> =
+        groups.iter().map(|&(e, ref l)| (e, l)).collect();
+    const EXPERT_BATCH_CHUNK: usize = 16;
+    let gate_name = lw(il, "ffn_gate_exps.weight");
+    let up_name = lw(il, "ffn_up_exps.weight");
+    let down_name = lw(il, "ffn_down_exps.weight");
+
+    if w.slab_state().is_none() {
+        // Legacy Direct I/O batch path (BEAST_NATIVE_NO_SLAB control).
+        for chunk in pairs.chunks(EXPERT_BATCH_CHUNK) {
+            let experts: Vec<usize> = chunk.iter().map(|&(e, _)| e).collect();
+            let mut g: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
+            let mut u: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
+            let mut d: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
+            w.read_experts_batch(&gate_name, &experts, cfg.n_experts, &mut g)?;
+            w.read_experts_batch(&up_name, &experts, cfg.n_experts, &mut u)?;
+            w.read_experts_batch(&down_name, &experts, cfg.n_experts, &mut d)?;
+            for (ci, &(_expert, list)) in chunk.iter().enumerate() {
+                for &(t, slot) in list {
+                    slots[t][slot] = moe::slot_output(
+                        gate_qt,
+                        &g[ci],
+                        up_qt,
+                        &u[ci],
+                        down_qt,
+                        &d[ci],
+                        &input[t * n_embd..(t + 1) * n_embd],
+                        cfg.swiglu_clamp_exp,
+                        sels[t].weights[slot],
+                    )?;
+                }
+            }
+        }
+        return Ok(slots);
+    }
+
+    // Slab path: tensor meta first (state borrow must not be held across it).
+    let meta = |name: &str| -> Result<(String, u64, u64), EngineError> {
+        let (shard, offset, nbytes) = w.tensor_meta(name)?;
+        if nbytes % cfg.n_experts as u64 != 0 {
+            return Err(EngineError::Shape(format!(
+                "{name}: nbytes {nbytes} not divisible by n_experts {}",
+                cfg.n_experts
+            )));
+        }
+        Ok((shard, offset, nbytes / cfg.n_experts as u64))
+    };
+    let (g_meta, u_meta, d_meta) = (meta(&gate_name)?, meta(&up_name)?, meta(&down_name)?);
+    let make_keys = |chunk: &[(usize, &Vec<(usize, usize)>)]| -> Vec<crate::slab::SlabKey> {
+        let mut keys = Vec::with_capacity(chunk.len() * 3);
+        for &(e, _) in chunk {
+            for (shard, offset, len) in [&g_meta, &u_meta, &d_meta] {
+                keys.push(crate::slab::SlabKey::new(
+                    shard.clone(),
+                    *offset + e as u64 * *len,
+                    *len,
+                ));
+            }
+        }
+        keys
+    };
+    let state = w
+        .slab_state()
+        .ok_or_else(|| EngineError::Shape("slab state vanished".into()))?;
+    let crate::engine::SlabState { slab, handles, dir } = &mut *state;
+    let mut reader = crate::slab::DirectIoReader::new(dir.clone(), &mut *handles, slab.config().qd);
+    for (ci, chunk) in pairs.chunks(EXPERT_BATCH_CHUNK).enumerate() {
+        // One chunk ahead: queue + drain the NEXT chunk's keys before this
+        // chunk's fetch (Slab prefetch is blocking; this exercises the
+        // queue/drain accounting and makes the next fetch all-hit).
+        if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
+            slab.queue_prefetch(&make_keys(next));
+            slab.drain_prefetch(&mut reader, 1024)
+                .map_err(|e| EngineError::Shape(format!("slab drain_prefetch: {e}")))?;
+        }
+        let keys = make_keys(chunk);
+        let chunk_ref = chunk;
+        let r: Result<(), EngineError> = slab
+            .fetch_batch_with(&keys, &mut reader, |_keys, slabs| {
+                for (k, &(_expert, list)) in chunk_ref.iter().enumerate() {
+                    let (gate, up, down) = (&slabs[k * 3], &slabs[k * 3 + 1], &slabs[k * 3 + 2]);
+                    for &(t, slot) in list {
+                        slots[t][slot] = moe::slot_output(
+                            gate_qt,
+                            gate,
+                            up_qt,
+                            up,
+                            down_qt,
+                            down,
+                            &input[t * n_embd..(t + 1) * n_embd],
+                            cfg.swiglu_clamp_exp,
+                            sels[t].weights[slot],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| EngineError::Shape(format!("slab fetch_batch_with: {e}")))?;
+        r?;
+    }
+    Ok(slots)
+}
+
 /// The layer FFN (deepseek41.cpp:1190-1221): routed MoE + shared expert,
 /// `y = moe_out + ffn_shexp` (:1220), EXPERT-MAJOR streaming (D5): route all
 /// tokens, group slots by expert (ascending), compute each touched expert's
@@ -739,7 +959,6 @@ fn layer_ffn(
             )?);
         }
     }
-    let groups = moe::group_by_expert(&sels);
     if tr.enabled() {
         // diagnostics: per-token selected expert ids then weights (f32), so an
         // offline recompute can resolve selection ambiguity exactly
@@ -770,48 +989,12 @@ fn layer_ffn(
     // chunk order is deterministic (group_by_expert yields unique experts
     // ascending). Aggregation below is untouched (slot order is
     // load-bearing; moe::aggregate_slots keeps it).
-    const EXPERT_BATCH_CHUNK: usize = 16; // <= 16 slabs/tensor-call in flight (~3.6 MiB max slab -> ~58 MiB)
-    let mut slots: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); cfg.n_expert_used]; nt];
-    let pairs: Vec<(usize, &Vec<(usize, usize)>)> =
-        groups.iter().map(|&(e, ref l)| (e, l)).collect();
-    let gate_name = lw(il, "ffn_gate_exps.weight");
-    let up_name = lw(il, "ffn_up_exps.weight");
-    let down_name = lw(il, "ffn_down_exps.weight");
-    // CPU routed-expert section (timed under BEAST_NATIVE_GPU_STATS: this is
-    // the N3 AVX-512 target remaining after the dense stack moves to GPU).
-    crate::gpu::time_phase(
-        crate::gpu::PHASE_FFN_ROUTED,
-        || -> Result<(), EngineError> {
-            for chunk in pairs.chunks(EXPERT_BATCH_CHUNK) {
-                let experts: Vec<usize> = chunk.iter().map(|&(e, _)| e).collect();
-                let mut g: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                let mut u: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                let mut d: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                // SPARSE: batch-read only these experts' contiguous slabs —
-                // byte-identical to expert_matrix's slice of the whole tensor.
-                w.read_experts_batch(&gate_name, &experts, cfg.n_experts, &mut g)?;
-                w.read_experts_batch(&up_name, &experts, cfg.n_experts, &mut u)?;
-                w.read_experts_batch(&down_name, &experts, cfg.n_experts, &mut d)?;
-                for (ci, &(_expert, list)) in chunk.iter().enumerate() {
-                    // slab bytes are g[ci]/u[ci]/d[ci]; _expert is for debuggability
-                    for &(t, slot) in list {
-                        slots[t][slot] = moe::slot_output(
-                            gate_qt,
-                            &g[ci],
-                            up_qt,
-                            &u[ci],
-                            down_qt,
-                            &d[ci],
-                            &xs[t * n_embd..(t + 1) * n_embd],
-                            cfg.swiglu_clamp_exp,
-                            sels[t].weights[slot],
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        },
-    )?;
+    // CPU routed-expert section (timed under BEAST_NATIVE_GPU_STATS).
+    // N3-2 E2E: slab fetch_batch_with (kernels inside callback) when attached,
+    // else legacy Direct I/O batch; both via routed_expert_slots.
+    let slots = crate::gpu::time_phase(crate::gpu::PHASE_FFN_ROUTED, || {
+        routed_expert_slots(w, il, &cfg, xs, &sels, gate_qt, up_qt, down_qt)
+    })?;
 
     // aggregate in SLOT order + shared expert + y = moe + shexp (:1220)
     let mut out = vec![0.0f32; n_embd * nt];
@@ -827,16 +1010,18 @@ fn layer_ffn(
                 cfg.swiglu_clamp_shexp,
             )?
         } else {
-            moe::shared_expert_ffn(
-                gsh_qt,
-                &gate_shexp,
-                ush_qt,
-                &up_shexp,
-                dsh_qt,
-                &down_shexp,
-                &xs[t * n_embd..(t + 1) * n_embd],
-                cfg.swiglu_clamp_shexp,
-            )?
+            crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+                moe::shared_expert_ffn(
+                    gsh_qt,
+                    &gate_shexp,
+                    ush_qt,
+                    &up_shexp,
+                    dsh_qt,
+                    &down_shexp,
+                    &xs[t * n_embd..(t + 1) * n_embd],
+                    cfg.swiglu_clamp_shexp,
+                )
+            })?
         };
         let dst = &mut out[t * n_embd..(t + 1) * n_embd];
         for ((o, m), s) in dst.iter_mut().zip(moe_out.iter()).zip(shexp.iter()) {
@@ -1166,45 +1351,11 @@ fn layer_body_fused(
         })
     })?;
 
-    // routed experts (host — IDENTICAL to `layer_ffn`'s expert-major section)
-    let groups = moe::group_by_expert(&sels);
-    const EXPERT_BATCH_CHUNK: usize = 16; // <= 16 slabs/tensor-call in flight
-    let mut slots: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); cfg_moe.n_expert_used]; nt];
-    let pairs: Vec<(usize, &Vec<(usize, usize)>)> =
-        groups.iter().map(|&(e, ref l)| (e, l)).collect();
-    let gate_name = lw(il, "ffn_gate_exps.weight");
-    let up_name = lw(il, "ffn_up_exps.weight");
-    let down_name = lw(il, "ffn_down_exps.weight");
-    crate::gpu::time_phase(
-        crate::gpu::PHASE_FFN_ROUTED,
-        || -> Result<(), EngineError> {
-            for chunk in pairs.chunks(EXPERT_BATCH_CHUNK) {
-                let experts: Vec<usize> = chunk.iter().map(|&(e, _)| e).collect();
-                let mut g: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                let mut u: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                let mut d: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
-                w.read_experts_batch(&gate_name, &experts, cfg_moe.n_experts, &mut g)?;
-                w.read_experts_batch(&up_name, &experts, cfg_moe.n_experts, &mut u)?;
-                w.read_experts_batch(&down_name, &experts, cfg_moe.n_experts, &mut d)?;
-                for (ci, &(_expert, list)) in chunk.iter().enumerate() {
-                    for &(t, slot) in list {
-                        slots[t][slot] = moe::slot_output(
-                            gate_qt,
-                            &g[ci],
-                            up_qt,
-                            &u[ci],
-                            down_qt,
-                            &d[ci],
-                            &cur2[t * n_embd..(t + 1) * n_embd],
-                            cfg_moe.swiglu_clamp_exp,
-                            sels[t].weights[slot],
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        },
-    )?;
+    // routed experts (host — IDENTICAL to `layer_ffn`'s expert-major section;
+    // N3-2 E2E: same slab/kernel helper, C2 GPU down runs under this time).
+    let slots = crate::gpu::time_phase(crate::gpu::PHASE_FFN_ROUTED, || {
+        routed_expert_slots(w, il, &cfg_moe, &cur2, &sels, gate_qt, up_qt, down_qt)
+    })?;
 
     // fetch C2 (the down GEMV completed under the expert time)
     let mut shexp_out = vec![0.0f32; n_embd];
@@ -1705,7 +1856,9 @@ fn run_forward_at_inner(
                 )));
             }
             let mut logits = vec![0.0f32; hp.n_vocab];
-            matmul(out_qt, &out_bytes, hp.n_vocab, n_embd, &last, &mut logits)?;
+            crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+                dense_matmul(out_qt, &out_bytes, hp.n_vocab, n_embd, &last, &mut logits)
+            })?;
             Ok(logits)
         },
     )?;
@@ -2645,6 +2798,7 @@ mod tests {
             model: Model::for_test(dir.clone(), table, mock_hp(vec![])),
             model_dir: dir.clone(),
             gpu: None,
+            slab: None,
         };
         (engine, dir, shard_path)
     }

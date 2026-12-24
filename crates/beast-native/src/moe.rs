@@ -93,7 +93,27 @@
 
 use crate::ops::act::swiglu_clamp_rows;
 use crate::ops::moe::{moe_select, sqrt_softplus_inplace, MoeSelection};
-use crate::quant::{matmul, MatmulError, QuantType};
+use crate::quant::{dense_matmul, expert_matmul_q8k, matmul, MatmulError, QuantType};
+
+/// N3-2 E2E per-projection dispatch (bit-exact vs `matmul` for every format):
+/// routed-expert 6 formats -> Q8_K VNNI/VBMI `expert_matmul_q8k` (env
+/// `BEAST_NATIVE_NO_Q8K_KERNEL` + double CPUID/Rust gate inside, scalar
+/// fallback on any failure); Q5_K/Q8_0 (shared expert) -> Step-2
+/// `dense_matmul`; F32/BF16 -> `matmul`. Routing/selection math untouched.
+fn moe_gemv(
+    qt: QuantType,
+    w: &[u8],
+    n_out: usize,
+    n_in: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), MatmulError> {
+    if beast_ffi::KernelFmt::from_quant_index(qt as i32).is_some() {
+        expert_matmul_q8k(qt, w, n_out, n_in, x, y)
+    } else {
+        dense_matmul(qt, w, n_out, n_in, x, y)
+    }
+}
 
 /// MoE-layer compute errors.
 #[derive(Debug, thiserror::Error)]
@@ -391,15 +411,15 @@ pub fn expert_ffn(
     // path; deepseek41 passes neither gate_up_exps nor biases)
     let mut gate_out = vec![0.0f32; n_ff];
     let mut up_out = vec![0.0f32; n_ff];
-    matmul(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
-    matmul(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
+    moe_gemv(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
+    moe_gemv(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
     // swiglu_clamp(gate, up, limit) (llama-graph.cpp:2689-2704, DEEPSEEK41
     // branch :2692-2693); exact op form in ops::act::swiglu_clamp
     let mut act = vec![0.0f32; n_ff];
     swiglu_clamp_rows(&gate_out, &up_out, clamp_limit, &mut act);
     // down projection (llama-graph.cpp:2781)
     let mut out = vec![0.0f32; n_embd];
-    matmul(down_wt, down_w, n_embd, n_ff, &act, &mut out)?;
+    moe_gemv(down_wt, down_w, n_embd, n_ff, &act, &mut out)?;
     Ok(out)
 }
 

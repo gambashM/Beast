@@ -319,6 +319,234 @@ static int slot_complete(beast_io_file *f, struct beast_io_slot *s) {
     return 0;
 }
 
+/* ===========================================================================
+ * N3-2 Step 3: direct (zero-copy) batch. Unlike beast_io_read_batch there is
+ * no staging arena: ReadFile writes straight into the caller's 4 KiB-aligned
+ * dst. Geometry is fully validated up front (offset/length/dst aligned,
+ * length within the 4 GiB ReadFile limit, offset inside the file), then a
+ * rolling QD window primes `qd` slots and reaps/copies-nothing/resubmits
+ * exactly like the staged path — except slot_complete only waits out the
+ * overlapped read. The zero-byte-completion anomaly seen in the staged
+ * path (beast_io.c:269-274) is retried the same way (bounded).
+ * ========================================================================= */
+
+struct beast_io_dslot {
+    OVERLAPPED ov;      /* zeroed before each submission */
+    uint8_t *dst;       /* caller buffer (4 KiB-aligned, caller-owned) */
+    uint64_t off;       /* aligned file offset of the job */
+    uint64_t len;       /* aligned length to read (EOF-clamped) */
+    uint64_t done;      /* bytes completed so far */
+    uint32_t job_idx;
+    HANDLE ev;          /* auto-reset event signaling completion */
+    int need_reap;      /* a ReadFile was submitted and not yet reaped */
+    int active;
+};
+
+static int dslot_submit(beast_io_file *f, struct beast_io_dslot *s) {
+    uint64_t rem = s->len - s->done;
+    uint64_t roff = s->off + s->done;
+    if (rem > BEAST_IO_MAX) {
+        snprintf(f->err, sizeof(f->err),
+                 "direct job %u: aligned length exceeds 4 GiB ReadFile limit", s->job_idx);
+        return -1;
+    }
+    memset(&s->ov, 0, sizeof(s->ov));
+    s->ov.hEvent = s->ev;
+    s->ov.Offset = (DWORD)(roff & 0xFFFFFFFFu);
+    s->ov.OffsetHigh = (DWORD)(roff >> 32);
+    if (!ReadFile(f->h, s->dst + s->done, (DWORD)rem, NULL, &s->ov)) {
+        if (GetLastError() != ERROR_IO_PENDING) {
+            snprintf(f->err, sizeof(f->err), "direct ReadFile job %u: error %lu",
+                     s->job_idx, (unsigned long)GetLastError());
+            s->need_reap = 0;
+            return -1;
+        }
+    }
+    s->need_reap = 1;
+    return 0;
+}
+
+/* Assign job `job_idx` to slot `s`. Returns 0 on success (s->active set,
+ * first ReadFile submitted) or 0 for a zero-length no-op (active cleared),
+ * -1 on error (recorded in f->err). */
+static int dslot_assign(beast_io_file *f, struct beast_io_dslot *s,
+                        const beast_io_job *job, uint32_t job_idx) {
+    s->done = 0;
+    s->need_reap = 0;
+    s->dst = job->dst;
+    s->job_idx = job_idx;
+    if (job->length == 0) {
+        s->active = 0;
+        return 0;
+    }
+    /* EOF clamp: largest 4 KiB multiple that fits from off; the caller's
+     * needed bytes must fit inside it (the slab only needs head+tensor,
+     * which is <= the requested aligned superset length). */
+    uint64_t len = job->length;
+    if (job->offset + len > f->file_size) {
+        len = (f->file_size - job->offset) & ~BEAST_IO_ALIGN_MASK;
+    }
+    s->off = job->offset;
+    s->len = len;
+    s->active = 1;
+    return dslot_submit(f, s);
+}
+
+/* Reap slot `s`'s in-flight submission(s) until len bytes are done.
+ * Zero-byte completions are retried boundedly (same anomaly guard as
+ * slot_complete). No copy-out: bytes already live in the caller's dst. */
+static int dslot_complete(beast_io_file *f, struct beast_io_dslot *s) {
+    int zeros = 0;
+    while (s->done < s->len) {
+        if (s->need_reap) {
+            if (WaitForSingleObject(s->ev, INFINITE) != WAIT_OBJECT_0) {
+                set_err(f, "direct WaitForSingleObject", GetLastError());
+                s->need_reap = 0;
+                s->active = 0;
+                return -1;
+            }
+            DWORD got = 0;
+            if (!GetOverlappedResult(f->h, &s->ov, &got, FALSE)) {
+                snprintf(f->err, sizeof(f->err),
+                         "direct GetOverlappedResult job %u: error %lu", s->job_idx,
+                         (unsigned long)GetLastError());
+                s->need_reap = 0;
+                s->active = 0;
+                return -1;
+            }
+            s->need_reap = 0;
+            if (got == 0) {
+                if (++zeros > BEAST_IO_ZERO_RETRIES) {
+                    snprintf(f->err, sizeof(f->err),
+                             "direct short read job %u: 3 zero-byte completions", s->job_idx);
+                    s->active = 0;
+                    return -1;
+                }
+                /* transient zero-byte completion: re-submit same range */
+            } else {
+                zeros = 0;
+                s->done += got;
+            }
+        }
+        if (s->done < s->len && dslot_submit(f, s) != 0) {
+            s->active = 0;
+            return -1;
+        }
+    }
+    s->active = 0;
+    return 0;
+}
+
+int beast_io_read_batch_direct(beast_io_file *f, const beast_io_job *jobs,
+                               uint32_t n_jobs, uint32_t max_outstanding) {
+    if (!f) return -1;
+    f->err[0] = '\0';
+    if (n_jobs == 0) return 0;
+    if (!jobs) {
+        set_err_msg(f, "direct: null jobs array");
+        return -1;
+    }
+    /* pass 1: strict alignment + bounds validation (no I/O yet) */
+    for (uint32_t j = 0; j < n_jobs; j++) {
+        uint64_t offset = jobs[j].offset;
+        uint64_t length = jobs[j].length;
+        if (length == 0) continue;
+        if ((offset & BEAST_IO_ALIGN_MASK) != 0) {
+            set_err_msg(f, "direct: job offset not 4 KiB-aligned");
+            return -1;
+        }
+        if ((length & BEAST_IO_ALIGN_MASK) != 0) {
+            set_err_msg(f, "direct: job length not 4 KiB-aligned");
+            return -1;
+        }
+        if (!jobs[j].dst || ((uintptr_t)jobs[j].dst & BEAST_IO_ALIGN_MASK) != 0) {
+            set_err_msg(f, "direct: job dst not 4 KiB-aligned");
+            return -1;
+        }
+        if (offset >= f->file_size || length > BEAST_IO_MAX) {
+            set_err_msg(f, "direct: job offset/length out of range");
+            return -1;
+        }
+        if (offset + length < offset) {
+            set_err_msg(f, "direct: job offset+length overflow");
+            return -1;
+        }
+    }
+    uint32_t qd = max_outstanding ? max_outstanding : 1u;
+    if (qd > n_jobs) qd = n_jobs;
+    /* heap slots (events only; no staging arena in the direct path) */
+    struct beast_io_dslot *slots =
+        (struct beast_io_dslot *)calloc(qd, sizeof(*slots));
+    if (!slots) {
+        set_err(f, "direct: calloc slots", GetLastError());
+        return -1;
+    }
+    uint32_t created = 0;
+    for (; created < qd; created++) {
+        slots[created].ev = CreateEvent(NULL, FALSE, FALSE, NULL);
+        if (!slots[created].ev) break;
+    }
+    if (created != qd) {
+        for (uint32_t i = 0; i < created; i++) CloseHandle(slots[i].ev);
+        free(slots);
+        set_err(f, "direct: CreateEvent", GetLastError());
+        return -1;
+    }
+    /* rolling window: prime qd slots, then reap + resubmit per pass */
+    uint32_t next = 0;
+    uint32_t busy = 0;
+    int rc = 0;
+    for (uint32_t i = 0; i < qd && next < n_jobs; i++) {
+        if (dslot_assign(f, &slots[i], &jobs[next], next) != 0) {
+            rc = -1;
+            break;
+        }
+        next++;
+        if (slots[i].active) busy++;
+    }
+    while (rc == 0 && busy > 0) {
+        for (uint32_t i = 0; i < qd && busy > 0; i++) {
+            if (!slots[i].active) {
+                if (next < n_jobs) {
+                    if (dslot_assign(f, &slots[i], &jobs[next], next) != 0) {
+                        rc = -1;
+                        break;
+                    }
+                    next++;
+                    if (slots[i].active) busy++;
+                }
+                continue;
+            }
+            if (dslot_complete(f, &slots[i]) != 0) {
+                rc = -1;
+                break;
+            }
+            busy--;
+            if (next < n_jobs) {
+                if (dslot_assign(f, &slots[i], &jobs[next], next) != 0) {
+                    rc = -1;
+                    break;
+                }
+                next++;
+                if (slots[i].active) busy++;
+            }
+        }
+    }
+    if (rc != 0) {
+        /* drain outstanding reads so no ReadFile outlives the call */
+        for (uint32_t i = 0; i < qd; i++) {
+            while (slots[i].need_reap) {
+                DWORD got = 0;
+                GetOverlappedResult(f->h, &slots[i].ov, &got, TRUE);
+                slots[i].need_reap = 0;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < qd; i++) CloseHandle(slots[i].ev);
+    free(slots);
+    return rc;
+}
+
 /* Drain every slot with a submitted-but-unreaped ReadFile (error path only:
  * the I/O cannot be safely cancelled mid-ReadFile, so we wait it out). */
 static void drain(beast_io_file *f) {

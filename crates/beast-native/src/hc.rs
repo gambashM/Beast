@@ -98,7 +98,7 @@
 use crate::ops::act::sigmoid;
 use crate::ops::rmsnorm::rms_norm_row;
 use crate::ops::sinkhorn::{hc_sinkhorn, HC};
-use crate::quant::{matmul, MatmulError, QuantType};
+use crate::quant::{dense_matmul, MatmulError, QuantType};
 use thiserror::Error;
 
 /// Number of parallel residual streams (hparams.dsv4_hc_mult; GGML_ASSERT
@@ -320,7 +320,10 @@ pub fn build_hc_mixes_dev(
         match fn_dev {
             // Step-2 GPU path: resident F32 GEMV (bounded f32 reorder only)
             Some(dev) => dev.gemv(&normed, &mut row)?, // :417
-            None => matmul(hc_fn_wt, hc_fn, HC_MIX_DIM, hc_dim, &normed, &mut row)?, // :417
+            // N3-2 Step 2: CPU dense dispatch (F32 in real model -> dense_matmul falls back to matmul; kept for uniformity).
+            None => crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+                dense_matmul(hc_fn_wt, hc_fn, HC_MIX_DIM, hc_dim, &normed, &mut row)
+            })?, // :417
         }
         for o in 0..HC_MIX_DIM {
             mixes[o + t * HC_MIX_DIM] = row[o];
@@ -484,6 +487,7 @@ pub fn hc_post(
 mod tests {
     use super::*;
     use crate::ops::act::sigmoid;
+    use crate::quant::matmul;
 
     fn f32_le(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|f| f.to_le_bytes()).collect()

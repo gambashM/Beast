@@ -563,7 +563,8 @@ const PH_HC: usize = 3;
 const PH_HEAD: usize = 4;
 const PH_TOTAL: usize = 5;
 const PH_FORWARDS: usize = 6;
-static PHASES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const PH_DENSE_CPU: usize = 7;
+static PHASES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn phases_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -600,6 +601,12 @@ pub const PHASE_FFN_ROUTED: usize = PH_FFN_ROUTED;
 pub const PHASE_HC: usize = PH_HC;
 pub const PHASE_HEAD: usize = PH_HEAD;
 pub const PHASE_TOTAL: usize = PH_TOTAL;
+/// N3-2 E2E: spilled CPU dense GEMVs (attention/hc/engram/output-head CPU
+/// branches + CPU shared expert). Additive only; routed experts stay in
+/// PHASE_FFN_ROUTED, GPU dense is derived as total - routed - dense_cpu - ...
+/// in the parity bin report. Not counted in dump_phases names array (kept
+/// stable); read via PhaseSnapshot::dense_cpu_ns.
+pub const PHASE_DENSE_CPU: usize = PH_DENSE_CPU;
 
 /// N3-1 Step 3: point-in-time copy of the phase counters (ns + forward count).
 /// The parity bin snapshots around the decode-step loop to get the STEP-ONLY
@@ -613,6 +620,7 @@ pub struct PhaseSnapshot {
     pub head_ns: u64,
     pub total_ns: u64,
     pub forwards: u64,
+    pub dense_cpu_ns: u64,
 }
 
 /// Snapshot the phase counters (no reset; no-op gating does NOT apply — this
@@ -626,6 +634,7 @@ pub fn phase_snapshot() -> PhaseSnapshot {
         head_ns: PHASES[PH_HEAD].load(Ordering::Relaxed),
         total_ns: PHASES[PH_TOTAL].load(Ordering::Relaxed),
         forwards: PHASES[PH_FORWARDS].load(Ordering::Relaxed),
+        dense_cpu_ns: PHASES[PH_DENSE_CPU].load(Ordering::Relaxed),
     }
 }
 

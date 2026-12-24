@@ -1,0 +1,401 @@
+//! N3-2 Step 1: safe wrapper around `native/kernels-cpu/bn_q8k.c` — the
+//! Zen 4 AVX-512 VNNI/VBMI routed-expert kernel pack with Q8_K activations
+//! (bit-exact vs `quant/matmul.rs`; ADR-0003 §2: this crate is the ONLY
+//! unsafe boundary). Public API has NO raw pointers; buffers are
+//! caller-owned slices.
+//!
+//! STANDALONE GATE PACK: nothing in the engine calls this yet (wiring is the
+//! E2E phase after N3-2 Steps 1-3). The engine's expert path stays on the
+//! scalar `quant::matmul`.
+//!
+//! Degradation is honest: when the kernel lib was not built (non-Windows
+//! target, missing VC toolchain), `have_q8k_vbmi_vnni()` returns false and
+//! `expert_gemv_q8k` returns `Unsupported`. The runtime CPUID probe
+//! (`bn_q8k_have_vbmi_vnni`) is STRICTER than `have_avx512`: it additionally
+//! requires AVX512VBMI + AVX512VNNI (the pack's decode/dot ISA).
+//!
+//! Numerics: the pack consumes the Q8_K-quantized activations the scalar
+//! reference produces (`quantize_row_q8_k` — reused verbatim on the Rust
+//! side, so the activation path cannot drift) and reproduces `matmul.rs`'s
+//! per-format block dots exactly (exact int32 partials via vpdpbusd/
+//! vpdpwssd, the scalar's exact outer-block f32 fold order, no FMA
+//! contraction) — outputs are BIT-IDENTICAL to `matmul` (verified by
+//! `tests/n3s1_q8k_kernels.rs`).
+
+use super::KernelFmt;
+use std::io;
+
+/// True when the Q8_K VNNI/VBMI kernel lib was built AND this CPU+OS can run
+/// it (runtime CPUID probe: AVX512F/DQ/BW/VL + VBMI + VNNI + XCR0 ZMM state).
+/// False => callers must use the scalar path.
+pub fn have_q8k_vbmi_vnni() -> bool {
+    imp::have_q8k_vbmi_vnni()
+}
+
+/// Pin the CALLING thread to logical processor `worker_index` (mod the active
+/// processor count; no-op outside Windows / when the lib is unavailable).
+/// The dispatch below calls this once per worker so the 8-core row-chunked
+/// GEMV cannot be throttled by SMT-sibling collisions. Does NOT affect
+/// results (the row split is fixed by the caller).
+pub fn pin_q8k_worker(worker_index: usize) -> bool {
+    imp::pin_q8k_worker(worker_index)
+}
+
+/// M=1 Q8_K-activation GEMV, bit-exact vs `quant::matmul` for the 6
+/// routed-expert formats.
+///
+/// `w`: quantized row slab (`y.len() * (n_in/256) * fmt.block_bytes()` bytes,
+/// rows contiguous). `act_d`/`act_qs`/`act_bsums`: the Q8_K activation of x —
+/// `n_act_blocks = n_in/256` blocks: `act_d.len() == n_act_blocks` (f32 scale
+/// per 256-element block), `act_qs.len() == n_act_blocks * 256` (i8),
+/// `act_bsums.len() == n_act_blocks * 16` (i16; only IQ1_S/Q2_K consume).
+/// `y`: `n_out` fp32 outputs (written on success). `n_in` is derived from
+/// `act_d.len()` and must be a positive multiple of 256.
+///
+/// Returns `Unsupported` when the kernel lib/CPU is unavailable;
+/// `InvalidInput` on a geometry mismatch (y untouched).
+pub fn expert_gemv_q8k(
+    fmt: KernelFmt,
+    w: &[u8],
+    act_d: &[f32],
+    act_qs: &[i8],
+    act_bsums: &[i16],
+    y: &mut [f32],
+) -> io::Result<()> {
+    imp::expert_gemv_q8k(fmt, w, act_d, act_qs, act_bsums, y)
+}
+
+/// N3-2 Step 2: dense Q6_K/Q5_K GEMV with Q8_K activations (GGUF indices
+/// 14/13). `w`/`act_d`/`act_qs`/`act_bsums` as in `expert_gemv_q8k`; the
+/// block size derives from `fmt` (Q6_K=210, Q5_K=176). Bit-identical to
+/// `quant::matmul` for these formats. STANDALONE — not engine-wired.
+pub fn dense_gemv_q8k_act(
+    fmt: i32,
+    w: &[u8],
+    act_d: &[f32],
+    act_qs: &[i8],
+    act_bsums: &[i16],
+    y: &mut [f32],
+) -> io::Result<()> {
+    imp::dense_gemv_q8k_act(fmt, w, act_d, act_qs, act_bsums, y)
+}
+
+/// N3-2 Step 2: dense Q8_0 GEMV with Q8_0 activations. `act_d` holds fp16
+/// BITS (n_in/32 entries), `act_qs` the flat i8 bytes. Bit-identical to
+/// `quant::matmul`. STANDALONE — not engine-wired.
+pub fn dense_gemv_q8_0(w: &[u8], act_d: &[u16], act_qs: &[i8], y: &mut [f32]) -> io::Result<()> {
+    imp::dense_gemv_q8_0(w, act_d, act_qs, y)
+}
+
+#[cfg(beast_ffi_kernels_q8k)]
+mod imp {
+    use super::KernelFmt;
+    use std::ffi::CStr;
+    use std::io;
+
+    extern "C" {
+        fn bn_q8k_have_vbmi_vnni() -> i32;
+        fn bn_q8k_pin_self(worker_index: std::os::raw::c_int) -> i32;
+        fn bn_q8k_last_error() -> *const std::os::raw::c_char;
+        fn bn_q8k_expert_gemv(
+            fmt: i32,
+            w: *const u8,
+            w_len: usize,
+            act_d: *const f32,
+            act_qs: *const i8,
+            act_bsums: *const i16,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+        ) -> i32;
+        fn bn_q8k_dense_gemv(
+            fmt: i32,
+            w: *const u8,
+            w_len: usize,
+            act_d: *const f32,
+            act_qs: *const i8,
+            act_bsums: *const i16,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+        ) -> i32;
+        fn bn_q8k_dense_gemv_q8_0(
+            w: *const u8,
+            w_len: usize,
+            act_d: *const u16,
+            act_qs: *const i8,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+        ) -> i32;
+    }
+
+    fn last_error() -> io::Error {
+        // SAFETY: bn_q8k_last_error returns a NUL-terminated thread-local
+        // string valid until the next failing call on this thread; we copy it
+        // immediately.
+        unsafe {
+            let p = bn_q8k_last_error();
+            if p.is_null() {
+                io::Error::other("q8k kernel failed (no message)")
+            } else {
+                io::Error::other(CStr::from_ptr(p).to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    pub fn have_q8k_vbmi_vnni() -> bool {
+        // SAFETY: no args; returns a constant probe result.
+        unsafe { bn_q8k_have_vbmi_vnni() != 0 }
+    }
+
+    pub fn pin_q8k_worker(worker_index: usize) -> bool {
+        // SAFETY: `worker_index` is a plain int (the C side bounds it mod the
+        // active processor count); pins the CALLING thread only.
+        unsafe { bn_q8k_pin_self(worker_index as i32) != 0 }
+    }
+
+    pub fn expert_gemv_q8k(
+        fmt: KernelFmt,
+        w: &[u8],
+        act_d: &[f32],
+        act_qs: &[i8],
+        act_bsums: &[i16],
+        y: &mut [f32],
+    ) -> io::Result<()> {
+        let nblk = act_d.len();
+        if nblk == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "q8k gemv: act_d is empty",
+            ));
+        }
+        let n_in = nblk * 256;
+        if act_qs.len() != nblk * 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "q8k gemv: act_qs.len() {} != nblk {nblk} * 256",
+                    act_qs.len()
+                ),
+            ));
+        }
+        if act_bsums.len() != nblk * 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "q8k gemv: act_bsums.len() {} != nblk {nblk} * 16",
+                    act_bsums.len()
+                ),
+            ));
+        }
+        let n_out = y.len();
+        if n_out == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "q8k gemv: y is empty",
+            ));
+        }
+        let row_bytes = nblk * fmt.block_bytes();
+        if w.len() != n_out * row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "q8k gemv: w.len() {} != n_out {n_out} * row_bytes {row_bytes}",
+                    w.len()
+                ),
+            ));
+        }
+        // SAFETY: w/act_d/act_qs/act_bsums/y slices are caller-owned and
+        // outlive the call; lengths validated above; fmt is a valid kernel
+        // format. The C side re-validates.
+        let rc = unsafe {
+            bn_q8k_expert_gemv(
+                fmt.as_i32(),
+                w.as_ptr(),
+                w.len(),
+                act_d.as_ptr(),
+                act_qs.as_ptr(),
+                act_bsums.as_ptr(),
+                y.as_mut_ptr(),
+                n_out,
+                n_in,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    fn check_q8k_act(act_d: &[f32], act_qs: &[i8], act_bsums: &[i16]) -> io::Result<usize> {
+        let nblk = act_d.len();
+        if nblk == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dense gemv: act_d is empty",
+            ));
+        }
+        if act_qs.len() != nblk * 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "dense gemv: act_qs.len() {} != nblk {nblk} * 256",
+                    act_qs.len()
+                ),
+            ));
+        }
+        if act_bsums.len() != nblk * 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "dense gemv: act_bsums.len() {} != nblk {nblk} * 16",
+                    act_bsums.len()
+                ),
+            ));
+        }
+        Ok(nblk * 256)
+    }
+
+    pub fn dense_gemv_q8k_act(
+        fmt: i32,
+        w: &[u8],
+        act_d: &[f32],
+        act_qs: &[i8],
+        act_bsums: &[i16],
+        y: &mut [f32],
+    ) -> io::Result<()> {
+        let bb = match fmt {
+            14 => 210,
+            13 => 176,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("dense gemv: fmt {fmt} is not Q6_K/Q5_K"),
+                ))
+            }
+        };
+        let n_in = check_q8k_act(act_d, act_qs, act_bsums)?;
+        if y.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dense gemv: y is empty",
+            ));
+        }
+        if w.len() != y.len() * (n_in / 256) * bb {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dense gemv: w.len() {} mismatch", w.len()),
+            ));
+        }
+        // SAFETY: slices caller-owned and outlive the call; lengths validated; C re-validates.
+        let rc = unsafe {
+            bn_q8k_dense_gemv(
+                fmt,
+                w.as_ptr(),
+                w.len(),
+                act_d.as_ptr(),
+                act_qs.as_ptr(),
+                act_bsums.as_ptr(),
+                y.as_mut_ptr(),
+                y.len(),
+                n_in,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    pub fn dense_gemv_q8_0(
+        w: &[u8],
+        act_d: &[u16],
+        act_qs: &[i8],
+        y: &mut [f32],
+    ) -> io::Result<()> {
+        if act_d.is_empty() || y.is_empty() || act_qs.len() != act_d.len() * 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dense q8_0 gemv: bad act/y geometry",
+            ));
+        }
+        let n_in = act_d.len() * 32;
+        if w.len() != y.len() * (n_in / 32) * 34 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dense q8_0 gemv: w.len() {} mismatch", w.len()),
+            ));
+        }
+        // SAFETY: slices caller-owned and outlive the call; lengths validated; C re-validates.
+        let rc = unsafe {
+            bn_q8k_dense_gemv_q8_0(
+                w.as_ptr(),
+                w.len(),
+                act_d.as_ptr(),
+                act_qs.as_ptr(),
+                y.as_mut_ptr(),
+                y.len(),
+                n_in,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(beast_ffi_kernels_q8k))]
+mod imp {
+    use super::KernelFmt;
+    use std::io;
+
+    pub fn have_q8k_vbmi_vnni() -> bool {
+        false
+    }
+
+    pub fn pin_q8k_worker(_worker_index: usize) -> bool {
+        false
+    }
+
+    pub fn expert_gemv_q8k(
+        _fmt: KernelFmt,
+        _w: &[u8],
+        _act_d: &[f32],
+        _act_qs: &[i8],
+        _act_bsums: &[i16],
+        _y: &mut [f32],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Q8_K VNNI/VBMI kernel lib not built; use the scalar path",
+        ))
+    }
+
+    pub fn dense_gemv_q8k_act(
+        _fmt: i32,
+        _w: &[u8],
+        _act_d: &[f32],
+        _act_qs: &[i8],
+        _act_bsums: &[i16],
+        _y: &mut [f32],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Q8_K VNNI/VBMI kernel lib not built; use the scalar path",
+        ))
+    }
+
+    pub fn dense_gemv_q8_0(
+        _w: &[u8],
+        _act_d: &[u16],
+        _act_qs: &[i8],
+        _y: &mut [f32],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Q8_K VNNI/VBMI kernel lib not built; use the scalar path",
+        ))
+    }
+}

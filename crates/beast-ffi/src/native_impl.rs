@@ -27,6 +27,12 @@ extern "C" {
         n_jobs: u32,
         max_outstanding: u32,
     ) -> c_int;
+    fn beast_io_read_batch_direct(
+        f: *mut c_void,
+        jobs: *const BeastIoJob,
+        n_jobs: u32,
+        max_outstanding: u32,
+    ) -> c_int;
     fn beast_io_last_error(f: *mut c_void) -> *const c_char;
 }
 
@@ -139,6 +145,78 @@ impl DirectIoFile {
                 let p = beast_io_last_error(self.f);
                 if p.is_null() {
                     "beast_io_read_batch failed (no message)".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(io::Error::other(msg));
+        }
+        Ok(())
+    }
+}
+
+impl DirectIoFile {
+    /// N3-2 Step 3 ZERO-COPY read: `jobs[i] = (offset, len)` and `dsts[i]`
+    /// must be exactly `len` bytes at a 4 KiB-aligned address, with
+    /// `offset`/`len` also 4 KiB-aligned (validated here AND in the C
+    /// library). Each ReadFile is issued directly into `dsts[i]` — no
+    /// staging arena, no memcpy. This is the slab path: the slab reads an
+    /// aligned superset of a tensor into its 4 KiB-aligned slot and serves
+    /// the tensor slice at `dst + head`. On ANY failure the library has
+    /// drained its outstanding I/O; some buffers may hold partial data —
+    /// callers must re-read (the slab falls back to the staged path).
+    pub fn read_batch_direct(
+        &mut self,
+        jobs: &[(u64, u64)],
+        dsts: &mut [&mut [u8]],
+    ) -> io::Result<()> {
+        if jobs.len() != dsts.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("jobs.len() {} != dsts.len() {}", jobs.len(), dsts.len()),
+            ));
+        }
+        let mut cj: Vec<BeastIoJob> = Vec::with_capacity(jobs.len());
+        for (i, &(off, len)) in jobs.iter().enumerate() {
+            if dsts[i].len() as u64 != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("job {i}: dst len {} != len {len}", dsts[i].len()),
+                ));
+            }
+            if !off.is_multiple_of(4096)
+                || !len.is_multiple_of(4096)
+                || !(dsts[i].as_mut_ptr() as usize).is_multiple_of(4096)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("job {i}: direct read requires 4 KiB-aligned offset, length and dst"),
+                ));
+            }
+            // SAFETY (invariant): dsts[i] has exactly `len` bytes, so
+            // as_mut_ptr is non-null and [dst, dst+len) is valid for the
+            // C side's ReadFile. Empty dsts yield a dangling but
+            // aligned-non-null pointer, and len==0 jobs never touch dst.
+            cj.push(BeastIoJob {
+                offset: off,
+                length: len,
+                dst: dsts[i].as_mut_ptr(),
+            });
+        }
+        // SAFETY: self.f is a live handle (Drop closes it; this &mut
+        // method cannot race a drop); cj outlives the call; the C
+        // contract (aligned offset/length/dst, single thread) is
+        // upheld by the type system + the checks above.
+        let rc = unsafe {
+            beast_io_read_batch_direct(self.f, cj.as_ptr(), cj.len() as u32, self.max_outstanding)
+        };
+        if rc != 0 {
+            // SAFETY: self.f live; the returned pointer is NUL-terminated
+            // and valid until the next call on this handle.
+            let msg = unsafe {
+                let p = beast_io_last_error(self.f);
+                if p.is_null() {
+                    "beast_io_read_batch_direct failed (no message)".to_string()
                 } else {
                     std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
                 }

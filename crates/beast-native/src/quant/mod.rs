@@ -11,12 +11,15 @@
 //! Bit-exactness is verified by tests against goldens captured from the frozen
 //! ggml-base.dll (tools/n1-quant-golden).
 
+mod dense_gemv;
 mod dequant;
 mod fp16;
 mod gemv;
 mod matmul;
+mod q8k_gemv;
 mod tables_gen;
 
+pub use dense_gemv::{dense_matmul, quantize_act_q8_0_soa};
 pub use dequant::{dequantize_row, QuantError};
 pub use fp16::{f32_to_fp16, fp16_to_f32};
 pub use gemv::{expert_matmul, expert_mgemm};
@@ -24,6 +27,7 @@ pub use matmul::{
     bf16_bits_to_f32, dot_row, f32_to_bf16_bits, matmul, nearest_int, quantize_act,
     quantize_row_q8_0, quantize_row_q8_k, ActQ, MatmulError, Q8KBlock, Q8_0Block,
 };
+pub use q8k_gemv::{expert_matmul_q8k, quantize_act_soa};
 pub use tables_gen::{
     IQ1_S_GRID, IQ2_S_GRID, IQ2_XS_GRID, IQ2_XXS_GRID, IQ3_XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
     NGRID_IQ1S,

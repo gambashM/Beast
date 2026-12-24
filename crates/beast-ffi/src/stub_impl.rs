@@ -40,4 +40,16 @@ impl DirectIoFile {
             "beast-ffi: native Direct I/O lib not built on this target",
         ))
     }
+
+    /// Always `Unsupported` (N3-2 Step 3 zero-copy variant).
+    pub fn read_batch_direct(
+        &mut self,
+        _jobs: &[(u64, u64)],
+        _dsts: &mut [&mut [u8]],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "beast-ffi: native Direct I/O lib not built on this target",
+        ))
+    }
 }

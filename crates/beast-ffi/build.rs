@@ -211,6 +211,78 @@ fn build_kernels(manifest: &Path, vcvars: &Option<PathBuf>) {
     println!("cargo::rustc-link-lib=static=beast_kernels");
 }
 
+/// N3-2 Step 1: native/kernels-cpu/bn_q8k.c -> beast_kernels_q8k.lib +
+/// cfg beast_ffi_kernels_q8k. The Q8_K-activation VNNI/VBMI routed-expert
+/// pack (bit-exact vs quant/matmul.rs; STANDALONE — not engine-wired). Same
+/// std-only vswhere -> vcvars64 -> cl pattern with /arch:AVX512 (emits zmm +
+/// vpdpbusd/vpdpwssd/vpermb/vpmultishiftqb — disassembly-verified); the
+/// stricter runtime probe bn_q8k_have_vbmi_vnni() (F/DQ/BW/VL + VBMI + VNNI
+/// + XCR0) gates actual use; degrades INDEPENDENTLY of the io/cpu libs.
+fn build_q8k(manifest: &Path, vcvars: &Option<PathBuf>) {
+    let warn = |reason: &str| {
+        println!(
+            "cargo:warning=beast-ffi: native Q8_K kernel lib NOT built ({reason}); \
+             have_q8k_vbmi_vnni() == false, expert_gemv_q8k falls back to scalar matmul"
+        );
+    };
+    let c_src = manifest.join("../../native/kernels-cpu/bn_q8k.c");
+    let c_hdr = manifest.join("../../native/kernels-cpu/bn_q8k.h");
+    let c_tbl = manifest.join("../../native/kernels-cpu/bn_q8k_tables.h");
+    println!("cargo::rerun-if-changed={}", c_src.display());
+    println!("cargo::rerun-if-changed={}", c_hdr.display());
+    println!("cargo::rerun-if-changed={}", c_tbl.display());
+    if !c_src.exists() {
+        warn(&format!("missing {}", c_src.display()));
+        return;
+    }
+    let Some(vcvars) = vcvars else {
+        let target = env::var("TARGET").unwrap_or_default();
+        if !target.contains("windows") {
+            warn(&format!(
+                "Q8_K kernel lib not built on this target ({target})"
+            ));
+        } else {
+            warn("vswhere/VC toolchain not found");
+        }
+        return;
+    };
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let obj = out_dir.join("bn_q8k.obj");
+    let lib = out_dir.join("beast_kernels_q8k.lib");
+    let cmd_path = out_dir.join("build_bn_q8k.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         call \"{vcvars}\" >nul\r\n\
+         cl /nologo /std:c17 /O2 /W3 /MD /arch:AVX512 /c /Fo\"{obj}\" \"{src}\" /I\"{inc}\"\r\n\
+         if errorlevel 1 exit /b 1\r\n\
+         lib /nologo /OUT:\"{lib}\" \"{obj}\"\r\n\
+         if errorlevel 1 exit /b 1\r\n\
+         exit /b 0\r\n",
+        vcvars = vcvars.display(),
+        src = c_src.display(),
+        inc = manifest.join("../../native/kernels-cpu").display(),
+        obj = obj.display(),
+        lib = lib.display(),
+    );
+    if let Err(e) = std::fs::write(&cmd_path, script) {
+        warn(&format!("cannot write build cmd: {e}"));
+        return;
+    }
+    if !run_build_cmd(&cmd_path) {
+        warn("cl/lib failed");
+        return;
+    }
+    if !lib.exists() {
+        warn("beast_kernels_q8k.lib not produced");
+        return;
+    }
+    println!("cargo::rustc-check-cfg=cfg(beast_ffi_kernels_q8k)");
+    println!("cargo::rustc-cfg=beast_ffi_kernels_q8k");
+    println!("cargo::rustc-link-search=native={}", out_dir.display());
+    println!("cargo::rustc-link-lib=static=beast_kernels_q8k");
+}
+
 /// N2-2 Step 1: locate the PINNED CUDA v13.5 nvcc. Hard-prefer the pinned
 /// v13.5 path (a v13.1 CUDA also exists on this host — the dual-CUDA LNK2005
 /// hazard); never fall back to a different major.minor. None if v13.5 is absent.
@@ -360,5 +432,6 @@ fn main() {
     let vcvars = find_vcvars();
     build_io(&manifest, &vcvars);
     build_kernels(&manifest, &vcvars);
+    build_q8k(&manifest, &vcvars);
     build_cuda(&manifest, &vcvars);
 }

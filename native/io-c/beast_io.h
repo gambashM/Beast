@@ -60,6 +60,20 @@ uint32_t beast_io_alignment(void);
 int beast_io_read_batch(beast_io_file *f, const beast_io_job *jobs, uint32_t n_jobs,
                         uint32_t max_outstanding);
 
+/* N3-2 Step 3: ZERO-COPY variant for the routed-expert slab. Same job
+ * shape, but the caller MUST supply 4 KiB-aligned `offset`, 4 KiB-aligned
+ * `length`, and a 4 KiB-aligned `dst` of exactly `length` bytes; each
+ * ReadFile is issued DIRECTLY into `dst` — no staging arena, no memcpy.
+ * (The slab reads an aligned superset of the tensor and serves the
+ * tensor slice at `dst + (offset - aligned_offset)`; the superset
+ * prefix/tail is discarded, never copied.) A superset extending past
+ * EOF is clamped down to the largest 4 KiB multiple that fits, exactly
+ * like beast_io_read_batch, so a job whose needed bytes fit is still
+ * served. Returns 0 on success; < 0 on failure with the first error in
+ * beast_io_last_error(f) (all outstanding I/O drained before returning). */
+int beast_io_read_batch_direct(beast_io_file *f, const beast_io_job *jobs,
+                               uint32_t n_jobs, uint32_t max_outstanding);
+
 const char *beast_io_last_error(beast_io_file *f);
 
 #ifdef __cplusplus
