@@ -277,21 +277,22 @@ pub fn diff(
         trace.l33_ffn.as_deref(),
         &dump.get_f32("l33_ffn")?,
     ));
-    // L34..L39 post-FFN hc_post residual.
-    for (il, v) in &trace.layer_outs {
-        out.push(Comparison::vec(
-            &format!("l{il}_out"),
-            Some(v.as_slice()),
-            &dump.get_f32(&format!("l{il}_out"))?,
-        ));
-    }
+    // L34..L39 post-FFN hc_post residual. The dump has no `l33_out`:
+    // L33 is covered by `l33_attn`/`l33_ffn` above (its `inp_out`
+    // residual is not recorded), so only 34..=39 are looked up here.
     for il in 34..=39usize {
-        if !trace.layer_outs.iter().any(|(l, _)| *l == il) {
-            out.push(Comparison::exact(
+        let actual = trace.layer_outs.iter().find(|(l, _)| *l == il);
+        match actual {
+            Some((_, v)) => out.push(Comparison::vec(
+                &format!("l{il}_out"),
+                Some(v.as_slice()),
+                &dump.get_f32(&format!("l{il}_out"))?,
+            )),
+            None => out.push(Comparison::exact(
                 &format!("l{il}_out"),
                 false,
                 "GPU trace did not capture this layer".into(),
-            ));
+            )),
         }
     }
     out.push(Comparison::vec(
@@ -490,5 +491,32 @@ mod tests {
         assert!(!rows.iter().find(|r| r.name == "l33_ffn").unwrap().pass);
         assert!(all_pass(&rows[..1]));
         assert!(!all_pass(&rows));
+    }
+
+    #[test]
+    fn diff_ignores_layer33_layer_outs() {
+        // The real dump has no `l33_out` section (L33 is covered by
+        // `l33_attn`/`l33_ffn` only); a layer-33 entry in `layer_outs`
+        // must not trigger a bogus lookup.
+        let dump = BisectDump::parse(&build_dump()).unwrap();
+        let mut trace = BisectTrace {
+            l33_attn: Some(vec![1.0, 2.0, 3.0]),
+            l33_ffn: Some(vec![4.0, 5.0, 6.0]),
+            l33_router_sel: Some(vec![10.0, 11.0, 0.5, 0.25]),
+            ..Default::default()
+        };
+        trace.layer_outs.push((33, vec![999.0; 2]));
+        for il in 34..=39usize {
+            trace.layer_outs.push((il, vec![il as f32; 2]));
+        }
+        trace.final_cur = vec![1.0, 1.0];
+        trace.final_last = vec![1.0, 1.0];
+        let mut logits = vec![0.0; 202];
+        logits[201] = 3.0;
+        logits[5] = 2.0;
+        logits[6] = 1.0;
+        let rows = diff(&trace, &logits, 201, &dump, 2).unwrap();
+        assert!(!rows.iter().any(|r| r.name == "l33_out"));
+        assert!(all_pass(&rows), "rows: {rows:?}");
     }
 }

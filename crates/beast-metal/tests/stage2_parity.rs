@@ -237,6 +237,84 @@ fn hca_iq_parity(wt: QuantType, seed: u64) -> Result<(), MetalError> {
     Ok(())
 }
 
+/// Explicit first-layer `pre_prev` (the split-forward L32 FFN pre-mix):
+/// GPU `step_with_pre_prev` must match `forward_cpu` with the same
+/// `pre_prev_in` at pos 0, and must differ from the layer-0 identity
+/// collapse used by plain `step`.
+#[test]
+fn step_with_pre_prev_matches_forward_cpu() -> Result<(), MetalError> {
+    let Ok(ctx) = require_gpu() else {
+        return Ok(());
+    };
+    let mut cfg = Stage2Config::synthetic_hca();
+    cfg.n_embd = 256;
+    cfg.n_ff = 256;
+    let comp_dim = cfg.head_dim + cfg.indexer_head_dim;
+    let weights =
+        Stage2Weights::synthetic_with_expert_quant(&cfg, 0xC0FF_EE00_0000_0002, QuantType::IQ2_S);
+    let mut runner = Stage2Runner::new(ctx, cfg, weights.clone())?;
+    let hidden = synthetic_hidden(&cfg, 0);
+    let rows = synthetic_comp_row(0, comp_dim);
+    let topk32: Vec<u32> = vec![0];
+    let cand: Vec<u32> = vec![0];
+    let hca = HcaStep {
+        rows: &rows,
+        comp_dim,
+        topk32: &topk32,
+        cand: &cand,
+    };
+    // Distinct HC channels: with identical copies, hc_pre is a scalar
+    // multiple of the hidden state and RMSNorm cancels the weights, so
+    // `pre_prev` would have no observable effect.
+    let hc_residual: Vec<f32> = (0..cfg.hc)
+        .flat_map(|c| {
+            hidden
+                .iter()
+                .map(|&v| v * (1.0 + 0.37 * c as f32) + 0.11 * c as f32)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // Recovered L32 FFN pre-mix from the Windows bisect dump.
+    let pre_prev: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+    let out = runner.step_with_pre_prev(
+        &hidden,
+        Some(&hc_residual),
+        0,
+        8,
+        true,
+        Some(&hca),
+        Some(&pre_prev),
+    )?;
+    let mut kv: Vec<Vec<f32>> = (0..cfg.n_layers)
+        .map(|_| vec![0.0f32; cfg.max_seq * cfg.head_dim])
+        .collect();
+    let mut comp_cache: Vec<f32> = Vec::new();
+    let (cpu_logits, _) = forward_cpu(
+        &cfg,
+        &weights,
+        &hidden,
+        Some(&hc_residual),
+        &mut kv,
+        0,
+        Some(&pre_prev),
+        Some(&hca),
+        &mut comp_cache,
+    )?;
+    check_logits(&cfg, &out, &cpu_logits, 0);
+    // The identity fallback (plain `step` at pos 0) must NOT reproduce it.
+    let identity = runner.step(&hidden, Some(&hc_residual), 0, 8, true, Some(&hca))?;
+    let p = parity(
+        identity.full_logits.as_ref().unwrap(),
+        out.full_logits.as_ref().unwrap(),
+    );
+    assert!(
+        p.cosine < 0.99999,
+        "pre_prev had no effect: cosine {}",
+        p.cosine
+    );
+    Ok(())
+}
+
 fn out_selected(
     weights: &Stage2Weights,
     cfg: &Stage2Config,

@@ -30,8 +30,8 @@ fn main() -> std::process::ExitCode {
     use beast_metal::error::MetalError;
     use beast_metal::stage2::{HcaStep, Stage2Config, Stage2Runner};
     use beast_metal::transport::{
-        decode_request_with_hca, encode_response_into, read_frame, send_frame, HcaState, Header,
-        FLAG_HCA_STATE_PRESENT, FLAG_HC_RESIDUAL_PRESENT, HEADER_LEN,
+        decode_request_with_pre_prev, encode_response_into, read_frame, send_frame, HcaState,
+        Header, FLAG_HAS_PRE_PREV, FLAG_HCA_STATE_PRESENT, FLAG_HC_RESIDUAL_PRESENT, HEADER_LEN,
     };
     use beast_metal::{gguf_stage2, warmup, MetalContext};
     use std::net::{TcpListener, TcpStream};
@@ -283,14 +283,50 @@ fn main() -> std::process::ExitCode {
             topk32: &topk32,
             cand: &cand,
         };
-        let (out, trace) =
-            match runner.step_traced(&hidden, Some(&hc_residual), 0, k, true, Some(&hca_step)) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("beast-stage2 --bisect: traced pos=0 step failed: {e}");
+        // First-layer pre_prev (Stage-1 L32 FFN pre-mix): a `pre_prev`
+        // section when the dump carries one, else the diagnostic
+        // BEAST_BISECT_PRE_PREV="w0,w1,w2,w3" override, else None (the
+        // layer-0 identity fallback, which diverges on real shards).
+        let pre_prev: Option<Vec<f32>> = match dump.get_f32("pre_prev") {
+            Ok(v) => {
+                if v.len() != cfg.hc {
+                    eprintln!(
+                        "beast-stage2 --bisect: pre_prev len {} != hc {}",
+                        v.len(),
+                        cfg.hc
+                    );
                     return std::process::ExitCode::FAILURE;
                 }
-            };
+                Some(v)
+            }
+            Err(_) => match std::env::var("BEAST_BISECT_PRE_PREV") {
+                Ok(s) => {
+                    let v: Vec<f32> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                    if v.len() == cfg.hc {
+                        eprintln!("beast-stage2 --bisect: diagnostic pre_prev {v:?} from env");
+                        Some(v)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            },
+        };
+        let (out, trace) = match runner.step_traced_with_pre_prev(
+            &hidden,
+            Some(&hc_residual),
+            0,
+            k,
+            true,
+            Some(&hca_step),
+            pre_prev.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: traced pos=0 step failed: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
         let Some(full_logits) = out.full_logits.clone() else {
             eprintln!("beast-stage2 --bisect: no full logits");
             return std::process::ExitCode::FAILURE;
@@ -396,11 +432,18 @@ fn main() -> std::process::ExitCode {
             let mut hc_buf = vec![0.0f32; hc_len];
             let has_hca = header.flags & FLAG_HCA_STATE_PRESENT != 0;
             let mut hca_buf = HcaState::default();
-            let hdr = decode_request_with_hca(
+            let has_pre_prev = header.flags & FLAG_HAS_PRE_PREV != 0;
+            let mut pre_prev_buf: [f32; 4] = [0.0; 4];
+            let hdr = decode_request_with_pre_prev(
                 &frame,
                 &mut hidden,
                 if has_hc { Some(&mut hc_buf) } else { None },
                 if has_hca { Some(&mut hca_buf) } else { None },
+                if has_pre_prev {
+                    Some(&mut pre_prev_buf)
+                } else {
+                    None
+                },
             )
             .map_err(|e: MetalError| e.to_string())?;
             let recv_us = t_recv.elapsed().as_micros() as u64;
@@ -413,13 +456,18 @@ fn main() -> std::process::ExitCode {
 
             let t_step = Instant::now();
             let out = runner
-                .step(
+                .step_with_pre_prev(
                     &hidden,
                     if has_hc { Some(&hc_buf) } else { None },
                     hdr.position as usize,
                     k,
                     full_logits,
                     hca_step.as_ref(),
+                    if has_pre_prev {
+                        Some(&pre_prev_buf)
+                    } else {
+                        None
+                    },
                 )
                 .map_err(|e: MetalError| e.to_string())?;
             let step_us = t_step.elapsed().as_micros() as u64;

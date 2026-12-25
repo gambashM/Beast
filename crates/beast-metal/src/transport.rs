@@ -13,7 +13,7 @@
 //!   4  version    u16  = 1
 //!   6  msg_type   u8   1 = Stage1ToStage2, 2 = Stage2ToStage1
 //!   7  flags      u8   bit0 FULL_LOGITS_DEBUG, bit1 HC_RESIDUAL_PRESENT,
-//!                    bit2 HCA_STATE_PRESENT (request only)
+//!                    bit2 HCA_STATE_PRESENT, bit3 HAS_PRE_PREV (request only)
 //!   8  payload_len u32 (bytes, excluding header and trailing CRC)
 //!   12 m          u32  rows (tokens)
 //!   16 n          u32  hidden dim (request: 5120) / vocab (response)
@@ -37,6 +37,11 @@
 //!             u32 (layer-20 candidate block ids for the L36 indexer mask).
 //!             Stage-2 appends comp_rows into its HCA cache (ratio 1:
 //!             one row per token) and resets that cache at position 0.
+//!             Then (if PRE_PREV flag): pre_prev [4] f32 LE (always F32,
+//!             regardless of `dtype`) — the previous layer's FFN pre-mix
+//!             (deepseek41.cpp:1044) that collapses the first Stage-2
+//!             layer's HC stream; appended last so all preceding offsets
+//!             are unchanged and flagless frames decode identically.
 //!   response: selected_token u32, then ids [k] u32, logits [k] f32,
 //!             logprobs [k] f32, then (if FULL_LOGITS_DEBUG)
 //!             full_logits [n] f32
@@ -60,6 +65,11 @@ pub const MSG_STAGE2_TO_STAGE1: u8 = 2;
 pub const FLAG_FULL_LOGITS_DEBUG: u8 = 1 << 0;
 pub const FLAG_HC_RESIDUAL_PRESENT: u8 = 1 << 1;
 pub const FLAG_HCA_STATE_PRESENT: u8 = 1 << 2;
+pub const FLAG_HAS_PRE_PREV: u8 = 1 << 3;
+
+/// Wire size of the trailing `pre_prev` field: 4 × f32 LE (HC = 4),
+/// always F32 regardless of the frame `dtype`.
+pub const PRE_PREV_WIRE_LEN: usize = 16;
 
 /// Real-model HCA constants (docs/native/DEEPSEEK41-SPEC.md): compressed
 /// rows are `[512 latent | 128 indexer]` and the indexer selects at most
@@ -337,6 +347,42 @@ pub fn encode_request_with_hca(
     dtype: Dtype,
     t_encode_us: u64,
 ) -> Result<usize, MetalError> {
+    encode_request_with_pre_prev(
+        buf,
+        hidden,
+        hc_residual,
+        hca,
+        None,
+        m,
+        n,
+        hc_count,
+        seq_id,
+        position,
+        dtype,
+        t_encode_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // wire header fields stay explicit
+/// `encode_request_with_hca` plus an optional trailing `pre_prev`
+/// (4 × f32, HC = 4): the previous layer's FFN pre-mix, appended as
+/// 16 LE bytes after the HCA state and covered by the CRC. Sets
+/// `FLAG_HAS_PRE_PREV`; `None` encodes a flagless, backward-compatible
+/// frame identical to `encode_request_with_hca`.
+pub fn encode_request_with_pre_prev(
+    buf: &mut [u8],
+    hidden: &[f32],
+    hc_residual: Option<&[f32]>,
+    hca: Option<&HcaState>,
+    pre_prev: Option<&[f32; 4]>,
+    m: u32,
+    n: u32,
+    hc_count: u8,
+    seq_id: u32,
+    position: u32,
+    dtype: Dtype,
+    t_encode_us: u64,
+) -> Result<usize, MetalError> {
     let want_hidden = (m as usize)
         .checked_mul(n as usize)
         .ok_or_else(|| MetalError::invalid("hidden shape overflow"))?;
@@ -370,9 +416,17 @@ pub fn encode_request_with_hca(
     if hca.is_some() {
         flags |= FLAG_HCA_STATE_PRESENT;
     }
+    if pre_prev.is_some() {
+        flags |= FLAG_HAS_PRE_PREV;
+    }
     let payload_len = hidden.len() * dtype.bytes_per_elem()
         + want_hc.unwrap_or(0) * dtype.bytes_per_elem()
-        + hca.map(|h| h.wire_bytes(dtype)).unwrap_or(0);
+        + hca.map(|h| h.wire_bytes(dtype)).unwrap_or(0)
+        + if pre_prev.is_some() {
+            PRE_PREV_WIRE_LEN
+        } else {
+            0
+        };
     let total = HEADER_LEN + payload_len + 4;
     if buf.len() < total {
         return Err(MetalError::bad_shape("encode buffer", buf.len(), total));
@@ -424,6 +478,13 @@ pub fn encode_request_with_hca(
             off += 4;
         }
     }
+    if let Some(p) = pre_prev {
+        // Trailing, always F32 LE, independent of `dtype`.
+        for &v in p {
+            put_u32(buf, off, v.to_bits());
+            off += 4;
+        }
+    }
     put_u32(buf, off, crc32(&buf[HEADER_LEN..off]));
     Ok(off + 4)
 }
@@ -444,7 +505,21 @@ pub fn decode_request_with_hca(
     frame: &[u8],
     hidden_out: &mut [f32],
     hc_out: Option<&mut [f32]>,
+    hca_out: Option<&mut HcaState>,
+) -> Result<Header, MetalError> {
+    decode_request_with_pre_prev(frame, hidden_out, hc_out, hca_out, None)
+}
+
+/// `decode_request_with_hca` plus the trailing `pre_prev` field: when
+/// `FLAG_HAS_PRE_PREV` is set, reads 16 LE bytes (always F32,
+/// regardless of `dtype`) into `pre_prev_out` (required, `Some`, a
+/// `[f32; 4]`); when the flag is unset, `pre_prev_out` must be `None`.
+pub fn decode_request_with_pre_prev(
+    frame: &[u8],
+    hidden_out: &mut [f32],
+    hc_out: Option<&mut [f32]>,
     mut hca_out: Option<&mut HcaState>,
+    pre_prev_out: Option<&mut [f32; 4]>,
 ) -> Result<Header, MetalError> {
     let header = Header::decode(frame)?;
     if header.msg_type != MSG_STAGE1_TO_STAGE2 {
@@ -529,6 +604,22 @@ pub fn decode_request_with_hca(
     } else if hca_out.is_some() {
         return Err(MetalError::invalid(
             "hca_out supplied but request has no HCA flag",
+        ));
+    }
+    let has_pre_prev = header.flags & FLAG_HAS_PRE_PREV != 0;
+    if has_pre_prev {
+        let p = pre_prev_out
+            .ok_or_else(|| MetalError::invalid("request has pre_prev flag but no pre_prev_out"))?;
+        if off + PRE_PREV_WIRE_LEN > HEADER_LEN + payload_len {
+            return Err(MetalError::invalid("truncated pre_prev payload"));
+        }
+        for slot in p.iter_mut() {
+            *slot = f32::from_bits(get_u32(frame, off));
+            off += 4;
+        }
+    } else if pre_prev_out.is_some() {
+        return Err(MetalError::invalid(
+            "pre_prev_out supplied but request has no pre_prev flag",
         ));
     }
     if off != HEADER_LEN + payload_len {
@@ -803,6 +894,81 @@ mod tests {
         assert_eq!(got, hca);
         // The plain decoder must reject HCA frames, not truncate them.
         assert!(decode_request_into(&buf[..n], &mut h2, None).is_err());
+    }
+
+    #[test]
+    fn request_roundtrip_with_pre_prev() {
+        // hidden + hc + hca + trailing pre_prev (16 bytes, always F32).
+        let hidden = sample_hidden();
+        let hc: Vec<f32> = (0..4 * 5120)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let hca = HcaState {
+            comp_rows: (0..640).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect(),
+            comp_dim: HCA_COMP_DIM_REAL,
+            topk32: (0..512u32).map(|i| 511 - i).collect(),
+            cand: vec![0, 7, 63],
+        };
+        let pre_prev: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+        let mut buf = vec![
+            0u8;
+            HEADER_LEN
+                + (5120 + 4 * 5120) * 4
+                + hca.wire_bytes(Dtype::F32)
+                + PRE_PREV_WIRE_LEN
+                + 4
+        ];
+        let n = encode_request_with_pre_prev(
+            &mut buf,
+            &hidden,
+            Some(&hc),
+            Some(&hca),
+            Some(&pre_prev),
+            1,
+            5120,
+            4,
+            42,
+            99,
+            Dtype::F32,
+            123,
+        )
+        .unwrap();
+        assert_eq!(
+            n,
+            HEADER_LEN + (5120 + 4 * 5120) * 4 + hca.wire_bytes(Dtype::F32) + PRE_PREV_WIRE_LEN + 4
+        );
+        let mut h2 = vec![0.0f32; 5120];
+        let mut hc2 = vec![0.0f32; 4 * 5120];
+        let mut got = HcaState::default();
+        let mut p2: [f32; 4] = [0.0; 4];
+        let header = decode_request_with_pre_prev(
+            &buf[..n],
+            &mut h2,
+            Some(&mut hc2),
+            Some(&mut got),
+            Some(&mut p2),
+        )
+        .unwrap();
+        assert!(header.flags & FLAG_HAS_PRE_PREV != 0);
+        assert_eq!(h2, hidden);
+        assert_eq!(hc2, hc);
+        assert_eq!(got, hca);
+        assert_eq!(p2, pre_prev);
+        // Decoders without a pre_prev slot must reject the flagged frame.
+        assert!(
+            decode_request_with_hca(&buf[..n], &mut h2, Some(&mut hc2), Some(&mut got)).is_err()
+        );
+        // Flagless frames decode with pre_prev_out = None, unchanged.
+        let mut buf2 = vec![0u8; HEADER_LEN + 5120 * 4 + 4];
+        let n2 =
+            encode_request_into(&mut buf2, &hidden, None, 1, 5120, 0, 1, 0, Dtype::F32, 0).unwrap();
+        let mut h3 = vec![0.0f32; 5120];
+        decode_request_with_pre_prev(&buf2[..n2], &mut h3, None, None, None).unwrap();
+        // ... but a pre_prev slot on a flagless frame is an error.
+        let mut p3: [f32; 4] = [0.0; 4];
+        assert!(
+            decode_request_with_pre_prev(&buf2[..n2], &mut h3, None, None, Some(&mut p3)).is_err()
+        );
     }
 
     #[test]

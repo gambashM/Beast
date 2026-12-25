@@ -21,8 +21,15 @@ static float half_bits_to_float(uint h) {
   uint mant = h & 0x3ffu;
   FloatBits fb;
   if (exp == 0) {
-    fb.u = (mant == 0) ? sign : (sign | (mant << 13));
-    return fb.f;
+    if (mant == 0) {
+      fb.u = sign;
+      return fb.f;
+    }
+    // Half subnormal: value = (mant / 1024) * 2^-14 = mant * 2^-24.
+    // The naive `sign | (mant << 13)` bit pattern lands in the *float*
+    // subnormal range, a factor 2^-125 too small, and underflows to
+    // zero — real UD Q6_K/Q5_K blocks use subnormal d scales.
+    return ((h & 0x8000u) ? -1.0f : 1.0f) * float(mant) * (1.0f / 16777216.0f);
   }
   if (exp == 31) {
     fb.u = sign | (0x7f800000u | (mant << 13));

@@ -1657,7 +1657,38 @@ impl Stage2Runner {
         full_logits: bool,
         hca: Option<&HcaStep<'_>>,
     ) -> Result<StepOutput, MetalError> {
-        self.step_impl(hidden, hc_residual, pos, k, full_logits, hca, None)
+        self.step_with_pre_prev(hidden, hc_residual, pos, k, full_logits, hca, None)
+    }
+
+    /// `step` with an explicit first-layer `pre_prev` (the previous
+    /// layer's FFN pre-mix, deepseek41.cpp:1044). In a split forward the
+    /// first Stage-2 layer (L33) must collapse with the Stage-1 layer-32
+    /// FFN pre-mix, NOT the layer-0 identity copy: `pre_prev_in`, when
+    /// supplied, is used for layer 0 only; layers 1.. chain the runner's
+    /// own previous-layer FFN pre-mixes as before. When `None`, the
+    /// legacy behavior applies (chained `self.pre_prev`, identity copy
+    /// at pos 0) — correct only for a stack starting at layer 0.
+    #[allow(clippy::too_many_arguments)] // step signature + pre_prev_in
+    pub fn step_with_pre_prev(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        k: usize,
+        full_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+        pre_prev_in: Option<&[f32]>,
+    ) -> Result<StepOutput, MetalError> {
+        self.step_impl(
+            hidden,
+            hc_residual,
+            pos,
+            k,
+            full_logits,
+            hca,
+            None,
+            pre_prev_in,
+        )
     }
 
     /// `step` plus capture of the `--bisect` intermediates (see
@@ -1673,6 +1704,22 @@ impl Stage2Runner {
         full_logits: bool,
         hca: Option<&HcaStep<'_>>,
     ) -> Result<(StepOutput, BisectTrace), MetalError> {
+        self.step_traced_with_pre_prev(hidden, hc_residual, pos, k, full_logits, hca, None)
+    }
+
+    /// `step_traced` with an explicit first-layer `pre_prev` (see
+    /// `step_with_pre_prev`).
+    #[allow(clippy::too_many_arguments)] // step signature + pre_prev_in
+    pub fn step_traced_with_pre_prev(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        k: usize,
+        full_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+        pre_prev_in: Option<&[f32]>,
+    ) -> Result<(StepOutput, BisectTrace), MetalError> {
         let mut trace = BisectTrace::default();
         let out = self.step_impl(
             hidden,
@@ -1682,6 +1729,7 @@ impl Stage2Runner {
             full_logits,
             hca,
             Some(&mut trace),
+            pre_prev_in,
         )?;
         Ok((out, trace))
     }
@@ -1696,6 +1744,7 @@ impl Stage2Runner {
         full_logits: bool,
         hca: Option<&HcaStep<'_>>,
         mut trace: Option<&mut BisectTrace>,
+        pre_prev_in: Option<&[f32]>,
     ) -> Result<StepOutput, MetalError> {
         let t0 = Instant::now();
         let mut timing = StepTiming::default();
@@ -1705,6 +1754,11 @@ impl Stage2Runner {
             };
         }
         let cfg = self.cfg;
+        if let Some(p) = pre_prev_in {
+            if p.len() != cfg.hc {
+                return Err(MetalError::bad_shape("step pre_prev_in", p.len(), cfg.hc));
+            }
+        }
         if hidden.len() != cfg.n_embd {
             return Err(MetalError::bad_shape(
                 "step hidden",
@@ -1809,7 +1863,19 @@ impl Stage2Runner {
             )?;
             self.write_f32(&arena_buf, post_s.offset, &post)?;
             self.write_f32(&arena_buf, comb_s.offset, &comb)?;
-            match &pre_prev {
+            // First layer: an explicit `pre_prev_in` (Stage-1's last FFN
+            // pre-mix, e.g. L32's for L33) wins over the chained state;
+            // otherwise chain `pre_prev`, identity-copy at pos 0 (layer 0
+            // of a fresh sequence), zero-weight fallback after that.
+            let first_pre: Option<&[f32]> = if li == 0 {
+                // Explicit pre_prev_in wins; otherwise chain the runner's
+                // previous-step FFN pre-mix (self.pre_prev, seeded into
+                // `pre_prev` above) — NOT the zero-weight fallback.
+                pre_prev_in.or(pre_prev.as_deref())
+            } else {
+                pre_prev.as_deref()
+            };
+            match first_pre {
                 Some(p) => {
                     self.write_f32(&arena_buf, pre_s.offset, p)?;
                     hc_pre_into(

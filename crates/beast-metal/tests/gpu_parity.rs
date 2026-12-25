@@ -195,6 +195,252 @@ fn gemm_iq3_xxs_parity() {
     iq_gemm_parity(QuantType::IQ3_XXS, 0x0303_0000_0000_00B3, 98);
 }
 
+fn resident_gemm_parity(wt: QuantType, n_rows: usize, n_cols: usize, seed: u64) {
+    use beast_metal::arena::Arena;
+    use beast_metal::kernels::ResidentWeight;
+    let Some(c) = ctx() else { return };
+    let m = 1usize;
+    let bb = wt.block_bytes();
+    let be = wt.block_elems();
+    let mut rng = Lcg(seed);
+    let mut w = vec![0u8; n_rows * (n_cols / be) * bb];
+    rng.fill_bytes(&mut w);
+    // Scale halves at the block layout offsets used by the IQ/K tests.
+    match wt {
+        QuantType::Q6_K => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 208, 0.5);
+            }
+        }
+        QuantType::Q5_K => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 0, 0.5);
+                set_half(blk, 2, 0.25);
+            }
+        }
+        _ => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 0, 0.5);
+            }
+        }
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let rw = ResidentWeight::upload(&c, wt, &w, n_rows, n_cols).unwrap();
+    let mut arena = Arena::new(&c, 1 << 20).unwrap();
+    let x_slice = arena.alloc(m * n_cols * 4, 16).unwrap();
+    let arena_buf = arena.buffer().clone();
+    c.buffer_write(
+        &arena_buf,
+        &beast_metal::context::f32_bytes(&x),
+        x_slice.offset,
+    )
+    .unwrap();
+    let y_slice = arena.alloc(m * n_rows * 4, 16).unwrap();
+    kernels::gemm_resident(
+        &c,
+        &rw,
+        &arena_buf,
+        x_slice.offset,
+        m,
+        &arena_buf,
+        y_slice.offset,
+        &mut arena,
+    )
+    .unwrap();
+    let mut bytes = vec![0u8; m * n_rows * 4];
+    c.buffer_read(&arena_buf, &mut bytes, y_slice.offset)
+        .unwrap();
+    let got: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|ch| f32::from_bits(u32::from_le_bytes(*ch)))
+        .collect();
+    assert_parity(
+        &got,
+        &gemm_ref(wt, &w, n_rows, n_cols, &x, m),
+        &format!("gemm_resident {wt:?} {n_rows}x{n_cols}"),
+    );
+}
+
+#[test]
+fn gemm_resident_real_q6_k_from_shard() {
+    // Model-gated: BEAST_MODEL_DIR=/Volumes/Work/Models/DeepSeek-1214-Stage2.
+    // Real Q6_K bytes via upload_file vs CPU gemm_cpu on the same bytes.
+    use beast_metal::arena::Arena;
+    use beast_metal::kernels::ResidentWeight;
+    let Ok(dir) = std::env::var("BEAST_MODEL_DIR") else {
+        eprintln!("BEAST_MODEL_DIR unset, skipping real-shard Q6_K test");
+        return;
+    };
+    let Some(c) = ctx() else { return };
+    let loaded =
+        beast_metal::gguf_stage2::load_stage2(std::path::Path::new(&dir), 33, 40, u64::MAX / 2)
+            .unwrap();
+    let d = loaded.get("blk.33.attn_q_a.weight").unwrap();
+    let (rows, cols) = d.matrix_shape().unwrap();
+    let w = d.read_bytes().unwrap();
+    eprintln!(
+        "real Q6_K: rows={rows} cols={cols} bytes={} first_block_d_u16={}",
+        w.len(),
+        u16::from_le_bytes([w[208], w[209]])
+    );
+    let mut rng = Lcg(0x6A6A_0000_0000_0001);
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32(-1.0, 1.0) * 0.027).collect();
+    let rw = ResidentWeight::upload_file(
+        &c,
+        &d.path,
+        d.file_offset,
+        d.nbytes,
+        QuantType::Q6_K,
+        rows,
+        cols,
+    )
+    .unwrap();
+    let mut arena = Arena::new(&c, 1 << 20).unwrap();
+    let x_slice = arena.alloc(cols * 4, 16).unwrap();
+    let arena_buf = arena.buffer().clone();
+    c.buffer_write(
+        &arena_buf,
+        &beast_metal::context::f32_bytes(&x),
+        x_slice.offset,
+    )
+    .unwrap();
+    let y_slice = arena.alloc(rows * 4, 16).unwrap();
+    kernels::gemm_resident(
+        &c,
+        &rw,
+        &arena_buf,
+        x_slice.offset,
+        1,
+        &arena_buf,
+        y_slice.offset,
+        &mut arena,
+    )
+    .unwrap();
+    let mut bytes = vec![0u8; rows * 4];
+    c.buffer_read(&arena_buf, &mut bytes, y_slice.offset)
+        .unwrap();
+    let got: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|ch| f32::from_bits(u32::from_le_bytes(*ch)))
+        .collect();
+    let want = gemm_ref(QuantType::Q6_K, &w, rows, cols, &x, 1);
+    eprintln!(
+        "real Q6_K got[..6]={:?} want[..6]={:?} got_norm={:.4} want_norm={:.4}",
+        &got[..6.min(got.len())],
+        &want[..6.min(want.len())],
+        got.iter().map(|v| v * v).sum::<f32>().sqrt(),
+        want.iter().map(|v| v * v).sum::<f32>().sqrt()
+    );
+    assert_parity(&got, &want, "gemm_resident real blk.33.attn_q_a Q6_K");
+}
+
+#[test]
+fn upload_file_roundtrip() {
+    use beast_metal::kernels::ResidentWeight;
+    let Some(c) = ctx() else { return };
+    let mut rng = Lcg(0xF1E_0000_0000_0001);
+    // Q6_K, 3 rows x 512 cols: 3 * 2 blocks * 210 bytes.
+    let payload: Vec<u8> = (0..1260).map(|_| rng.next_u64() as u8).collect();
+    let path = std::env::temp_dir().join("beast_upload_file_test.bin");
+    let mut file = std::fs::File::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, &[0xAAu8; 1000]).unwrap();
+    std::io::Write::write_all(&mut file, &payload).unwrap();
+    drop(file);
+    let rw = ResidentWeight::upload_file(
+        &c,
+        &path,
+        1000,
+        payload.len() as u64,
+        QuantType::Q6_K,
+        3,
+        512,
+    )
+    .unwrap();
+    let mut back = vec![0u8; payload.len()];
+    c.buffer_read(&rw.buffer, &mut back, 0).unwrap();
+    assert_eq!(
+        back, payload,
+        "upload_file buffer contents differ from file"
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn gemm_resident_q6_k_parity() {
+    resident_gemm_parity(QuantType::Q6_K, 3, 512, 0x606_0000_0000_00A1);
+}
+
+#[test]
+fn gemm_resident_q6_k_subnormal_d() {
+    // Regression: real UD Q6_K blocks carry subnormal fp16 d scales
+    // (e.g. 0x815A). `half_bits_to_float` mapped subnormals onto float
+    // subnormal bit patterns (2^-125 too small), so every Q6_K GEMM
+    // on real shards returned exactly 0. Normal d (0.5 in the other
+    // tests) masked it.
+    use beast_metal::arena::Arena;
+    use beast_metal::kernels::ResidentWeight;
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2usize, 3usize, 512usize);
+    let bb = QuantType::Q6_K.block_bytes();
+    let mut rng = Lcg(0x606_0000_0000_00A3);
+    let mut w = vec![0u8; n_rows * (n_cols / 256) * bb];
+    rng.fill_bytes(&mut w);
+    for blk in w.chunks_exact_mut(bb) {
+        blk[208..210].copy_from_slice(&0x815A_u16.to_le_bytes());
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let rw = ResidentWeight::upload(&c, QuantType::Q6_K, &w, n_rows, n_cols).unwrap();
+    let mut arena = Arena::new(&c, 1 << 16).unwrap();
+    let x_slice = arena.alloc(m * n_cols * 4, 16).unwrap();
+    let arena_buf = arena.buffer().clone();
+    c.buffer_write(
+        &arena_buf,
+        &beast_metal::context::f32_bytes(&x),
+        x_slice.offset,
+    )
+    .unwrap();
+    let y_slice = arena.alloc(m * n_rows * 4, 16).unwrap();
+    kernels::gemm_resident(
+        &c,
+        &rw,
+        &arena_buf,
+        x_slice.offset,
+        m,
+        &arena_buf,
+        y_slice.offset,
+        &mut arena,
+    )
+    .unwrap();
+    let mut bytes = vec![0u8; m * n_rows * 4];
+    c.buffer_read(&arena_buf, &mut bytes, y_slice.offset)
+        .unwrap();
+    let got: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|ch| f32::from_bits(u32::from_le_bytes(*ch)))
+        .collect();
+    assert_parity(
+        &got,
+        &gemm_ref(QuantType::Q6_K, &w, n_rows, n_cols, &x, m),
+        "gemm_resident Q6_K subnormal d",
+    );
+}
+
+#[test]
+fn gemm_resident_q6_k_real_wo_a_geometry() {
+    // wo_a shape on real shards: rows=8192 (8 groups x 1024), cols=4096.
+    resident_gemm_parity(QuantType::Q6_K, 8192, 4096, 0x606_0000_0000_00A2);
+}
+
 #[test]
 fn gemm_resident_expert_stack_byte_offset() {
     // Regression: 3-D expert stacks share one MTLBuffer and are
