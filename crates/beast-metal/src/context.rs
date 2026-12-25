@@ -21,6 +21,8 @@ pub const KERNEL_NAMES: &[&str] = &[
     "gemm_iq2_xxs",
     "gemm_iq3_xxs",
     "gemm_iq2_s",
+    "gemm_f32_m1",
+    "gemm_bf16_m1",
     "gemm_q8_0_m1",
     "gemm_q6_k_m1",
     "gemm_q5_k_m1",

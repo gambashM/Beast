@@ -470,6 +470,58 @@ kernel void gemm_bf16(const device ushort *w [[buffer(0)]], const device ushort 
   y[mi * n_rows + r] = acc;
 }
 
+// m == 1 simdgroup GEMVs for F32/BF16: one simdgroup per output row,
+// lanes stride over k, partials reduce through threadgroup memory in
+// ascending lane order. params: [n_rows, n_cols, w_off_lo, w_off_hi].
+kernel void gemm_f32_m1(const device float *w [[buffer(0)]], const device float *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
+                        const uint3 tg [[threadgroup_position_in_grid]],
+                        const uint3 tid [[thread_position_in_threadgroup]],
+                        const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device float *wrow = w + w_off / 4u + uint(r) * n_cols;
+    for (uint k = lane; k < n_cols; k += 32u) {
+      partial += wrow[k] * x[k];
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = s;
+  }
+}
+
+kernel void gemm_bf16_m1(const device ushort *w [[buffer(0)]], const device ushort *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
+                         const uint3 tg [[threadgroup_position_in_grid]],
+                         const uint3 tid [[thread_position_in_threadgroup]],
+                         const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    for (uint k = lane; k < n_cols; k += 32u) {
+      partial += bf16_bits_to_float(w[w_off / 2u + uint(r) * n_cols + k]) * bf16_bits_to_float(x[k]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = s;
+  }
+}
+
 // --- Per-block helpers (shared by scalar and *_m1 kernels) ---
 // Each returns the float contribution of ONE weight block for m == 1
 // (act_d_b is the already-selected activation scale for that block).
@@ -565,6 +617,69 @@ static float q5_k_block(const device uchar *wb, const device uchar *arow, float 
     sumf += d * float(int(scales[g]) * isum) - dmin * float(int(mins[g]) * asum);
   }
   return sumf;
+}
+
+// Q6_K block split into 8 sub-blocks of 32 elements for the *_m1
+// kernels (a 256-element block alone leaves most lanes idle when a row
+// has few blocks, e.g. 5 for K=1280). Sub-block s covers elements
+// [32s, 32s+32): pass s/4, quarter s%4 of the q6 decode.
+static float q6_k_sub(const device uchar *wb, uint s, const device uchar *arow, float act_d_b) {
+  const uint pass = s >> 2u, q = s & 3u;
+  const uint q4o = pass * 64u + ((q & 1u) != 0u ? 32u : 0u);
+  const uint qho = 128u + pass * 32u;
+  const uint shift = 2u * q;
+  const uint g0 = pass * 8u + q * 2u;
+  const float d = half_bits_to_float(load_u16_le(wb + 208)) * act_d_b;
+  float sumf = 0.0f;
+  for (uint h = 0; h < 2u; ++h) {
+    int isum = 0;
+    for (uint l = 0; l < 16u; ++l) {
+      uint v = (q >= 2u) ? (uint(wb[q4o + h * 16u + l]) >> 4)
+                         : (uint(wb[q4o + h * 16u + l]) & 0xFu);
+      v |= ((uint(wb[qho + h * 16u + l]) >> shift) & 3u) << 4;
+      isum += s8_from_uchar(arow[h * 16u + l]) * (int(v) - 32);
+    }
+    sumf += d * float(s8_from_uchar(wb[192 + g0 + h]) * isum);
+  }
+  return sumf;
+}
+
+// Q5_K block split into 8 sub-blocks of 32 elements (one scale/min
+// group each) for the *_m1 kernels. Sub-block s: j = s/2 selects the
+// 32-byte qs slice; s%2 selects the low/high nibble and the qh
+// bit mask position.
+static float q5_k_sub(const device uchar *wb, uint s, const device uchar *arow, float act_d_b) {
+  const uint j = s >> 1u, h = s & 1u;
+  const uint q4o = j * 32u;
+  const uint mmask = 1u << (2u * j + h);
+  const device uchar *s12 = wb + 4;
+  uint utmp0 = load_u32_le(s12);
+  uint utmp1 = load_u32_le(s12 + 4);
+  uint utmp2 = load_u32_le(s12 + 8);
+  uint utmp3 = ((utmp2 >> 4) & 0x0f0f0f0fu) | (((utmp1 >> 6) & 0x03030303u) << 4);
+  uint uaux = utmp1 & 0x3f3f3f3fu;
+  utmp1 = (utmp2 & 0x0f0f0f0fu) | (((utmp0 >> 6) & 0x03030303u) << 4);
+  utmp2 = uaux;
+  utmp0 &= 0x3f3f3f3fu;
+  uint scale, minv;
+  if (s < 4u) {
+    scale = (utmp0 >> (8u * s)) & 0xffu;
+    minv = (utmp2 >> (8u * s)) & 0xffu;
+  } else {
+    scale = (utmp1 >> (8u * (s - 4u))) & 0xffu;
+    minv = (utmp3 >> (8u * (s - 4u))) & 0xffu;
+  }
+  float d = half_bits_to_float(load_u16_le(wb)) * act_d_b;
+  float dmin = half_bits_to_float(load_u16_le(wb + 2)) * act_d_b;
+  int isum = 0, asum = 0;
+  for (uint l = 0; l < 32u; ++l) {
+    uint v = (h == 0u) ? (uint(wb[48 + q4o + l]) & 0xFu) : (uint(wb[48 + q4o + l]) >> 4);
+    if (wb[16 + l] & mmask) v += 16u;
+    int aq = s8_from_uchar(arow[l]);
+    isum += aq * int(v);
+    asum += aq;
+  }
+  return d * float(int(scale) * isum) - dmin * float(int(minv) * asum);
 }
 
 // IQ blocks split into 8 sub-blocks of 32 elements; each helper returns
@@ -786,9 +901,9 @@ kernel void gemm_iq3_xxs(const device uchar *w [[buffer(0)]], const device uchar
 }
 
 // --- m == 1 simdgroup GEMVs: one threadgroup (128 threads) = 4
-// simdgroups, one simdgroup per output row. Lanes stride over weight
-// blocks (Q6_K/Q5_K/Q8_0) or 32-element sub-blocks (IQ types, so all
-// 32 lanes stay busy on a 20-block row). Partials reduce through
+// simdgroups, one simdgroup per output row. Lanes stride over
+// 32-element sub-blocks (Q6_K/Q5_K/IQ types, so all 32 lanes stay
+// busy even on a 5-block row) or weight blocks (Q8_0). Partials reduce through
 // threadgroup memory in ascending lane order (deterministic, and
 // avoids relying on simd_sum convergence on this toolchain).
 // params: [n_rows, n_cols, w_off_lo, w_off_hi].
@@ -828,14 +943,15 @@ kernel void gemm_q6_k_m1(const device uchar *w [[buffer(0)]], const device uchar
                          const uint lane [[thread_index_in_simdgroup]]) {
   const uint n_rows = params[0], n_cols = params[1];
   const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
-  const uint n_blocks = n_cols / 256u;
+  const uint n_units = (n_cols / 256u) * 8u;
   const uint r = tg.x * 4u + tid.x / 32u;
   threadgroup float tg_partial[128];
   float partial = 0.0f;
   if (r < n_rows) {
-    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 210u;
-    for (uint b = lane; b < n_blocks; b += 32u) {
-      partial += q6_k_block(wrow + b * 210u, act_qs + b * 256u, act_d[b]);
+    const device uchar *wrow = w + w_off + uint(r) * (n_cols / 256u) * 210u;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u >> 3u;
+      partial += q6_k_sub(wrow + b * 210u, u & 7u, act_qs + b * 256u + (u & 7u) * 32u, act_d[b]);
     }
   }
   tg_partial[tid.x] = partial;
@@ -855,14 +971,15 @@ kernel void gemm_q5_k_m1(const device uchar *w [[buffer(0)]], const device uchar
                          const uint lane [[thread_index_in_simdgroup]]) {
   const uint n_rows = params[0], n_cols = params[1];
   const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
-  const uint n_blocks = n_cols / 256u;
+  const uint n_units = (n_cols / 256u) * 8u;
   const uint r = tg.x * 4u + tid.x / 32u;
   threadgroup float tg_partial[128];
   float partial = 0.0f;
   if (r < n_rows) {
-    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 176u;
-    for (uint b = lane; b < n_blocks; b += 32u) {
-      partial += q5_k_block(wrow + b * 176u, act_qs + b * 256u, act_d[b]);
+    const device uchar *wrow = w + w_off + uint(r) * (n_cols / 256u) * 176u;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u >> 3u;
+      partial += q5_k_sub(wrow + b * 176u, u & 7u, act_qs + b * 256u + (u & 7u) * 32u, act_d[b]);
     }
   }
   tg_partial[tid.x] = partial;
@@ -1021,35 +1138,54 @@ kernel void attn_decode_hca(const device float *q [[buffer(0)]], const device fl
   }
 }
 
-// params: [n, eps_bits, rows]. One thread per row; sequential f32
-// accumulation (Metal has no double — see header note). Grid is padded
-// to a threadgroup multiple, so out-of-range rows return immediately.
+// params: [n, eps_bits, rows]. One threadgroup (128 threads) per row:
+// lanes stride over the row, partial sums reduce through threadgroup
+// memory in ascending lane order (deterministic), then each thread
+// writes its strided elements. (Metal has no double - see header note.)
 kernel void rmsnorm(const device float *x [[buffer(0)]], device float *y [[buffer(1)]],
                     const device uint *params [[buffer(2)]],
-                    const uint row [[thread_position_in_grid]]) {
+                    const uint3 tg [[threadgroup_position_in_grid]],
+                    const uint3 tid [[thread_position_in_threadgroup]]) {
   const uint n = params[0];
-  if (row >= params[2]) return;
-  float sum = 0.0f;
-  const device float *xr = x + uint(row) * n;
-  for (uint i = 0; i < n; ++i) sum += xr[i] * xr[i];
-  float scale = 1.0f / sqrt(sum / float(n) + uint_bits_to_float(params[1]));
-  device float *yr = y + uint(row) * n;
-  for (uint i = 0; i < n; ++i) yr[i] = xr[i] * scale;
+  if (tg.x >= params[2]) return;
+  const device float *xr = x + uint(tg.x) * n;
+  float partial = 0.0f;
+  for (uint i = tid.x; i < n; i += 128u) partial += xr[i] * xr[i];
+  threadgroup float tg_partial[128];
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid.x == 0) {
+    float sum = 0.0f;
+    for (uint j = 0; j < 128u; ++j) sum += tg_partial[j];
+    tg_partial[0] = 1.0f / sqrt(sum / float(n) + uint_bits_to_float(params[1]));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float *yr = y + uint(tg.x) * n;
+  for (uint i = tid.x; i < n; i += 128u) yr[i] = xr[i] * tg_partial[0];
 }
 
 // params: [n, eps_bits, rows]. Fused RMSNorm + weight multiply:
 // out = w[i] * (x[i] * scale), preserving beast-native op order.
 kernel void rmsnorm_weighted(const device float *x [[buffer(0)]], const device float *w [[buffer(1)]],
                              device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
-                             const uint row [[thread_position_in_grid]]) {
+                             const uint3 tg [[threadgroup_position_in_grid]],
+                             const uint3 tid [[thread_position_in_threadgroup]]) {
   const uint n = params[0];
-  if (row >= params[2]) return;
-  float sum = 0.0f;
-  const device float *xr = x + uint(row) * n;
-  for (uint i = 0; i < n; ++i) sum += xr[i] * xr[i];
-  float scale = 1.0f / sqrt(sum / float(n) + uint_bits_to_float(params[1]));
-  device float *yr = y + uint(row) * n;
-  for (uint i = 0; i < n; ++i) yr[i] = w[i] * (xr[i] * scale);
+  if (tg.x >= params[2]) return;
+  const device float *xr = x + uint(tg.x) * n;
+  float partial = 0.0f;
+  for (uint i = tid.x; i < n; i += 128u) partial += xr[i] * xr[i];
+  threadgroup float tg_partial[128];
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid.x == 0) {
+    float sum = 0.0f;
+    for (uint j = 0; j < 128u; ++j) sum += tg_partial[j];
+    tg_partial[0] = 1.0f / sqrt(sum / float(n) + uint_bits_to_float(params[1]));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float *yr = y + uint(tg.x) * n;
+  for (uint i = tid.x; i < n; i += 128u) yr[i] = w[i] * (xr[i] * tg_partial[0]);
 }
 
 // params: [len, limit_bits]
@@ -1254,12 +1390,16 @@ kernel void rope(device float *row [[buffer(0)]], const device float *cache [[bu
   row[r * params[1] + i0 + 1] = x0 * s + x1 * c;
 }
 
-// params: [pos, head_dim]. Copies one kv row from src into kv[pos].
+// params: [pos, head_dim, round_f16]. Copies one kv row from src into
+// kv[pos]; when round_f16 != 0 the value is rounded through f16 first
+// (round-to-nearest-even, matching the host f16_round helper).
 kernel void kv_append(const device float *src [[buffer(0)]], device float *kv [[buffer(1)]],
                       const device uint *params [[buffer(2)]],
                       const uint d [[thread_position_in_grid]]) {
   if (d >= params[1]) return;
-  kv[params[0] * params[1] + d] = src[d];
+  float v = src[d];
+  if (params[2] != 0) v = float(half(v));
+  kv[params[0] * params[1] + d] = v;
 }
 
 // params: [n_head, head_dim, n_keys, n_swa, kq_scale_bits]. One thread per

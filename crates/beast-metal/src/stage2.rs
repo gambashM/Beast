@@ -187,11 +187,14 @@ impl Stage2Config {
                 "stage2 config: max_seq must be 1..=1024",
             ));
         }
+        // `indexer_layer >= n_layers` is allowed: a partial stack that
+        // ends before the indexer layer (e.g. 33..34) never takes the
+        // `li == indexer_layer` branch and consumes external `topk32`
+        // for every layer, exactly as L33-35 do in the full stack.
         if self.hca
             && (self.indexer_n_head == 0
                 || self.indexer_head_dim == 0
                 || self.indexer_top_k == 0
-                || self.indexer_layer >= self.n_layers
                 || self.indexer_head_dim < self.n_rot)
         {
             return Err(MetalError::invalid("stage2 config: bad indexer geometry"));
@@ -1788,7 +1791,6 @@ impl Stage2Runner {
         let ffn_out = self.arena_alloc(cfg.n_embd)?;
         let attn_raw = self.arena_alloc(cfg.n_head * cfg.head_dim)?;
         let oa2d = self.arena_alloc(cfg.o_groups * cfg.o_lora_rank)?;
-        let oa2d_tmp = self.arena_alloc(cfg.o_groups * cfg.o_lora_rank)?;
         let qr = self.arena_alloc(cfg.q_lora_rank)?;
         let kv_row = self.arena_alloc(cfg.head_dim)?;
         let gate = self.arena_alloc(cfg.n_ff)?;
@@ -2009,11 +2011,6 @@ impl Stage2Runner {
                 false,
                 &mut self.arena,
             )?;
-            let mut kv_host = self.read_f32(&arena_buf, kv_row.offset, cfg.head_dim)?;
-            for v in kv_host.iter_mut() {
-                *v = f16_round(*v);
-            }
-            self.write_f32(&arena_buf, kv_row.offset, &kv_host)?;
             kv_append(
                 &self.ctx,
                 &arena_buf,
@@ -2022,6 +2019,7 @@ impl Stage2Runner {
                 0,
                 pos,
                 cfg.head_dim,
+                true,
             )?;
             // Attention + inverse RoPE
             if cfg.hca {
@@ -2160,27 +2158,27 @@ impl Stage2Runner {
                 true,
                 &mut self.arena,
             )?;
-            // wo_a per group: the kernel computes ALL rows from one group's
-            // input, so copy only this group's rows out of the tmp buffer.
+            // wo_a per group: dispatch only this group's output rows via
+            // a sliced `ResidentWeight` view (byte_offset advanced by
+            // g*o_lora_rank rows) writing directly into oa2d - no full
+            // 8192-row GEMM per group, no host readback/copy.
             let hpg = cfg.n_head / cfg.o_groups;
-            let mut oa2d_host = vec![0.0f32; cfg.o_groups * cfg.o_lora_rank];
             for g in 0..cfg.o_groups {
+                let mut wo_a_g = layer.wo_a.clone();
+                wo_a_g.n_rows = cfg.o_lora_rank;
+                wo_a_g.byte_offset +=
+                    g as u64 * cfg.o_lora_rank as u64 * layer.wo_a.row_bytes() as u64;
                 gemm_resident(
                     &self.ctx,
-                    &layer.wo_a,
+                    &wo_a_g,
                     &arena_buf,
                     attn_raw.offset + g * hpg * cfg.head_dim * 4,
                     1,
                     &arena_buf,
-                    oa2d_tmp.offset,
+                    oa2d.offset + g * cfg.o_lora_rank * 4,
                     &mut self.arena,
                 )?;
-                let full =
-                    self.read_f32(&arena_buf, oa2d_tmp.offset, cfg.o_groups * cfg.o_lora_rank)?;
-                oa2d_host[g * cfg.o_lora_rank..(g + 1) * cfg.o_lora_rank]
-                    .copy_from_slice(&full[g * cfg.o_lora_rank..(g + 1) * cfg.o_lora_rank]);
             }
-            self.write_f32(&arena_buf, oa2d.offset, &oa2d_host)?;
             gemm_resident(
                 &self.ctx,
                 &layer.wo_b,

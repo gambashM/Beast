@@ -171,17 +171,31 @@ pub fn gemm(
         QuantType::F32 => {
             let wb = upload(ctx, w)?;
             let xb = upload_f32(ctx, x)?;
-            ctx.dispatch_sync(
-                "gemm_f32",
-                &[
-                    BufferBinding::new(wb, 0),
-                    BufferBinding::new(xb, 1),
-                    BufferBinding::new(y.clone(), 2),
-                ],
-                &[m as u32, n_rows as u32, n_cols as u32],
-                grid,
-                128,
-            )?;
+            if m == 1 {
+                ctx.dispatch_sync(
+                    "gemm_f32_m1",
+                    &[
+                        BufferBinding::new(wb, 0),
+                        BufferBinding::new(xb, 1),
+                        BufferBinding::new(y.clone(), 2),
+                    ],
+                    &[n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(n_rows, 4) * 128,
+                    128,
+                )?;
+            } else {
+                ctx.dispatch_sync(
+                    "gemm_f32",
+                    &[
+                        BufferBinding::new(wb, 0),
+                        BufferBinding::new(xb, 1),
+                        BufferBinding::new(y.clone(), 2),
+                    ],
+                    &[m as u32, n_rows as u32, n_cols as u32],
+                    grid,
+                    128,
+                )?;
+            }
         }
         QuantType::BF16 => {
             let mut xb_bytes = Vec::with_capacity(x.len() * 2);
@@ -190,17 +204,31 @@ pub fn gemm(
             }
             let wb = upload(ctx, w)?;
             let xb = upload(ctx, &xb_bytes)?;
-            ctx.dispatch_sync(
-                "gemm_bf16",
-                &[
-                    BufferBinding::new(wb, 0),
-                    BufferBinding::new(xb, 1),
-                    BufferBinding::new(y.clone(), 2),
-                ],
-                &[m as u32, n_rows as u32, n_cols as u32],
-                grid,
-                128,
-            )?;
+            if m == 1 {
+                ctx.dispatch_sync(
+                    "gemm_bf16_m1",
+                    &[
+                        BufferBinding::new(wb, 0),
+                        BufferBinding::new(xb, 1),
+                        BufferBinding::new(y.clone(), 2),
+                    ],
+                    &[n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(n_rows, 4) * 128,
+                    128,
+                )?;
+            } else {
+                ctx.dispatch_sync(
+                    "gemm_bf16",
+                    &[
+                        BufferBinding::new(wb, 0),
+                        BufferBinding::new(xb, 1),
+                        BufferBinding::new(y.clone(), 2),
+                    ],
+                    &[m as u32, n_rows as u32, n_cols as u32],
+                    grid,
+                    128,
+                )?;
+            }
         }
         QuantType::Q8_0
         | QuantType::Q5_K
@@ -266,7 +294,7 @@ pub fn rmsnorm(ctx: &MetalContext, x: &[f32], n: usize, eps: f32) -> Result<Vec<
             BufferBinding::new(y.clone(), 1),
         ],
         &[n as u32, eps.to_bits(), rows as u32],
-        round_up(rows, 128),
+        rows * 128,
         128,
     )?;
     read_f32(ctx, &y, x.len())
@@ -293,7 +321,7 @@ pub fn rmsnorm_weighted(
             BufferBinding::new(y.clone(), 2),
         ],
         &[n as u32, eps.to_bits(), rows as u32],
-        round_up(rows, 128),
+        rows * 128,
         128,
     )?;
     read_f32(ctx, &y, x.len())
@@ -649,19 +677,11 @@ pub fn gemm_resident(
     if m == 0 {
         return Err(MetalError::invalid("gemm_resident: m == 0"));
     }
-    if w.byte_offset != 0
-        && !matches!(
-            w.wt,
-            QuantType::Q8_0
-                | QuantType::Q5_K
-                | QuantType::Q6_K
-                | QuantType::IQ2_XXS
-                | QuantType::IQ3_XXS
-                | QuantType::IQ2_S
-        )
-    {
+    // Quantized scalar kernels take [lo, hi] offsets for any m; the
+    // F32/BF16 *_m1 kernels do too, but their scalar paths do not.
+    if w.byte_offset != 0 && m != 1 && matches!(w.wt, QuantType::F32 | QuantType::BF16) {
         return Err(MetalError::invalid(
-            "gemm_resident: byte_offset only supported for quantized weights",
+            "gemm_resident: byte_offset for F32/BF16 only supported for m == 1",
         ));
     }
     let (n_rows, n_cols) = (w.n_rows, w.n_cols);
@@ -676,33 +696,76 @@ pub fn gemm_resident(
     ];
     match w.wt {
         QuantType::F32 => {
-            ctx.dispatch_sync(
-                "gemm_f32",
-                &[
-                    BufferBinding::new(w.buffer.clone(), 0),
-                    BufferBinding::at(x.clone(), x_off, 1),
-                    BufferBinding::at(y.clone(), y_off, 2),
-                ],
-                params,
-                grid,
-                128,
-            )?;
+            // *_m1 for wide rows, and whenever byte_offset != 0 (the
+            // scalar F32/BF16 kernels take no weight offset; the *_m1
+            // kernels do). Narrow offset-free GEMMs keep the scalar
+            // kernel (the m=1 reduction was not bit-stable against the
+            // scalar path in the Stage-2 arena layout).
+            if m == 1 && (n_cols >= 1024 || w.byte_offset != 0) {
+                ctx.dispatch_sync(
+                    "gemm_f32_m1",
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(x.clone(), x_off, 1),
+                        BufferBinding::at(y.clone(), y_off, 2),
+                    ],
+                    &[
+                        n_rows as u32,
+                        n_cols as u32,
+                        w.byte_offset as u32,
+                        (w.byte_offset >> 32) as u32,
+                    ],
+                    round_up(n_rows, 4) * 128,
+                    128,
+                )?;
+            } else {
+                ctx.dispatch_sync(
+                    "gemm_f32",
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(x.clone(), x_off, 1),
+                        BufferBinding::at(y.clone(), y_off, 2),
+                    ],
+                    params,
+                    grid,
+                    128,
+                )?;
+            }
         }
         QuantType::BF16 => {
             // Activation must be bf16 bits; caller stores bf16-converted
             // bytes in the arena slice. (Used by the GGUF indexer path;
             // the synthetic runner uses F32 weights.)
-            ctx.dispatch_sync(
-                "gemm_bf16",
-                &[
-                    BufferBinding::new(w.buffer.clone(), 0),
-                    BufferBinding::at(x.clone(), x_off, 1),
-                    BufferBinding::at(y.clone(), y_off, 2),
-                ],
-                params,
-                grid,
-                128,
-            )?;
+            if m == 1 && (n_cols >= 1024 || w.byte_offset != 0) {
+                ctx.dispatch_sync(
+                    "gemm_bf16_m1",
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(x.clone(), x_off, 1),
+                        BufferBinding::at(y.clone(), y_off, 2),
+                    ],
+                    &[
+                        n_rows as u32,
+                        n_cols as u32,
+                        w.byte_offset as u32,
+                        (w.byte_offset >> 32) as u32,
+                    ],
+                    round_up(n_rows, 4) * 128,
+                    128,
+                )?;
+            } else {
+                ctx.dispatch_sync(
+                    "gemm_bf16",
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(x.clone(), x_off, 1),
+                        BufferBinding::at(y.clone(), y_off, 2),
+                    ],
+                    params,
+                    grid,
+                    128,
+                )?;
+            }
         }
         QuantType::Q8_0
         | QuantType::Q5_K
@@ -837,7 +900,7 @@ pub fn rmsnorm_into(
             BufferBinding::at(y.clone(), y_off, 1),
         ],
         &[n as u32, eps.to_bits(), rows as u32],
-        round_up(rows, 128),
+        rows * 128,
         128,
     )
 }
@@ -866,7 +929,7 @@ pub fn rmsnorm_weighted_into(
             BufferBinding::at(y.clone(), y_off, 2),
         ],
         &[n as u32, eps.to_bits(), rows as u32],
-        round_up(rows, 128),
+        rows * 128,
         128,
     )
 }
@@ -996,6 +1059,7 @@ pub fn rope_into(
 }
 
 /// Append one kv row (from `src` slice) into `kv` at `pos`.
+#[allow(clippy::too_many_arguments)]
 pub fn kv_append(
     ctx: &MetalContext,
     src: &crate::ffi::Buffer,
@@ -1004,6 +1068,7 @@ pub fn kv_append(
     kv_off: usize,
     pos: usize,
     head_dim: usize,
+    round_f16: bool,
 ) -> Result<(), MetalError> {
     ctx.dispatch_sync(
         "kv_append",
@@ -1011,7 +1076,7 @@ pub fn kv_append(
             BufferBinding::at(src.clone(), src_off, 0),
             BufferBinding::at(kv.clone(), kv_off, 1),
         ],
-        &[pos as u32, head_dim as u32],
+        &[pos as u32, head_dim as u32, round_f16 as u32],
         round_up(head_dim, 128),
         128,
     )
