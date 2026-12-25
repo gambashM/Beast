@@ -29,6 +29,8 @@ pub mod transport;
 #[cfg(target_os = "macos")]
 pub mod arena;
 #[cfg(target_os = "macos")]
+pub mod bisect;
+#[cfg(target_os = "macos")]
 pub mod context;
 #[cfg(target_os = "macos")]
 pub mod ffi;

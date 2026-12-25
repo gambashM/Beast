@@ -474,7 +474,7 @@ kernel void gemm_q8_0(const device uchar *w [[buffer(0)]], const device uchar *a
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 32u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
@@ -507,7 +507,7 @@ kernel void gemm_q6_k(const device uchar *w [[buffer(0)]], const device uchar *a
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
@@ -558,7 +558,7 @@ kernel void gemm_q5_k(const device uchar *w [[buffer(0)]], const device uchar *a
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
@@ -632,7 +632,7 @@ kernel void gemm_iq2_xxs(const device uchar *w [[buffer(0)]], const device uchar
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
@@ -680,7 +680,7 @@ kernel void gemm_iq2_s(const device uchar *w [[buffer(0)]], const device uchar *
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;
@@ -740,7 +740,7 @@ kernel void gemm_iq3_xxs(const device uchar *w [[buffer(0)]], const device uchar
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   // params[3..5): u64 byte offset of this matrix inside a shared
   // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
-  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[4]);
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
   const uint mi = tid / n_rows;

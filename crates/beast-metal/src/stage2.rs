@@ -1073,6 +1073,44 @@ struct ResidentLayer {
     idx_proj: Option<ResidentWeight>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StepTiming {
+    /// Attention sublayer (Q/KV projections, attn decode, RoPE, wo_a/wo_b).
+    pub attn_us: u64,
+    pub router_us: u64,
+    /// Routed-expert GEMMs + SwiGLU (the IQ stacks).
+    pub routed_us: u64,
+    pub shared_us: u64,
+    /// HC mixes / hc_pre / hc_post + the head collapse/norm.
+    pub hc_us: u64,
+    /// Output-weight GEMM + logits readback (excludes `topk_us`).
+    pub head_us: u64,
+}
+
+impl StepTiming {
+    pub fn total_us(&self) -> u64 {
+        self.attn_us + self.router_us + self.routed_us + self.shared_us + self.hc_us + self.head_us
+    }
+}
+
+/// GPU intermediates captured by `step_traced` for the `--bisect` diff
+/// against a `BMTBIS1` reference dump (see `bisect.rs`). Semantics match
+/// the native trace dumps in `beast-native/src/engine.rs`:
+/// `l33_attn` = wo_b output, `l33_ffn` = moe+shared pre-hc_post,
+/// `l33_router_sel` = expert ids (as f32) then weights,
+/// `layer_outs` = post-FFN hc_post residual per absolute layer,
+/// `final_cur` = head hc_pre output pre-norm, `final_last` = post
+/// output_norm.
+#[derive(Debug, Default)]
+pub struct BisectTrace {
+    pub l33_attn: Option<Vec<f32>>,
+    pub l33_ffn: Option<Vec<f32>>,
+    pub l33_router_sel: Option<Vec<f32>>,
+    pub layer_outs: Vec<(usize, Vec<f32>)>,
+    pub final_cur: Vec<f32>,
+    pub final_last: Vec<f32>,
+}
+
 #[derive(Debug)]
 pub struct StepOutput {
     pub selected_token: u32,
@@ -1082,11 +1120,15 @@ pub struct StepOutput {
     pub full_logits: Option<Vec<f32>>,
     pub compute_us: u64,
     pub topk_us: u64,
+    pub timing: StepTiming,
 }
 
 pub struct Stage2Runner {
     ctx: MetalContext,
     cfg: Stage2Config,
+    /// Absolute layer index of `resident[0]` (33 for the real stack;
+    /// 0 for synthetic models).
+    start_layer: usize,
     /// Total Stage-2 weight bytes (descriptors / synthetic model).
     weight_bytes: usize,
     resident: Vec<ResidentLayer>,
@@ -1233,6 +1275,7 @@ impl Stage2Runner {
         Ok(Self {
             ctx,
             cfg,
+            start_layer: 0,
             weight_bytes,
             resident,
             output_norm: output_norm_buf,
@@ -1457,6 +1500,7 @@ impl Stage2Runner {
         Ok(Self {
             ctx,
             cfg,
+            start_layer: loaded.start_layer as usize,
             weight_bytes,
             resident,
             output_norm: output_norm_buf,
@@ -1613,7 +1657,53 @@ impl Stage2Runner {
         full_logits: bool,
         hca: Option<&HcaStep<'_>>,
     ) -> Result<StepOutput, MetalError> {
+        self.step_impl(hidden, hc_residual, pos, k, full_logits, hca, None)
+    }
+
+    /// `step` plus capture of the `--bisect` intermediates (see
+    /// `BisectTrace`). Numerically identical to `step` except the head
+    /// collapse/norm runs as two `dispatch_sync` calls instead of the
+    /// MTLEvent split, so `final_cur` (pre-norm) can be read back.
+    pub fn step_traced(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        k: usize,
+        full_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+    ) -> Result<(StepOutput, BisectTrace), MetalError> {
+        let mut trace = BisectTrace::default();
+        let out = self.step_impl(
+            hidden,
+            hc_residual,
+            pos,
+            k,
+            full_logits,
+            hca,
+            Some(&mut trace),
+        )?;
+        Ok((out, trace))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_impl(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        k: usize,
+        full_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+        mut trace: Option<&mut BisectTrace>,
+    ) -> Result<StepOutput, MetalError> {
         let t0 = Instant::now();
+        let mut timing = StepTiming::default();
+        macro_rules! add_us {
+            ($field:ident, $start:ident) => {
+                timing.$field += $start.elapsed().as_micros() as u64;
+            };
+        }
         let cfg = self.cfg;
         if hidden.len() != cfg.n_embd {
             return Err(MetalError::bad_shape(
@@ -1709,6 +1799,7 @@ impl Stage2Runner {
             // do not fight an outstanding immutable borrow.
             let layer = self.resident[li].clone();
             let kv_cache = self.kv_caches[li].clone();
+            let hc_phase = Instant::now();
             // attn mixes + pre-collapse
             let (pre, post, comb) = self.hc_mixes_gpu(
                 inp,
@@ -1770,6 +1861,8 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
+            add_us!(hc_us, hc_phase);
+            let attn_phase = Instant::now();
             // Q LoRA
             gemm_resident(
                 &self.ctx,
@@ -2032,6 +2125,13 @@ impl Stage2Runner {
                 attn_out.offset,
                 &mut self.arena,
             )?;
+            if li == 0 {
+                if let Some(tr) = trace.as_mut() {
+                    tr.l33_attn = Some(self.read_f32(&arena_buf, attn_out.offset, cfg.n_embd)?);
+                }
+            }
+            add_us!(attn_us, attn_phase);
+            let hc_phase = Instant::now();
             // hc_post (attn mix)
             hc_post_into(
                 &self.ctx,
@@ -2081,6 +2181,8 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
+            add_us!(hc_us, hc_phase);
+            let router_phase = Instant::now();
             // Router
             gemm_resident(
                 &self.ctx,
@@ -2099,6 +2201,16 @@ impl Stage2Runner {
                 cfg.n_expert_used,
                 cfg.expert_weights_scale,
             );
+            if li == 0 {
+                if let Some(tr) = trace.as_mut() {
+                    let mut sel = Vec::with_capacity(experts.len() * 2);
+                    sel.extend(experts.iter().map(|&e| e as f32));
+                    sel.extend(ew.iter().copied());
+                    tr.l33_router_sel = Some(sel);
+                }
+            }
+            add_us!(router_us, router_phase);
+            let shared_phase = Instant::now();
             // Shared expert
             gemm_resident(
                 &self.ctx,
@@ -2142,6 +2254,8 @@ impl Stage2Runner {
                 &mut self.arena,
             )?;
             let mut moe_out = self.read_f32(&arena_buf, down.offset, cfg.n_embd)?;
+            add_us!(shared_us, shared_phase);
+            let routed_phase = Instant::now();
             // Routed experts, slot order accumulation
             for (&e, &w) in experts.iter().zip(ew.iter()) {
                 let (g, u, d) = &layer.experts[e as usize];
@@ -2191,7 +2305,14 @@ impl Stage2Runner {
                     *o += w * v;
                 }
             }
+            add_us!(routed_us, routed_phase);
+            if li == 0 {
+                if let Some(tr) = trace.as_mut() {
+                    tr.l33_ffn = Some(moe_out.clone());
+                }
+            }
             self.write_f32(&arena_buf, ffn_out.offset, &moe_out)?;
+            let hc_phase = Instant::now();
             // hc_post (ffn mix)
             self.write_f32(&arena_buf, post_s.offset, &ffn_post)?;
             self.write_f32(&arena_buf, comb_s.offset, &ffn_comb)?;
@@ -2211,15 +2332,58 @@ impl Stage2Runner {
                 cfg.hc,
                 1,
             )?;
+            add_us!(hc_us, hc_phase);
+            if let Some(tr) = trace.as_mut() {
+                let out = self.read_f32(&arena_buf, inp.offset, cfg.hc * cfg.n_embd)?;
+                tr.layer_outs.push((self.start_layer + li, out));
+            }
             pre_prev = Some(ffn_pre.clone());
             last_ffn_pre = ffn_pre;
         }
 
         // Output head: hc_pre (stage A) then output_norm (stage B) on two
-        // command buffers joined by an MTLEvent kick/end split.
+        // command buffers joined by an MTLEvent kick/end split. Traced
+        // steps run the same two kernels as dispatch_sync calls so the
+        // pre-norm `final_cur` can be read back between them.
+        let hc_phase = Instant::now();
         self.write_f32(&arena_buf, pre_s.offset, &last_ffn_pre)?;
-        let split_signaled = self.hc_pre_then_norm_split(inp, pre_s, cur, &last_ffn_pre)?;
-        let _ = split_signaled;
+        if trace.is_some() {
+            hc_pre_into(
+                &self.ctx,
+                &arena_buf,
+                inp.offset,
+                &arena_buf,
+                pre_s.offset,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                cfg.hc,
+                1,
+            )?;
+            if let Some(tr) = trace.as_mut() {
+                tr.final_cur = self.read_f32(&arena_buf, cur.offset, cfg.n_embd)?;
+            }
+            rmsnorm_weighted_into(
+                &self.ctx,
+                &arena_buf,
+                cur.offset,
+                &self.output_norm,
+                0,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                1,
+                cfg.eps,
+            )?;
+            if let Some(tr) = trace.as_mut() {
+                tr.final_last = self.read_f32(&arena_buf, cur.offset, cfg.n_embd)?;
+            }
+        } else {
+            let split_signaled = self.hc_pre_then_norm_split(inp, pre_s, cur, &last_ffn_pre)?;
+            let _ = split_signaled;
+        }
+        add_us!(hc_us, hc_phase);
+        let head_phase = Instant::now();
         // output.weight GEMM (quantized act carved from the arena)
         let logits_slice = self.arena_alloc(cfg.vocab)?;
         gemm_resident(
@@ -2233,6 +2397,7 @@ impl Stage2Runner {
             &mut self.arena,
         )?;
         let logits = self.read_f32(&arena_buf, logits_slice.offset, cfg.vocab)?;
+        add_us!(head_us, head_phase);
         let t_topk = Instant::now();
         let (ids, values) = crate::kernels::topk(&self.ctx, &logits, k)?;
         let topk_us = t_topk.elapsed().as_micros() as u64;
@@ -2257,6 +2422,7 @@ impl Stage2Runner {
             full_logits: full_logits.then_some(logits),
             compute_us,
             topk_us,
+            timing,
         })
     }
 

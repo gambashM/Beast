@@ -15,6 +15,9 @@
 //!   beast-stage2 --synthetic [--listen 127.0.0.1:7701] [--k 8] [--seed 42]
 //!   beast-stage2 --model /path/to/shards.gguf --start-layer 33 --end-layer 40
 //!                [--max-seq 1024] [--full-logits]
+//!   beast-stage2 --model <shards> --bisect /tmp/stage2_bisect_pos0.bin
+//!                (pos=0 diff vs a BMTBIS1 ground-truth dump, then per-op
+//!                timing over 2 further steps; exits instead of listening)
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> std::process::ExitCode {
@@ -50,6 +53,7 @@ fn main() -> std::process::ExitCode {
     let mut full_logits = false;
     let mut k: usize = 8;
     let mut seed: u64 = 42;
+    let mut bisect: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -62,6 +66,7 @@ fn main() -> std::process::ExitCode {
         match a.as_str() {
             "--listen" => listen = next(),
             "--model" => model = Some(PathBuf::from(next())),
+            "--bisect" => bisect = Some(PathBuf::from(next())),
             "--synthetic" => synthetic = true,
             "--hca" => hca_synthetic = true,
             "--start-layer" => {
@@ -193,6 +198,9 @@ fn main() -> std::process::ExitCode {
     };
     eprintln!("beast-stage2: runner ready: n_layers={} vocab={} weight_bytes={} kv_len={} listening on {listen}",
         runner.config().n_layers, runner.config().vocab, runner.weight_bytes(), runner.kv_len());
+    if let Some(path) = bisect {
+        return run_bisect(&mut runner, &path, k);
+    }
 
     let listener = match TcpListener::bind(&listen) {
         Ok(l) => l,
@@ -214,6 +222,153 @@ fn main() -> std::process::ExitCode {
         }
     }
     return std::process::ExitCode::SUCCESS;
+
+    /// `--bisect <PATH>`: replay the dump's pos=0 payload through a traced
+    /// step, diff every checkpoint in execution order, then run 2 further
+    /// steps (reusing the dump's HCA inputs — timing only) and print the
+    /// per-op `compute_us` breakdown. Exits non-zero on any divergence.
+    fn run_bisect(
+        runner: &mut Stage2Runner,
+        path: &std::path::Path,
+        k: usize,
+    ) -> std::process::ExitCode {
+        use beast_metal::bisect::{self, BisectDump};
+        let dump = match BisectDump::load(path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let hidden = match dump.get_f32("hidden") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let hc_residual = match dump.get_f32("hc_residual") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let comp = match dump.get_f32("hca_comp") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let topk32 = match dump.get_u32("hca_topk32") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let cand = match dump.get_u32("hca_cand") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let cfg = *runner.config();
+        let comp_dim = cfg.head_dim + cfg.indexer_head_dim;
+        let hca_step = HcaStep {
+            rows: &comp,
+            comp_dim,
+            topk32: &topk32,
+            cand: &cand,
+        };
+        let (out, trace) =
+            match runner.step_traced(&hidden, Some(&hc_residual), 0, k, true, Some(&hca_step)) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("beast-stage2 --bisect: traced pos=0 step failed: {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+        let Some(full_logits) = out.full_logits.clone() else {
+            eprintln!("beast-stage2 --bisect: no full logits");
+            return std::process::ExitCode::FAILURE;
+        };
+        let rows = match bisect::diff(
+            &trace,
+            &full_logits,
+            out.selected_token,
+            &dump,
+            cfg.n_expert_used,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("beast-stage2 --bisect: diff failed: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        bisect::print_table(&rows);
+        println!(
+            "bisect: pos=0 token={} compute_us={} topk_us={} (timing buckets: attn={} router={} routed={} shared={} hc={} head={} us)",
+            out.selected_token,
+            out.compute_us,
+            out.topk_us,
+            out.timing.attn_us,
+            out.timing.router_us,
+            out.timing.routed_us,
+            out.timing.shared_us,
+            out.timing.hc_us,
+            out.timing.head_us,
+        );
+        // Per-op telemetry: 2 further steps (pos 1, 2), dump HCA inputs
+        // reused — timing only, correctness was checked at pos 0 above.
+        let mut acc = beast_metal::stage2::StepTiming::default();
+        let mut compute_sum: u64 = 0;
+        for pos in 1..=2usize {
+            match runner.step(&hidden, Some(&hc_residual), pos, k, false, Some(&hca_step)) {
+                Ok(o) => {
+                    acc.attn_us += o.timing.attn_us;
+                    acc.router_us += o.timing.router_us;
+                    acc.routed_us += o.timing.routed_us;
+                    acc.shared_us += o.timing.shared_us;
+                    acc.hc_us += o.timing.hc_us;
+                    acc.head_us += o.timing.head_us;
+                    compute_sum += o.compute_us;
+                    eprintln!(
+                        "bisect telemetry: pos={pos} compute_us={} attn={} router={} routed={} shared={} hc={} head={} (us)",
+                        o.compute_us,
+                        o.timing.attn_us,
+                        o.timing.router_us,
+                        o.timing.routed_us,
+                        o.timing.shared_us,
+                        o.timing.hc_us,
+                        o.timing.head_us,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("beast-stage2 --bisect: telemetry pos={pos} failed: {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+        }
+        println!(
+            "per-op breakdown (mean of 2 steps, ms): attn={:.3} router={:.3} routed_iq={:.3} shared={:.3} hc+norms={:.3} head={:.3} (bucket sum {:.3} ms vs compute {:.3} ms/tok)",
+            acc.attn_us as f64 / 2000.0,
+            acc.router_us as f64 / 2000.0,
+            acc.routed_us as f64 / 2000.0,
+            acc.shared_us as f64 / 2000.0,
+            acc.hc_us as f64 / 2000.0,
+            acc.head_us as f64 / 2000.0,
+            acc.total_us() as f64 / 2000.0,
+            compute_sum as f64 / 2000.0,
+        );
+        if bisect::all_pass(&rows) {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        }
+    }
 
     fn handle_conn(
         stream: &mut TcpStream,

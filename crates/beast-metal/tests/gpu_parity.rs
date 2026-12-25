@@ -196,6 +196,80 @@ fn gemm_iq3_xxs_parity() {
 }
 
 #[test]
+fn gemm_resident_expert_stack_byte_offset() {
+    // Regression: 3-D expert stacks share one MTLBuffer and are
+    // distinguished only by `byte_offset` (host passes [lo, hi];
+    // kernels reconstruct (hi << 32) | lo). Before the fix the kernels
+    // swapped lo/hi, so every non-zero offset read out of bounds —
+    // standalone tensors (offset 0) and per-expert `gemm` tests passed
+    // while real-shard routed experts produced garbage.
+    use beast_metal::arena::Arena;
+    use beast_metal::kernels::ResidentWeight;
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (2usize, 3usize, 512usize);
+    let bb = QuantType::IQ2_S.block_bytes();
+    let expert_bytes = n_rows * (n_cols / 256) * bb;
+    let mut rng = Lcg(0x0514_0000_0000_00E5);
+    let mut stack = Vec::with_capacity(3 * expert_bytes);
+    for _ in 0..3 {
+        let mut expert = vec![0u8; expert_bytes];
+        rng.fill_bytes(&mut expert);
+        for blk in expert.chunks_exact_mut(bb) {
+            set_half(blk, 0, 0.5);
+        }
+        stack.extend_from_slice(&expert);
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let base = ResidentWeight::upload(&c, QuantType::IQ2_S, &stack, 3 * n_rows, n_cols).unwrap();
+    let mut arena = Arena::new(&c, 1 << 16).unwrap();
+    let x_slice = arena.alloc(m * n_cols * 4, 16).unwrap();
+    let arena_buf = arena.buffer().clone();
+    c.buffer_write(
+        &arena_buf,
+        &beast_metal::context::f32_bytes(&x),
+        x_slice.offset,
+    )
+    .unwrap();
+    for e in 0..3usize {
+        let mut w = base.clone();
+        w.n_rows = n_rows;
+        w.byte_offset = e as u64 * expert_bytes as u64;
+        let y_slice = arena.alloc(m * n_rows * 4, 16).unwrap();
+        kernels::gemm_resident(
+            &c,
+            &w,
+            &arena_buf,
+            x_slice.offset,
+            m,
+            &arena_buf,
+            y_slice.offset,
+            &mut arena,
+        )
+        .unwrap();
+        let mut bytes = vec![0u8; m * n_rows * 4];
+        c.buffer_read(&arena_buf, &mut bytes, y_slice.offset)
+            .unwrap();
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|ch| f32::from_bits(u32::from_le_bytes(*ch)))
+            .collect();
+        let want = gemm_ref(
+            QuantType::IQ2_S,
+            &stack[e * expert_bytes..(e + 1) * expert_bytes],
+            n_rows,
+            n_cols,
+            &x,
+            m,
+        );
+        assert_parity(&got, &want, &format!("gemm_resident expert {e}"));
+    }
+}
+
+#[test]
 fn rope_compressed_gpu_vs_cpu() {
     // Compressed (YaRN) regime: GPU `rope` kernel fed by the host cache
     // builder vs pure-Rust `rope_apply`, short and long positions.
