@@ -202,57 +202,38 @@ pub fn gemm(
                 128,
             )?;
         }
-        QuantType::Q8_0 => {
+        QuantType::Q8_0
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ3_XXS
+        | QuantType::IQ2_S => {
             let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
-            ctx.dispatch_sync(
-                "gemm_q8_0",
-                &[
-                    BufferBinding::new(upload(ctx, w)?, 0),
-                    BufferBinding::new(act.qs, 1),
-                    BufferBinding::new(act.d, 2),
-                    BufferBinding::new(y.clone(), 3),
-                ],
-                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                grid,
-                128,
-            )?;
-        }
-        QuantType::Q5_K => {
-            let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
-            ctx.dispatch_sync(
-                "gemm_q5_k",
-                &[
-                    BufferBinding::new(upload(ctx, w)?, 0),
-                    BufferBinding::new(act.qs, 1),
-                    BufferBinding::new(act.d, 2),
-                    BufferBinding::new(y.clone(), 3),
-                ],
-                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                grid,
-                128,
-            )?;
-        }
-        QuantType::Q6_K => {
-            let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
-            ctx.dispatch_sync(
-                "gemm_q6_k",
-                &[
-                    BufferBinding::new(upload(ctx, w)?, 0),
-                    BufferBinding::new(act.qs, 1),
-                    BufferBinding::new(act.d, 2),
-                    BufferBinding::new(y.clone(), 3),
-                ],
-                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                grid,
-                128,
-            )?;
-        }
-        QuantType::IQ2_XXS | QuantType::IQ3_XXS | QuantType::IQ2_S => {
-            let act = quantize_act_buffers(ctx, wt, x, m, n_cols)?;
-            let name = match wt {
-                QuantType::IQ2_XXS => "gemm_iq2_xxs",
-                QuantType::IQ3_XXS => "gemm_iq3_xxs",
-                _ => "gemm_iq2_s",
+            let (name, params, grid) = if m == 1 {
+                // simdgroup GEMV: 4 simdgroups (128 threads) per row block.
+                let n = match wt {
+                    QuantType::Q8_0 => "gemm_q8_0_m1",
+                    QuantType::Q5_K => "gemm_q5_k_m1",
+                    QuantType::Q6_K => "gemm_q6_k_m1",
+                    QuantType::IQ2_XXS => "gemm_iq2_xxs_m1",
+                    QuantType::IQ3_XXS => "gemm_iq3_xxs_m1",
+                    _ => "gemm_iq2_s_m1",
+                };
+                (
+                    n,
+                    vec![n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(n_rows, 4) * 128,
+                )
+            } else {
+                let n = match wt {
+                    QuantType::Q8_0 => "gemm_q8_0",
+                    QuantType::Q5_K => "gemm_q5_k",
+                    QuantType::Q6_K => "gemm_q6_k",
+                    QuantType::IQ2_XXS => "gemm_iq2_xxs",
+                    QuantType::IQ3_XXS => "gemm_iq3_xxs",
+                    _ => "gemm_iq2_s",
+                };
+                (n, vec![m as u32, n_rows as u32, n_cols as u32, 0, 0], grid)
             };
             ctx.dispatch_sync(
                 name,
@@ -262,7 +243,7 @@ pub fn gemm(
                     BufferBinding::new(act.d, 2),
                     BufferBinding::new(y.clone(), 3),
                 ],
-                &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
+                &params,
                 grid,
                 128,
             )?;
@@ -780,26 +761,56 @@ pub fn gemm_resident(
             ctx.buffer_write(arena.buffer(), &qs, qs_s.offset)?;
             let d_s = arena.alloc(d.len() * 4, 16)?;
             ctx.buffer_write(arena.buffer(), &f32_bytes(&d), d_s.offset)?;
-            let name = match w.wt {
-                QuantType::Q8_0 => "gemm_q8_0",
-                QuantType::Q5_K => "gemm_q5_k",
-                QuantType::Q6_K => "gemm_q6_k",
-                QuantType::IQ2_XXS => "gemm_iq2_xxs",
-                QuantType::IQ3_XXS => "gemm_iq3_xxs",
-                _ => "gemm_iq2_s",
-            };
-            ctx.dispatch_sync(
-                name,
-                &[
-                    BufferBinding::new(w.buffer.clone(), 0),
-                    BufferBinding::at(arena.buffer().clone(), qs_s.offset, 1),
-                    BufferBinding::at(arena.buffer().clone(), d_s.offset, 2),
-                    BufferBinding::at(y.clone(), y_off, 3),
-                ],
-                quant_params,
-                grid,
-                128,
-            )?;
+            if m == 1 {
+                // simdgroup GEMV: 4 simdgroups (128 threads) per row block.
+                let name = match w.wt {
+                    QuantType::Q8_0 => "gemm_q8_0_m1",
+                    QuantType::Q5_K => "gemm_q5_k_m1",
+                    QuantType::Q6_K => "gemm_q6_k_m1",
+                    QuantType::IQ2_XXS => "gemm_iq2_xxs_m1",
+                    QuantType::IQ3_XXS => "gemm_iq3_xxs_m1",
+                    _ => "gemm_iq2_s_m1",
+                };
+                let m1_params = &[
+                    n_rows as u32,
+                    n_cols as u32,
+                    w.byte_offset as u32,
+                    (w.byte_offset >> 32) as u32,
+                ];
+                ctx.dispatch_sync(
+                    name,
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(arena.buffer().clone(), qs_s.offset, 1),
+                        BufferBinding::at(arena.buffer().clone(), d_s.offset, 2),
+                        BufferBinding::at(y.clone(), y_off, 3),
+                    ],
+                    m1_params,
+                    round_up(n_rows, 4) * 128,
+                    128,
+                )?;
+            } else {
+                let name = match w.wt {
+                    QuantType::Q8_0 => "gemm_q8_0",
+                    QuantType::Q5_K => "gemm_q5_k",
+                    QuantType::Q6_K => "gemm_q6_k",
+                    QuantType::IQ2_XXS => "gemm_iq2_xxs",
+                    QuantType::IQ3_XXS => "gemm_iq3_xxs",
+                    _ => "gemm_iq2_s",
+                };
+                ctx.dispatch_sync(
+                    name,
+                    &[
+                        BufferBinding::new(w.buffer.clone(), 0),
+                        BufferBinding::at(arena.buffer().clone(), qs_s.offset, 1),
+                        BufferBinding::at(arena.buffer().clone(), d_s.offset, 2),
+                        BufferBinding::at(y.clone(), y_off, 3),
+                    ],
+                    quant_params,
+                    grid,
+                    128,
+                )?;
+            }
         }
     }
     Ok(())

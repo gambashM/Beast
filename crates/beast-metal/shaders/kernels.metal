@@ -470,17 +470,212 @@ kernel void gemm_bf16(const device ushort *w [[buffer(0)]], const device ushort 
   y[mi * n_rows + r] = acc;
 }
 
-// Q8_0 weights: 34-byte blocks (fp16 d @0, int8 qs[32] @2).
-// Activation is pre-quantized Q8_0: act_qs int8 [m, n_cols] (as uchar bits),
-// act_d f32 [m, n_blocks] (fp16 already decoded on the host).
-// params: [m, n_rows, n_cols]
+// --- Per-block helpers (shared by scalar and *_m1 kernels) ---
+// Each returns the float contribution of ONE weight block for m == 1
+// (act_d_b is the already-selected activation scale for that block).
+// The scalar kernels below accumulate these in ascending block order;
+// the *_m1 kernels let each simdgroup lane take strided blocks and
+// reduce with simd_sum. Integer sub-sums inside a block are unchanged.
+
+static float q8_0_block(const device uchar *wb, const device uchar *arow, float act_d_b) {
+  int sumi = 0;
+  for (uint j = 0; j < 32; ++j) {
+    sumi += s8_from_uchar(wb[2 + j]) * s8_from_uchar(arow[j]);
+  }
+  return float(sumi) * (half_bits_to_float(load_u16_le(wb)) * act_d_b);
+}
+
+static float q6_k_block(const device uchar *wb, const device uchar *arow, float act_d_b) {
+  int q6[256];
+  uint q4o = 0, qho = 128, ao = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (uint l = 0; l < 32; ++l) {
+      q6[ao + l] = int(uint(wb[q4o + l]) & 0xFu) | (int((uint(wb[qho + l]) & 3u) << 4));
+      q6[ao + l + 32] = int(uint(wb[q4o + l + 32]) & 0xFu) | (int(((uint(wb[qho + l]) >> 2) & 3u) << 4));
+      q6[ao + l + 64] = int(uint(wb[q4o + l]) >> 4) | (int(((uint(wb[qho + l]) >> 4) & 3u) << 4));
+      q6[ao + l + 96] = int(uint(wb[q4o + l + 32]) >> 4) | (int(((uint(wb[qho + l]) >> 6) & 3u) << 4));
+    }
+    q4o += 64;
+    qho += 32;
+    ao += 128;
+  }
+  for (uint l = 0; l < 256; ++l) q6[l] -= 32;
+  float d = half_bits_to_float(load_u16_le(wb + 208)) * act_d_b;
+  float sumf = 0.0f;
+  for (uint g = 0; g < 16; ++g) {
+    int scale = s8_from_uchar(wb[192 + g]);
+    int isum = 0;
+    for (uint l = 0; l < 16; ++l) {
+      isum += s8_from_uchar(arow[g * 16u + l]) * q6[g * 16u + l];
+    }
+    sumf += d * float(scale * isum);
+  }
+  return sumf;
+}
+
+static float q5_k_block(const device uchar *wb, const device uchar *arow, float act_d_b) {
+  int v[256];
+  uint q4o = 0, ao = 0;
+  uint mmask = 1;
+  for (uint j = 0; j < 4; ++j) {
+    for (uint l = 0; l < 32; ++l) v[ao + l] = int(uint(wb[48 + q4o + l]) & 0xFu);
+    for (uint l = 0; l < 32; ++l) {
+      if (wb[16 + l] & mmask) v[ao + l] += 16;
+    }
+    ao += 32;
+    mmask <<= 1;
+    for (uint l = 0; l < 32; ++l) v[ao + l] = int(uint(wb[48 + q4o + l]) >> 4);
+    for (uint l = 0; l < 32; ++l) {
+      if (wb[16 + l] & mmask) v[ao + l] += 16;
+    }
+    ao += 32;
+    mmask <<= 1;
+    q4o += 32;
+  }
+  const device uchar *s12 = wb + 4;
+  uint utmp0 = load_u32_le(s12);
+  uint utmp1 = load_u32_le(s12 + 4);
+  uint utmp2 = load_u32_le(s12 + 8);
+  uint utmp3 = ((utmp2 >> 4) & 0x0f0f0f0fu) | (((utmp1 >> 6) & 0x03030303u) << 4);
+  uint uaux = utmp1 & 0x3f3f3f3fu;
+  utmp1 = (utmp2 & 0x0f0f0f0fu) | (((utmp0 >> 6) & 0x03030303u) << 4);
+  utmp2 = uaux;
+  utmp0 &= 0x3f3f3f3fu;
+  uint scales[8];
+  uint mins[8];
+  scales[0] = utmp0 & 0xffu; scales[1] = (utmp0 >> 8) & 0xffu;
+  scales[2] = (utmp0 >> 16) & 0xffu; scales[3] = (utmp0 >> 24) & 0xffu;
+  scales[4] = utmp1 & 0xffu; scales[5] = (utmp1 >> 8) & 0xffu;
+  scales[6] = (utmp1 >> 16) & 0xffu; scales[7] = (utmp1 >> 24) & 0xffu;
+  mins[0] = utmp2 & 0xffu; mins[1] = (utmp2 >> 8) & 0xffu;
+  mins[2] = (utmp2 >> 16) & 0xffu; mins[3] = (utmp2 >> 24) & 0xffu;
+  mins[4] = utmp3 & 0xffu; mins[5] = (utmp3 >> 8) & 0xffu;
+  mins[6] = (utmp3 >> 16) & 0xffu; mins[7] = (utmp3 >> 24) & 0xffu;
+  float d = half_bits_to_float(load_u16_le(wb)) * act_d_b;
+  float dmin = half_bits_to_float(load_u16_le(wb + 2)) * act_d_b;
+  float sumf = 0.0f;
+  for (uint g = 0; g < 8; ++g) {
+    int isum = 0;
+    int asum = 0;
+    for (uint l = 0; l < 32; ++l) {
+      int aq = s8_from_uchar(arow[g * 32u + l]);
+      isum += aq * v[g * 32u + l];
+      asum += aq;
+    }
+    sumf += d * float(int(scales[g]) * isum) - dmin * float(int(mins[g]) * asum);
+  }
+  return sumf;
+}
+
+// IQ blocks split into 8 sub-blocks of 32 elements; each helper returns
+// the integer sub-block contribution (before the block's `d` scale).
+static int iq2_xxs_sub(const device uchar *wb, uint ib32, const device uchar *q8) {
+  const device uchar *q2 = wb + 2;
+  uint q2o = ib32 * 8u;
+  uint q8o = ib32 * 32u;
+  uint aux32_0 = load_u32_le(q2 + q2o);
+  uint aux32_1 = load_u32_le(q2 + q2o + 4);
+  uint aux8[4] = {aux32_0 & 0xffu, (aux32_0 >> 8) & 0xffu, (aux32_0 >> 16) & 0xffu, (aux32_0 >> 24) & 0xffu};
+  int ls = 2 * int(aux32_1 >> 28) + 1;
+  int sumi = 0;
+  for (uint l = 0; l < 4; ++l) {
+    ulong grid = IQ2_XXS_GRID[aux8[l]];
+    uchar signs = KSIGNS_IQ2XS[(aux32_1 >> (7u * l)) & 127u];
+    for (uint j = 0; j < 8; ++j) {
+      int sgn = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
+      sumi += int(grid_byte(grid, j)) * s8_from_uchar(q8[q8o + j]) * sgn;
+    }
+    q8o += 8;
+  }
+  return sumi * ls;
+}
+
+static int iq2_s_sub(const device uchar *wb, uint ib32, const device uchar *q8) {
+  const device uchar *qs = wb + 2;
+  const device uchar *qh = wb + 66;
+  const device uchar *scales = wb + 74;
+  uint qso = ib32 * 4u;
+  uint sgo = ib32 * 4u;
+  uint q8o = ib32 * 32u;
+  int ls1 = 1 + 2 * int(scales[ib32] & 0xFu);
+  int ls2 = 1 + 2 * int(scales[ib32] >> 4);
+  int sumi1 = 0, sumi2 = 0;
+  for (uint l = 0; l < 2; ++l) {
+    uint gidx = uint(qs[qso + l]) | (((uint(qh[ib32]) << (8u - 2u * l)) & 0x300u));
+    ulong grid = IQ2_S_GRID[gidx];
+    uchar sg = qs[32 + sgo + l];
+    for (uint j = 0; j < 8; ++j) {
+      int sgn = (sg & KMASK_IQ2XS[j]) ? -1 : 1;
+      sumi1 += s8_from_uchar(q8[q8o + j]) * int(grid_byte(grid, j)) * sgn;
+    }
+    q8o += 8;
+  }
+  for (uint l = 2; l < 4; ++l) {
+    uint gidx = uint(qs[qso + l]) | (((uint(qh[ib32]) << (8u - 2u * l)) & 0x300u));
+    ulong grid = IQ2_S_GRID[gidx];
+    uchar sg = qs[32 + sgo + l];
+    for (uint j = 0; j < 8; ++j) {
+      int sgn = (sg & KMASK_IQ2XS[j]) ? -1 : 1;
+      sumi2 += s8_from_uchar(q8[q8o + j]) * int(grid_byte(grid, j)) * sgn;
+    }
+    q8o += 8;
+  }
+  return ls1 * sumi1 + ls2 * sumi2;
+}
+
+static int iq3_xxs_sub(const device uchar *wb, uint ib32, const device uchar *q8) {
+  const device uchar *q3 = wb + 2;
+  uint gaso = ib32 * 4u;
+  uint q3o = ib32 * 8u;
+  uint q8o = ib32 * 32u;
+  uint aux32 = load_u32_le(q3 + 64 + gaso);
+  int ls = 2 * int(aux32 >> 28) + 1;
+  int sumi = 0;
+  for (uint l = 0; l < 4; ++l) {
+    uint grid1 = IQ3_XXS_GRID[q3[q3o + 2 * l]];
+    uint grid2 = IQ3_XXS_GRID[q3[q3o + 2 * l + 1]];
+    uchar signs = KSIGNS_IQ2XS[(aux32 >> (7u * l)) & 127u];
+    for (uint j = 0; j < 4; ++j) {
+      int s1 = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
+      int s2 = (signs & KMASK_IQ2XS[j + 4]) ? -1 : 1;
+      sumi += int(grid_byte32(grid1, j)) * s8_from_uchar(q8[q8o + j]) * s1;
+      sumi += int(grid_byte32(grid2, j)) * s8_from_uchar(q8[q8o + j + 4]) * s2;
+    }
+    q8o += 8;
+  }
+  return sumi * ls;
+}
+
+static float iq2_xxs_block(const device uchar *wb, const device uchar *q8, float act_d_b) {
+  float d = half_bits_to_float(load_u16_le(wb)) * act_d_b;
+  int bsum = 0;
+  for (uint ib32 = 0; ib32 < 8; ++ib32) bsum += iq2_xxs_sub(wb, ib32, q8);
+  return d * float(bsum);
+}
+
+static float iq2_s_block(const device uchar *wb, const device uchar *q8, float act_d_b) {
+  float d = half_bits_to_float(load_u16_le(wb)) * act_d_b;
+  int bsum = 0;
+  for (uint ib32 = 0; ib32 < 8; ++ib32) bsum += iq2_s_sub(wb, ib32, q8);
+  return d * float(bsum);
+}
+
+static float iq3_xxs_block(const device uchar *wb, const device uchar *q8, float act_d_b) {
+  float d = half_bits_to_float(load_u16_le(wb)) * act_d_b;
+  int bsum = 0;
+  for (uint ib32 = 0; ib32 < 8; ++ib32) bsum += iq3_xxs_sub(wb, ib32, q8);
+  return d * float(bsum);
+}
+
+// Scalar (any m) kernels — params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
+// (w_off params unused by gemm_q8_0's legacy 3-param layout handling:
+// it keeps reading params[3]/params[4] for the offset as before.)
+
 kernel void gemm_q8_0(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                       const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 32u;
   if (tid >= m * n_rows) return;
@@ -490,30 +685,16 @@ kernel void gemm_q8_0(const device uchar *w [[buffer(0)]], const device uchar *a
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 34u;
-    int sumi = 0;
-    for (uint j = 0; j < 32; ++j) {
-      sumi += s8_from_uchar(wb[2 + j]) * s8_from_uchar(arow[b * 32u + j]);
-    }
-    float dw = half_bits_to_float(load_u16_le(wb));
-    sumf += float(sumi) * (dw * act_d[mi * n_blocks + b]);
+    sumf += q8_0_block(wrow + b * 34u, arow + b * 32u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = sumf;
 }
 
-// Q6_K weights: 210-byte blocks (ql[128] @0, qh[64] @128, int8 scales[16] @192,
-// fp16 d @208). Activation is Q8_K: act_qs int8 [m, n_cols], act_d f32 [m, n_blocks].
-// Reconstructs the signed 6-bit values, then accumulates one integer sum per
-// 16-element scale group — algebraically identical to beast-native's
-// dot_q6_k (8-lane aux32 grouping), differing only in f32 rounding stage.
-// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_q6_k(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                       const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
@@ -523,48 +704,16 @@ kernel void gemm_q6_k(const device uchar *w [[buffer(0)]], const device uchar *a
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 210u;
-    int q6[256];
-    uint q4o = 0, qho = 128, ao = 0;
-    for (int pass = 0; pass < 2; ++pass) {
-      for (uint l = 0; l < 32; ++l) {
-        q6[ao + l] = int(uint(wb[q4o + l]) & 0xFu) | (int((uint(wb[qho + l]) & 3u) << 4));
-        q6[ao + l + 32] = int(uint(wb[q4o + l + 32]) & 0xFu) | (int(((uint(wb[qho + l]) >> 2) & 3u) << 4));
-        q6[ao + l + 64] = int(uint(wb[q4o + l]) >> 4) | (int(((uint(wb[qho + l]) >> 4) & 3u) << 4));
-        q6[ao + l + 96] = int(uint(wb[q4o + l + 32]) >> 4) | (int(((uint(wb[qho + l]) >> 6) & 3u) << 4));
-      }
-      q4o += 64;
-      qho += 32;
-      ao += 128;
-    }
-    // q6 currently holds raw 0..63 values; subtract 32.
-    for (uint l = 0; l < 256; ++l) q6[l] -= 32;
-    float d = half_bits_to_float(load_u16_le(wb + 208)) * act_d[mi * n_blocks + b];
-    for (uint g = 0; g < 16; ++g) {
-      int scale = s8_from_uchar(wb[192 + g]);
-      int isum = 0;
-      for (uint l = 0; l < 16; ++l) {
-        isum += s8_from_uchar(arow[b * 256u + g * 16u + l]) * q6[g * 16u + l];
-      }
-      sumf += d * float(scale * isum);
-    }
+    sumf += q6_k_block(wrow + b * 210u, arow + b * 256u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = sumf;
 }
 
-// Q5_K weights: 176-byte blocks (fp16 d @0, fp16 dmin @2, scales[12] @4,
-// qh[32] @16, qs[128] @48). Activation Q8_K as in gemm_q6_k.
-// Reconstructs 5-bit values, then accumulates one integer (value, act)
-// sum and one act sum per 32-element scale/min group — algebraically
-// identical to beast-native's dot_q5_k.
-// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_q5_k(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                       const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                       const device uint *params [[buffer(4)]],
                       const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
@@ -574,71 +723,16 @@ kernel void gemm_q5_k(const device uchar *w [[buffer(0)]], const device uchar *a
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 176u;
-    int v[256];
-    uint q4o = 0, ao = 0;
-    uint mmask = 1;
-    for (uint j = 0; j < 4; ++j) {
-      for (uint l = 0; l < 32; ++l) v[ao + l] = int(uint(wb[48 + q4o + l]) & 0xFu);
-      for (uint l = 0; l < 32; ++l) {
-        if (wb[16 + l] & mmask) v[ao + l] += 16;
-      }
-      ao += 32;
-      mmask <<= 1;
-      for (uint l = 0; l < 32; ++l) v[ao + l] = int(uint(wb[48 + q4o + l]) >> 4);
-      for (uint l = 0; l < 32; ++l) {
-        if (wb[16 + l] & mmask) v[ao + l] += 16;
-      }
-      ao += 32;
-      mmask <<= 1;
-      q4o += 32;
-    }
-    // Unpack 12 packed scale/min bytes (ggml unpack_k_scales dance).
-    const device uchar *s12 = wb + 4;
-    uint utmp0 = load_u32_le(s12);
-    uint utmp1 = load_u32_le(s12 + 4);
-    uint utmp2 = load_u32_le(s12 + 8);
-    uint utmp3 = ((utmp2 >> 4) & 0x0f0f0f0fu) | (((utmp1 >> 6) & 0x03030303u) << 4);
-    uint uaux = utmp1 & 0x3f3f3f3fu;
-    utmp1 = (utmp2 & 0x0f0f0f0fu) | (((utmp0 >> 6) & 0x03030303u) << 4);
-    utmp2 = uaux;
-    utmp0 &= 0x3f3f3f3fu;
-    uint scales[8];
-    uint mins[8];
-    scales[0] = utmp0 & 0xffu; scales[1] = (utmp0 >> 8) & 0xffu;
-    scales[2] = (utmp0 >> 16) & 0xffu; scales[3] = (utmp0 >> 24) & 0xffu;
-    scales[4] = utmp1 & 0xffu; scales[5] = (utmp1 >> 8) & 0xffu;
-    scales[6] = (utmp1 >> 16) & 0xffu; scales[7] = (utmp1 >> 24) & 0xffu;
-    mins[0] = utmp2 & 0xffu; mins[1] = (utmp2 >> 8) & 0xffu;
-    mins[2] = (utmp2 >> 16) & 0xffu; mins[3] = (utmp2 >> 24) & 0xffu;
-    mins[4] = utmp3 & 0xffu; mins[5] = (utmp3 >> 8) & 0xffu;
-    mins[6] = (utmp3 >> 16) & 0xffu; mins[7] = (utmp3 >> 24) & 0xffu;
-    float d = half_bits_to_float(load_u16_le(wb)) * act_d[mi * n_blocks + b];
-    float dmin = half_bits_to_float(load_u16_le(wb + 2)) * act_d[mi * n_blocks + b];
-    for (uint g = 0; g < 8; ++g) {
-      int isum = 0;
-      int asum = 0;
-      for (uint l = 0; l < 32; ++l) {
-        int aq = s8_from_uchar(arow[b * 256u + g * 32u + l]);
-        isum += aq * v[g * 32u + l];
-        asum += aq;
-      }
-      sumf += d * float(int(scales[g]) * isum) - dmin * float(int(mins[g]) * asum);
-    }
+    sumf += q5_k_block(wrow + b * 176u, arow + b * 256u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = sumf;
 }
 
-// IQ2_XXS weights: 66-byte blocks (fp16 d @0, qs u16[32] @2).
-// Activation Q8_K as in gemm_q6_k. Mirrors dot_iq2_xxs (quants.c:1017).
-// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq2_xxs(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                          const device uint *params [[buffer(4)]],
                          const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
@@ -648,45 +742,16 @@ kernel void gemm_iq2_xxs(const device uchar *w [[buffer(0)]], const device uchar
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 66u;
-    float d = half_bits_to_float(load_u16_le(wb)) * act_d[mi * n_blocks + b];
-    const device uchar *q2 = wb + 2;
-    const device uchar *q8 = arow + b * 256u;
-    int bsum = 0;
-    uint q2o = 0, q8o = 0;
-    for (uint ib32 = 0; ib32 < 8; ++ib32) {
-      uint aux32_0 = load_u32_le(q2 + q2o);
-      uint aux32_1 = load_u32_le(q2 + q2o + 4);
-      uint aux8[4] = {aux32_0 & 0xffu, (aux32_0 >> 8) & 0xffu, (aux32_0 >> 16) & 0xffu, (aux32_0 >> 24) & 0xffu};
-      int ls = 2 * int(aux32_1 >> 28) + 1;
-      int sumi = 0;
-      for (uint l = 0; l < 4; ++l) {
-        ulong grid = IQ2_XXS_GRID[aux8[l]];
-        uchar signs = KSIGNS_IQ2XS[(aux32_1 >> (7u * l)) & 127u];
-        for (uint j = 0; j < 8; ++j) {
-          int sgn = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
-          sumi += int(grid_byte(grid, j)) * s8_from_uchar(q8[q8o + j]) * sgn;
-        }
-        q8o += 8;
-      }
-      bsum += sumi * ls;
-      q2o += 8;
-    }
-    sumf += d * float(bsum);
+    sumf += iq2_xxs_block(wrow + b * 66u, arow + b * 256u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = 0.125f * sumf;
 }
 
-// IQ2_S weights: 82-byte blocks (fp16 d @0, qs u8[64] @2, qh u8[8] @66,
-// scales u8[8] @74). Activation Q8_K. Mirrors dot_iq2_s (quants.c:1109).
-// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq2_s(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                        const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                        const device uint *params [[buffer(4)]],
                        const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
@@ -696,57 +761,16 @@ kernel void gemm_iq2_s(const device uchar *w [[buffer(0)]], const device uchar *
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 82u;
-    float d = half_bits_to_float(load_u16_le(wb)) * act_d[mi * n_blocks + b];
-    const device uchar *qs = wb + 2;
-    const device uchar *qh = wb + 66;
-    const device uchar *scales = wb + 74;
-    const device uchar *q8 = arow + b * 256u;
-    int bsum = 0;
-    uint qso = 0, sgo = 0, q8o = 0;
-    for (uint ib32 = 0; ib32 < 8; ++ib32) {
-      int ls1 = 1 + 2 * int(scales[ib32] & 0xFu);
-      int ls2 = 1 + 2 * int(scales[ib32] >> 4);
-      int sumi1 = 0, sumi2 = 0;
-      for (uint l = 0; l < 2; ++l) {
-        uint gidx = uint(qs[qso + l]) | (((uint(qh[ib32]) << (8u - 2u * l)) & 0x300u));
-        ulong grid = IQ2_S_GRID[gidx];
-        uchar sg = qs[32 + sgo + l];
-        for (uint j = 0; j < 8; ++j) {
-          int sgn = (sg & KMASK_IQ2XS[j]) ? -1 : 1;
-          sumi1 += s8_from_uchar(q8[q8o + j]) * int(grid_byte(grid, j)) * sgn;
-        }
-        q8o += 8;
-      }
-      for (uint l = 2; l < 4; ++l) {
-        uint gidx = uint(qs[qso + l]) | (((uint(qh[ib32]) << (8u - 2u * l)) & 0x300u));
-        ulong grid = IQ2_S_GRID[gidx];
-        uchar sg = qs[32 + sgo + l];
-        for (uint j = 0; j < 8; ++j) {
-          int sgn = (sg & KMASK_IQ2XS[j]) ? -1 : 1;
-          sumi2 += s8_from_uchar(q8[q8o + j]) * int(grid_byte(grid, j)) * sgn;
-        }
-        q8o += 8;
-      }
-      bsum += ls1 * sumi1 + ls2 * sumi2;
-      qso += 4;
-      sgo += 4;
-    }
-    sumf += d * float(bsum);
+    sumf += iq2_s_block(wrow + b * 82u, arow + b * 256u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = 0.125f * sumf;
 }
 
-// IQ3_XXS weights: 98-byte blocks (fp16 d @0, qs u8[96] @2; scales_and_signs
-// = qs+64). Activation Q8_K. Mirrors dot_iq3_xxs (quants.c:1161).
-// params: [m, n_rows, n_cols, w_off_lo, w_off_hi]
 kernel void gemm_iq3_xxs(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
                          const device uint *params [[buffer(4)]],
                          const uint tid [[thread_position_in_grid]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
-  // params[3..5): u64 byte offset of this matrix inside a shared
-  // (e.g. 3-D expert-stack) weight buffer; 0 for standalone tensors.
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   if (tid >= m * n_rows) return;
@@ -756,35 +780,185 @@ kernel void gemm_iq3_xxs(const device uchar *w [[buffer(0)]], const device uchar
   const device uchar *arow = act_qs + mi * n_cols;
   float sumf = 0.0f;
   for (uint b = 0; b < n_blocks; ++b) {
-    const device uchar *wb = wrow + b * 98u;
-    float d = half_bits_to_float(load_u16_le(wb)) * act_d[mi * n_blocks + b];
-    const device uchar *q3 = wb + 2;
-    const device uchar *q8 = arow + b * 256u;
-    int bsum = 0;
-    uint q3o = 0, gaso = 0, q8o = 0;
-    for (uint ib32 = 0; ib32 < 8; ++ib32) {
-      uint aux32 = load_u32_le(q3 + 64 + gaso);
-      gaso += 4;
-      int ls = 2 * int(aux32 >> 28) + 1;
-      int sumi = 0;
-      for (uint l = 0; l < 4; ++l) {
-        uint grid1 = IQ3_XXS_GRID[q3[q3o + 2 * l]];
-        uint grid2 = IQ3_XXS_GRID[q3[q3o + 2 * l + 1]];
-        uchar signs = KSIGNS_IQ2XS[(aux32 >> (7u * l)) & 127u];
-        for (uint j = 0; j < 4; ++j) {
-          int s1 = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
-          int s2 = (signs & KMASK_IQ2XS[j + 4]) ? -1 : 1;
-          sumi += int(grid_byte32(grid1, j)) * s8_from_uchar(q8[q8o + j]) * s1;
-          sumi += int(grid_byte32(grid2, j)) * s8_from_uchar(q8[q8o + j + 4]) * s2;
-        }
-        q8o += 8;
-      }
-      q3o += 8;
-      bsum += sumi * ls;
-    }
-    sumf += d * float(bsum);
+    sumf += iq3_xxs_block(wrow + b * 98u, arow + b * 256u, act_d[mi * n_blocks + b]);
   }
   y[mi * n_rows + r] = 0.25f * sumf;
+}
+
+// --- m == 1 simdgroup GEMVs: one threadgroup (128 threads) = 4
+// simdgroups, one simdgroup per output row. Lanes stride over weight
+// blocks (Q6_K/Q5_K/Q8_0) or 32-element sub-blocks (IQ types, so all
+// 32 lanes stay busy on a 20-block row). Partials reduce through
+// threadgroup memory in ascending lane order (deterministic, and
+// avoids relying on simd_sum convergence on this toolchain).
+// params: [n_rows, n_cols, w_off_lo, w_off_hi].
+
+kernel void gemm_q8_0_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                         const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                         const device uint *params [[buffer(4)]],
+                         const uint3 tg [[threadgroup_position_in_grid]],
+                         const uint3 tid [[thread_position_in_threadgroup]],
+                         const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_blocks = n_cols / 32u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 34u;
+    for (uint b = lane; b < n_blocks; b += 32u) {
+      partial += q8_0_block(wrow + b * 34u, act_qs + b * 32u, act_d[b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = s;
+  }
+}
+
+kernel void gemm_q6_k_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                         const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                         const device uint *params [[buffer(4)]],
+                         const uint3 tg [[threadgroup_position_in_grid]],
+                         const uint3 tid [[thread_position_in_threadgroup]],
+                         const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_blocks = n_cols / 256u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 210u;
+    for (uint b = lane; b < n_blocks; b += 32u) {
+      partial += q6_k_block(wrow + b * 210u, act_qs + b * 256u, act_d[b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = s;
+  }
+}
+
+kernel void gemm_q5_k_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                         const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                         const device uint *params [[buffer(4)]],
+                         const uint3 tg [[threadgroup_position_in_grid]],
+                         const uint3 tid [[thread_position_in_threadgroup]],
+                         const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_blocks = n_cols / 256u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 176u;
+    for (uint b = lane; b < n_blocks; b += 32u) {
+      partial += q5_k_block(wrow + b * 176u, act_qs + b * 256u, act_d[b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = s;
+  }
+}
+
+kernel void gemm_iq2_xxs_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                          const device uint *params [[buffer(4)]],
+                          const uint3 tg [[threadgroup_position_in_grid]],
+                          const uint3 tid [[thread_position_in_threadgroup]],
+                          const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_units = (n_cols / 256u) * 8u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * (n_cols / 256u) * 66u;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 66u)) * act_d[b]
+                 * float(iq2_xxs_sub(wrow + b * 66u, u % 8u, act_qs + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = 0.125f * s;
+  }
+}
+
+kernel void gemm_iq2_s_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                          const device uint *params [[buffer(4)]],
+                          const uint3 tg [[threadgroup_position_in_grid]],
+                          const uint3 tid [[thread_position_in_threadgroup]],
+                          const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_units = (n_cols / 256u) * 8u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * (n_cols / 256u) * 82u;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 82u)) * act_d[b]
+                 * float(iq2_s_sub(wrow + b * 82u, u % 8u, act_qs + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = 0.125f * s;
+  }
+}
+
+kernel void gemm_iq3_xxs_m1(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                          const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                          const device uint *params [[buffer(4)]],
+                          const uint3 tg [[threadgroup_position_in_grid]],
+                          const uint3 tid [[thread_position_in_threadgroup]],
+                          const uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_rows = params[0], n_cols = params[1];
+  const ulong w_off = (ulong(params[3]) << 32u) | ulong(params[2]);
+  const uint n_units = (n_cols / 256u) * 8u;
+  const uint r = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (r < n_rows) {
+    const device uchar *wrow = w + w_off + uint(r) * (n_cols / 256u) * 98u;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 98u)) * act_d[b]
+                 * float(iq3_xxs_sub(wrow + b * 98u, u % 8u, act_qs + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && r < n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[r] = 0.25f * s;
+  }
 }
 
 // HCA (ratio-1) attention decode for one token: one thread per head over

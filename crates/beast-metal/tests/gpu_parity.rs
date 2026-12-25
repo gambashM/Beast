@@ -377,6 +377,77 @@ fn gemm_resident_q6_k_parity() {
 }
 
 #[test]
+fn gemm_resident_m1_all_quant_formats() {
+    // `resident_gemm_parity` runs at m == 1, i.e. the simdgroup
+    // `*_m1` GEMV kernels used by the Stage-2 decode hot path.
+    // Cover all six quantized formats so a future edit to one
+    // `*_m1` kernel (or its dispatch) cannot silently break m == 1
+    // parity while the m == 2 tests still pass.
+    for (wt, seed) in [
+        (QuantType::Q8_0, 0x808_0000_0000_00A1),
+        (QuantType::Q5_K, 0x505_0000_0000_00A1),
+        (QuantType::Q6_K, 0x606_0000_0000_00A1),
+        (QuantType::IQ2_XXS, 0x0202_0000_0000_00A1),
+        (QuantType::IQ2_S, 0x0210_0000_0000_00A1),
+        (QuantType::IQ3_XXS, 0x0303_0000_0000_00A1),
+    ] {
+        resident_gemm_parity(wt, 3, 512, seed);
+    }
+}
+
+fn quant_gemm_m1_parity(wt: QuantType, seed: u64) {
+    // Generic `kernels::gemm` at m == 1 (same `*_m1` kernels, offset 0).
+    let Some(c) = ctx() else { return };
+    let (m, n_rows, n_cols) = (1usize, 3usize, 512usize);
+    let bb = wt.block_bytes();
+    let be = wt.block_elems();
+    let mut rng = Lcg(seed);
+    let mut w = vec![0u8; n_rows * (n_cols / be) * bb];
+    rng.fill_bytes(&mut w);
+    match wt {
+        QuantType::Q6_K => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 208, 0.5);
+            }
+        }
+        QuantType::Q5_K => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 0, 0.5);
+                set_half(blk, 2, 0.25);
+            }
+        }
+        _ => {
+            for blk in w.chunks_exact_mut(bb) {
+                set_half(blk, 0, 0.5);
+            }
+        }
+    }
+    let x: Vec<f32> = (0..m * n_cols)
+        .map(|_| rng.next_f32(-1.0, 1.0) * 0.5)
+        .collect();
+    let got = kernels::gemm(&c, wt, &w, n_rows, n_cols, &x, m).unwrap();
+    assert_parity(
+        &got,
+        &gemm_ref(wt, &w, n_rows, n_cols, &x, m),
+        &format!("gemm m1 {wt:?}"),
+    );
+}
+
+#[test]
+fn gemm_m1_all_quant_formats() {
+    for (wt, seed) in [
+        (QuantType::Q8_0, 0x808_0000_0000_00B1),
+        (QuantType::Q5_K, 0x505_0000_0000_00B1),
+        (QuantType::Q6_K, 0x606_0000_0000_00B1),
+        (QuantType::IQ2_XXS, 0x0202_0000_0000_00B1),
+        (QuantType::IQ2_S, 0x0210_0000_0000_00B1),
+        (QuantType::IQ3_XXS, 0x0303_0000_0000_00B1),
+    ] {
+        quant_gemm_m1_parity(wt, seed);
+    }
+}
+
+#[test]
 fn gemm_resident_q6_k_subnormal_d() {
     // Regression: real UD Q6_K blocks carry subnormal fp16 d scales
     // (e.g. 0x815A). `half_bits_to_float` mapped subnormals onto float
