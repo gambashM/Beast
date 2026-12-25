@@ -1580,12 +1580,44 @@ fn run_forward_at_inner(
         ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
             "run_forward_at_inner: Stage2 outcome without split".into(),
         )),
+        ForwardOutcome::Captured(_) => Err(EngineError::Shape(
+            "run_forward_at_inner: captured outcome without split".into(),
+        )),
     }
 }
 
 enum ForwardOutcome {
     Logits(Vec<f32>),
     Stage2(crate::stage2_client::Stage2Response),
+    /// Bisect capture mode: the Stage-1 payload that WOULD be shipped
+    /// (hidden + HC residual + Layer-20 HCA state), returned instead of
+    /// sending it. Used by the `--stage2-bisect-pos0` diagnostic.
+    Captured(Stage2Payload),
+}
+
+/// Stage-1 payload for one single-token step at `start_layer` (the exact
+/// bytes the Stage-2 wire frame carries, before dtype encoding).
+#[derive(Debug, Clone)]
+pub struct Stage2Payload {
+    pub hidden: Vec<f32>,
+    pub hc_residual: Vec<f32>,
+    pub hca: crate::stage2_client::HcaState,
+}
+
+/// Split-forward mode for `run_forward_at_inner_ex`: ship to a live
+/// Stage-2 client, or capture the payload for the bisect diagnostic.
+enum Split<'a> {
+    Ship(&'a mut crate::stage2_client::Stage2Client, usize),
+    Capture(usize),
+}
+
+impl Split<'_> {
+    fn start_layer(&self) -> usize {
+        match self {
+            Split::Ship(_, s) => *s,
+            Split::Capture(s) => *s,
+        }
+    }
 }
 
 /// N3-4 Step 1: single-token Stage-1 forward + Stage-2 ship.
@@ -1605,10 +1637,42 @@ pub fn run_forward_at_stage2(
     start_layer: usize,
 ) -> Result<crate::stage2_client::Stage2Response, EngineError> {
     crate::stage2_client::validate_start_layer(start_layer)?;
-    match run_forward_at_inner_ex(w, tokens, pos, backend, Some((client, start_layer)))? {
+    match run_forward_at_inner_ex(
+        w,
+        tokens,
+        pos,
+        backend,
+        Some(Split::Ship(client, start_layer)),
+    )? {
         ForwardOutcome::Stage2(r) => Ok(r),
         ForwardOutcome::Logits(_) => Err(EngineError::Shape(
             "run_forward_at_stage2: local outcome with split set".into(),
+        )),
+        ForwardOutcome::Captured(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2: captured outcome from ship path".into(),
+        )),
+    }
+}
+
+/// N3-4 bisect: run the split forward for ONE token at `pos` and return
+/// the exact Stage-1 payload (hidden + HC residual + Layer-20 HCA state)
+/// WITHOUT shipping it. Used by `--stage2-bisect-pos0` to dump the wire
+/// payload alongside local reference vectors for the Mac side.
+pub fn run_forward_at_stage2_capture(
+    w: &mut dyn WeightSource,
+    tokens: &[u32],
+    pos: &[i64],
+    backend: &mut dyn SublayerBackend,
+    start_layer: usize,
+) -> Result<Stage2Payload, EngineError> {
+    crate::stage2_client::validate_start_layer(start_layer)?;
+    match run_forward_at_inner_ex(w, tokens, pos, backend, Some(Split::Capture(start_layer)))? {
+        ForwardOutcome::Captured(p) => Ok(p),
+        ForwardOutcome::Logits(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2_capture: local outcome with capture set".into(),
+        )),
+        ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2_capture: shipped outcome from capture path".into(),
         )),
     }
 }
@@ -1619,7 +1683,7 @@ fn run_forward_at_inner_ex(
     tokens: &[u32],
     pos: &[i64],
     backend: &mut dyn SublayerBackend,
-    split: Option<(&mut crate::stage2_client::Stage2Client, usize)>,
+    split: Option<Split<'_>>,
 ) -> Result<ForwardOutcome, EngineError> {
     let stage1_t0 = std::time::Instant::now();
     let hp = w.hparams().clone();
@@ -1641,7 +1705,8 @@ fn run_forward_at_inner_ex(
             hc::HC_MULT
         )));
     }
-    if let Some((_, start_layer)) = split {
+    if let Some(split) = split.as_ref() {
+        let start_layer = split.start_layer();
         // Stage-2 `step` consumes ONE token per call and appends one
         // comp row / window-K row per position, so the split forward
         // is single-token only: callers ship prompt tokens one by one
@@ -1700,7 +1765,7 @@ fn run_forward_at_inner_ex(
     // the output head are never touched, so their weights are never read
     // (lazy WeightSource: no pread, no slab fetch, no GPU upload in the
     // distributed path). Local path: layer_limit == hp.n_layer, unchanged.
-    let layer_limit = split.as_ref().map_or(hp.n_layer, |(_, s)| *s);
+    let layer_limit = split.as_ref().map_or(hp.n_layer, |s| s.start_layer());
 
     for il in 0..layer_limit {
         // 2a. engram inject — PLE layers only (deepseek41.cpp:1141-1145)
@@ -1889,8 +1954,9 @@ fn run_forward_at_inner_ex(
     // hc_residual is absent (stage2.rs `step`), and its first-layer
     // identity collapse reads residual[..n_embd]. This is NOT a
     // hc_pre-collapsed activation; pre_prev stays Stage-2-internal.
-    if let Some((client, start_layer)) = split {
+    if let Some(split) = split {
         let stage1_ms = stage1_t0.elapsed().as_secs_f64() * 1e3;
+        let start_layer = split.start_layer();
         let position = pos[0] as usize;
         let hca = backend.hca_state_for_position(position)?.ok_or_else(|| {
             EngineError::Shape(
@@ -1911,19 +1977,30 @@ fn run_forward_at_inner_ex(
         }
         let hidden: Vec<f32> = inp[..n_embd].to_vec();
         let hc_residual: Vec<f32> = inp.clone();
-        let resp = client.step(&hidden, Some(&hc_residual), Some(&hca), position)?;
-        eprintln!(
-            "stage2: pos={position} start_layer={start_layer} stage1_ms={stage1_ms:.3} \
-             lan_rtt_ms={:.3} stage2_compute_ms={:.3} stage2_serialize_ms={:.3} \
-             total_ms={:.3} token={} k={}",
-            resp.rtt_us as f64 / 1e3,
-            resp.t_compute_us as f64 / 1e3,
-            resp.t_serialize_us as f64 / 1e3,
-            stage1_ms + resp.rtt_us as f64 / 1e3,
-            resp.selected_token,
-            resp.ids.len()
-        );
-        return Ok(ForwardOutcome::Stage2(resp));
+        match split {
+            Split::Ship(client, _) => {
+                let resp = client.step(&hidden, Some(&hc_residual), Some(&hca), position)?;
+                eprintln!(
+                    "stage2: pos={position} start_layer={start_layer} stage1_ms={stage1_ms:.3} \
+                     lan_rtt_ms={:.3} stage2_compute_ms={:.3} stage2_serialize_ms={:.3} \
+                     total_ms={:.3} token={} k={}",
+                    resp.rtt_us as f64 / 1e3,
+                    resp.t_compute_us as f64 / 1e3,
+                    resp.t_serialize_us as f64 / 1e3,
+                    stage1_ms + resp.rtt_us as f64 / 1e3,
+                    resp.selected_token,
+                    resp.ids.len()
+                );
+                return Ok(ForwardOutcome::Stage2(resp));
+            }
+            Split::Capture(_) => {
+                return Ok(ForwardOutcome::Captured(Stage2Payload {
+                    hidden,
+                    hc_residual,
+                    hca,
+                }));
+            }
+        }
     }
 
     // 3. output head (:1230-1246). No hc_head: collapse with the LAST FFN's

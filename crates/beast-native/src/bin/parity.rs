@@ -194,6 +194,13 @@ enum Cmd {
         /// Stage-2 entry layer (default 33; only 33 supported).
         #[arg(long, default_value_t = 33)]
         stage2_start_layer: usize,
+        /// N3-4 bisect diagnostic (local only): capture the Stage-1 payload
+        /// at pos 0 plus local reference vectors (L33 attention/FFN,
+        /// L34..L39 outputs, output_norm, output.weight top-20 + argmax)
+        /// into this binary dump file and exit. Requires a single-token
+        /// prompt; mutually exclusive with --stage2-addr.
+        #[arg(long)]
+        stage2_bisect_pos0: Option<PathBuf>,
     },
 }
 
@@ -253,6 +260,7 @@ fn main() {
             validate,
             stage2_addr,
             stage2_start_layer,
+            stage2_bisect_pos0,
         } => {
             if fast_kernels {
                 select_fast_kernels_pack();
@@ -276,6 +284,7 @@ fn main() {
                 no_kv_snapshot,
                 stage2_addr.as_deref(),
                 stage2_start_layer,
+                stage2_bisect_pos0.as_deref(),
             )
         }
     };
@@ -549,6 +558,240 @@ fn dump_gpu_stats() {
 /// allows --ignore-eos biasing + diag/dump; token-only mode hard-
 /// errors on --ignore-eos instead of guessing the next-best token).
 #[allow(clippy::too_many_arguments)]
+/// N3-4 bisect diagnostic: capture the Stage-1 payload at `pos = 0` (what
+/// would be shipped to `beast-stage2`) plus local reference vectors from a
+/// full local forward at `pos = 0` (L33 attention / FFN, L34..L39 final
+/// outputs, output_norm, output.weight top-20 + argmax) into one binary
+/// dump file. Format: magic `BMTBIS1\0` + version u32 + section-count
+/// u32, then a section table (name_len u32, name, offset u64, len u64,
+/// crc32 u32, l2_norm f32, first16 = first 16 elements as f32 LE bit
+/// patterns), then the payload sections concatenated in table order.
+/// The Mac side parses the table and compares each section against its
+/// own L33-39 computation. Local-only; exits without generation.
+fn replay2_bisect(
+    eng: &mut Engine,
+    _tok: &beast_native::tokenizer::Tokenizer,
+    backend: &mut WiredBackend,
+    tokens: &[u32],
+    out_path: &Path,
+) -> i32 {
+    use beast_native::engine::run_forward_at_stage2_capture;
+    if tokens.is_empty() {
+        eprintln!("stage2-bisect: empty prompt");
+        return 2;
+    }
+    let tok0 = tokens[0];
+    // Capture the wire payload (single-token split forward, pos 0).
+    backend.set_streaming(true);
+    let payload = match run_forward_at_stage2_capture(eng, &[tok0], &[0], backend, 33) {
+        Ok(p) => p,
+        Err(e) => return report_err(&e),
+    };
+    // Full local forward at pos 0 with trace dumps enabled so the
+    // reference vectors come from the same engine path as a normal run.
+    let trace_dir =
+        std::env::temp_dir().join(format!("beast_stage2_bisect_{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&trace_dir) {
+        eprintln!(
+            "stage2-bisect: cannot create trace dir {}: {e}",
+            trace_dir.display()
+        );
+        return 2;
+    }
+    std::env::set_var("BEAST_NATIVE_TRACE", &trace_dir);
+    let logits = match beast_native::engine::run_forward_at(eng, &[tok0], &[0], backend) {
+        Ok(l) => l,
+        Err(e) => {
+            std::env::remove_var("BEAST_NATIVE_TRACE");
+            return report_err(&e);
+        }
+    };
+    std::env::remove_var("BEAST_NATIVE_TRACE");
+    let read_trace = |name: &str| -> Result<Vec<f32>, i32> {
+        let path = trace_dir.join(format!("{name}.f32bin"));
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "stage2-bisect: cannot read trace dump {}: {e}",
+                    path.display()
+                );
+                return Err(2);
+            }
+        };
+        if bytes.len() % 4 != 0 {
+            eprintln!(
+                "stage2-bisect: trace dump {} len {} not a multiple of 4",
+                path.display(),
+                bytes.len()
+            );
+            return Err(2);
+        }
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    };
+    // Reference vectors (trace dumps, all 40 layers ran in the full forward).
+    let l32_out = match read_trace("l32_inp_out") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let l33_attn = match read_trace("l33_attn_out") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let l33_ffn = match read_trace("l33_ffn_out") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let l33_router_sel = match read_trace("l33_router_sel") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let mut layer_outs: Vec<(String, Vec<f32>)> = Vec::new();
+    for il in 34..=39usize {
+        let v = match read_trace(&format!("l{il:02}_inp_out")) {
+            Ok(v) => v,
+            Err(c) => return c,
+        };
+        layer_outs.push((format!("l{il}_out"), v));
+    }
+    let final_cur = match read_trace("final_cur") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let final_last = match read_trace("final_last") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let _ = std::fs::remove_dir_all(&trace_dir);
+
+    // top-20 of the full-forward logits (score desc, id asc on ties).
+    let mut scored: Vec<(f32, u32)> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, v)| (v, i as u32))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    let argmax = scored.first().map(|&(_, id)| id).unwrap_or(0);
+    let top20: Vec<(u32, f32)> = scored.iter().take(20).map(|&(v, id)| (id, v)).collect();
+
+    // Assemble sections: (name, bytes).
+    let mut sections: Vec<(String, Vec<u8>)> = Vec::new();
+    let f32le = |xs: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(xs.len() * 4);
+        for &x in xs {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let u32le = |xs: &[u32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(xs.len() * 4);
+        for &x in xs {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    sections.push(("hidden".to_string(), f32le(&payload.hidden)));
+    sections.push(("hc_residual".to_string(), f32le(&payload.hc_residual)));
+    sections.push(("l32_out".to_string(), f32le(&l32_out)));
+    sections.push(("hca_comp".to_string(), f32le(&payload.hca.comp_rows)));
+    sections.push(("hca_topk32".to_string(), u32le(&payload.hca.topk32)));
+    sections.push(("hca_cand".to_string(), u32le(&payload.hca.cand)));
+    sections.push(("l33_attn".to_string(), f32le(&l33_attn)));
+    sections.push(("l33_ffn".to_string(), f32le(&l33_ffn)));
+    sections.push(("l33_router_sel".to_string(), f32le(&l33_router_sel)));
+    for (name, v) in layer_outs {
+        sections.push((name, f32le(&v)));
+    }
+    sections.push(("final_cur".to_string(), f32le(&final_cur)));
+    sections.push(("final_last".to_string(), f32le(&final_last)));
+    let mut top20_bytes = Vec::new();
+    for &(id, v) in &top20 {
+        top20_bytes.extend_from_slice(&id.to_le_bytes());
+        top20_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    sections.push(("top20".to_string(), top20_bytes));
+    sections.push(("argmax".to_string(), argmax.to_le_bytes().to_vec()));
+
+    // Header + section table.
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"BMTBIS1\0");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    let table_start = out.len();
+    for (name, bytes) in &sections {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        entry.extend_from_slice(name.as_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes()); // offset, patched below
+        entry.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        entry.extend_from_slice(&beast_native::stage2_client::crc32(bytes).to_le_bytes());
+        // L2 norm + first 16 elements (f32 bit patterns; u32 sections read
+        // as their raw bits, matching the on-disk layout).
+        let vals: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let norm: f32 = vals.iter().map(|v| v * v).sum::<f32>().sqrt();
+        entry.extend_from_slice(&norm.to_le_bytes());
+        for i in 0..16 {
+            entry.extend_from_slice(&vals.get(i).copied().unwrap_or(0.0).to_le_bytes());
+        }
+        out.extend_from_slice(&entry);
+    }
+    // Patch offsets: payload starts after the table.
+    let mut off = out.len() as u64;
+    let mut table_off = table_start;
+    for (_name, bytes) in &sections {
+        // walk the table entry for this section to patch its offset field
+        let name_len =
+            u32::from_le_bytes(out[table_off..table_off + 4].try_into().unwrap()) as usize;
+        let offset_field = table_off + 4 + name_len;
+        out[offset_field..offset_field + 8].copy_from_slice(&off.to_le_bytes());
+        table_off = offset_field + 8 + 8 + 4 + 4 + 16 * 4; // offset(8) len(8) crc(4) norm(4) first16(64)
+        out.extend_from_slice(bytes);
+        off += bytes.len() as u64;
+    }
+    if let Err(e) = std::fs::write(out_path, &out) {
+        eprintln!("stage2-bisect: cannot write {}: {e}", out_path.display());
+        return 2;
+    }
+    eprintln!(
+        "stage2-bisect: wrote {} ({} bytes, {} sections) argmax={argmax} top20={top20:?}",
+        out_path.display(),
+        out.len(),
+        sections.len()
+    );
+    for (name, bytes) in &sections {
+        let norm: f32 = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        eprintln!(
+            "  {name}: len={} crc32={:08X} l2_norm={norm:.4}",
+            bytes.len(),
+            beast_native::stage2_client::crc32(bytes)
+        );
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)] // CLI dispatch: explicit flag plumbing
 fn replay2_stage2(
     eng: &mut Engine,
     tok: &beast_native::tokenizer::Tokenizer,
@@ -847,6 +1090,7 @@ fn replay2(
     no_kv_snapshot: bool,
     stage2_addr: Option<&str>,
     stage2_start_layer: usize,
+    stage2_bisect_pos0: Option<&Path>,
 ) -> i32 {
     let dir = model_dir(md);
     let tp = table.map(|p| p.to_path_buf()).unwrap_or_else(default_table);
@@ -947,6 +1191,18 @@ fn replay2(
     // N2-1: incremental mode keeps the backend state persistent across
     // forwards (dense prefill first, then append-only single-token steps).
     backend.set_streaming(incr);
+    // N3-4 bisect diagnostic: capture the Stage-1 payload at pos 0 plus
+    // local reference vectors, then exit (local-only; no generation).
+    if let Some(bisect_path) = stage2_bisect_pos0 {
+        if stage2_addr.is_some() {
+            eprintln!(
+                "stage2-bisect: --stage2-bisect-pos0 is local-only; \
+                 drop --stage2-addr"
+            );
+            return 2;
+        }
+        return replay2_bisect(&mut eng, &tok, &mut backend, &tokens, bisect_path);
+    }
     // N3-3 Step 3: KV snapshots only in --incr mode (see kv_snapshot.rs:
     // dense recompute rewrites KV per layer, so restore cannot help there).
     if incr {
