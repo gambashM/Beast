@@ -1602,6 +1602,11 @@ pub struct Stage2Payload {
     pub hidden: Vec<f32>,
     pub hc_residual: Vec<f32>,
     pub hca: crate::stage2_client::HcaState,
+    /// Layer-32 FFN pre-mix (`[HC]` for the single token; `nt == 1`),
+    /// shipped as the trailing `pre_prev` field under
+    /// `FLAG_HAS_PRE_PREV`. After the L0..32 loop, `pre_prev` holds
+    /// exactly this layer's FFN `pre` (legacy 2g / fused `ffn_pre`).
+    pub pre_prev: [f32; 4],
 }
 
 /// Split-forward mode for `run_forward_at_inner_ex`: ship to a live
@@ -1624,10 +1629,10 @@ impl Split<'_> {
 /// Executes layers `0..start_layer` locally (start_layer must be 33 —
 /// the HCA capture assumes the L33-39 ratio-1 stack), captures the
 /// Layer-20 HCA state, ships `hidden` (HC channel 0) + the full HC
-/// residual stream + HCA payload, and returns the Stage-2 response.
-/// `pre_prev` is NOT shipped: Stage-2 keeps it internally
-/// (`Stage2Runner::pre_prev`, chained across `step` calls).
-/// `start_layer` != 33 fails loud in the client, before any work.
+/// residual stream + HCA payload + the Layer-32 FFN `pre_prev`
+/// (trailing, `FLAG_HAS_PRE_PREV`, every token step), and returns the
+/// Stage-2 response. `start_layer` != 33 fails loud in the client,
+/// before any work.
 pub fn run_forward_at_stage2(
     w: &mut dyn WeightSource,
     tokens: &[u32],
@@ -1655,8 +1660,10 @@ pub fn run_forward_at_stage2(
 }
 
 /// N3-4 bisect: run the split forward for ONE token at `pos` and return
-/// the exact Stage-1 payload (hidden + HC residual + Layer-20 HCA state)
-/// WITHOUT shipping it. Used by `--stage2-bisect-pos0` to dump the wire
+/// the exact Stage-1 payload (hidden + HC residual + Layer-20 HCA state
+/// + Layer-32 FFN `pre_prev`) WITHOUT shipping it.
+///
+/// Used by the `--stage2-bisect-pos0` diagnostic to dump the wire
 /// payload alongside local reference vectors for the Mac side.
 pub fn run_forward_at_stage2_capture(
     w: &mut dyn WeightSource,
@@ -1952,12 +1959,36 @@ fn run_forward_at_inner_ex(
     // docs): hc_residual = the full stream, hidden = channel 0
     // (`inp[..n_embd]`) — Stage-2 uses it only as the fallback when
     // hc_residual is absent (stage2.rs `step`), and its first-layer
-    // identity collapse reads residual[..n_embd]. This is NOT a
-    // hc_pre-collapsed activation; pre_prev stays Stage-2-internal.
+    // hc_pre collapse uses the shipped `pre_prev`. This is NOT a
+    // hc_pre-collapsed activation.
+    // Layer-32 FFN `pre_prev`: after the L0..32 loop, `pre_prev` is
+    // exactly layer 32's FFN `pre` ([HC, nt] with nt == 1, enforced by
+    // the split guard above) — the vector L33's hc_pre must collapse
+    // with. Capture it on EVERY token step, fail loud if the loop did
+    // not set it or its shape is not [HC].
     if let Some(split) = split {
         let stage1_ms = stage1_t0.elapsed().as_secs_f64() * 1e3;
         let start_layer = split.start_layer();
         let position = pos[0] as usize;
+        let pre_prev_arr: [f32; 4] = match pre_prev.as_deref() {
+            Some(pp) if pp.len() == hc::HC_MULT => {
+                let mut arr = [0.0f32; 4];
+                arr.copy_from_slice(pp);
+                arr
+            }
+            Some(pp) => {
+                return Err(EngineError::Shape(format!(
+                    "stage2 split: pre_prev len {} != HC {} (start_layer {start_layer})",
+                    pp.len(),
+                    hc::HC_MULT
+                )));
+            }
+            None => {
+                return Err(EngineError::Shape(
+                    "stage2 split: pre_prev unset after Stage-1 layers".into(),
+                ));
+            }
+        };
         let hca = backend.hca_state_for_position(position)?.ok_or_else(|| {
             EngineError::Shape(
                 "stage2 split: backend did not capture HCA state (Layer-20 comp / \
@@ -1979,7 +2010,13 @@ fn run_forward_at_inner_ex(
         let hc_residual: Vec<f32> = inp.clone();
         match split {
             Split::Ship(client, _) => {
-                let resp = client.step(&hidden, Some(&hc_residual), Some(&hca), position)?;
+                let resp = client.step_with_pre_prev(
+                    &hidden,
+                    Some(&hc_residual),
+                    Some(&hca),
+                    position,
+                    Some(&pre_prev_arr),
+                )?;
                 eprintln!(
                     "stage2: pos={position} start_layer={start_layer} stage1_ms={stage1_ms:.3} \
                      lan_rtt_ms={:.3} stage2_compute_ms={:.3} stage2_serialize_ms={:.3} \
@@ -1998,6 +2035,7 @@ fn run_forward_at_inner_ex(
                     hidden,
                     hc_residual,
                     hca,
+                    pre_prev: pre_prev_arr,
                 }));
             }
         }

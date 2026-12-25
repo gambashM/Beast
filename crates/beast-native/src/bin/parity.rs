@@ -559,7 +559,8 @@ fn dump_gpu_stats() {
 /// errors on --ignore-eos instead of guessing the next-best token).
 #[allow(clippy::too_many_arguments)]
 /// N3-4 bisect diagnostic: capture the Stage-1 payload at `pos = 0` (what
-/// would be shipped to `beast-stage2`) plus local reference vectors from a
+/// would be shipped to `beast-stage2`, incl. the Layer-32 FFN `pre_prev`
+/// as a `pre_prev` section) plus local reference vectors from a
 /// full local forward at `pos = 0` (L33 attention / FFN, L34..L39 final
 /// outputs, output_norm, output.weight top-20 + argmax) into one binary
 /// dump file. Format: magic `BMTBIS1\0` + version u32 + section-count
@@ -702,6 +703,10 @@ fn replay2_bisect(
     };
     sections.push(("hidden".to_string(), f32le(&payload.hidden)));
     sections.push(("hc_residual".to_string(), f32le(&payload.hc_residual)));
+    // Layer-32 FFN pre-mix shipped as the trailing `pre_prev` field
+    // (FLAG_HAS_PRE_PREV): exact 4 x f32, no fitting needed on the
+    // Mac `--bisect` side (bisect.rs reads it by name).
+    sections.push(("pre_prev".to_string(), f32le(&payload.pre_prev)));
     sections.push(("l32_out".to_string(), f32le(&l32_out)));
     sections.push(("hca_comp".to_string(), f32le(&payload.hca.comp_rows)));
     sections.push(("hca_topk32".to_string(), u32le(&payload.hca.topk32)));
