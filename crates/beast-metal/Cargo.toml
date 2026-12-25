@@ -1,0 +1,23 @@
+[package]
+name = "beast-metal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pure Rust + Direct Metal Stage-2 backend (L33-39 + output.weight) for DeepSeek-V4.1. Zero libmlx, zero Python."
+# Self-contained workspace: deliberately NOT a member of the root workspace
+# until Lane 1 integrates this crate after N3-2/N3-3 (swarm isolation).
+# Build/test standalone: cargo test --manifest-path crates/beast-metal/Cargo.toml -j 4
+[workspace]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3.2"
+dispatch2 = "0.3"
+
+[lib]
+name = "beast_metal"
+path = "src/lib.rs"
+
+[profile.release]
+strip = true
