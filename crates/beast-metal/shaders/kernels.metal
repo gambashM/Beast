@@ -1174,20 +1174,21 @@ kernel void gemm_iq3_xxs_m1(const device uchar *w [[buffer(0)]], const device uc
   }
 }
 
-// HCA (ratio-1) attention decode for one token: one thread per head over
-// window keys (kv cache, rows 0..n_win) followed by compressed-latent
-// keys (comp, rows 0..n_comp, head_dim only). Window rows are masked when
-// pos - u >= n_swa; comp rows are visible only when sel[j] != 0 and
-// j < n_vis (= pos+1 for ratio 1). Scores are unscaled dot products;
-// softmax with sinks applies kq_scale and the sink as a denominator-only
-// term, exactly as beast-native attend_head / softmax_row_sinks. K == V.
+// One threadgroup (128 threads) per head. Lanes parallelize over
+// keys; each key's dot uses the same sequential `hd` loop as the
+// scalar kernel (bit-identical reduction), so scores match the
+// pre-parallelization kernel exactly. Softmax mirrors
+// ops::softmax_row_sinks exactly (m = max(scores, sink), sink as a
+// denominator-only term). Output accumulation loops over keys in
+// ascending order per output element. K == V.
 // params: [n_head, hd, n_win, n_comp, pos, n_swa, kq_scale_bits]
-// Host caps n_win + n_comp <= 2048.
+// Host caps n_win + n_comp <= 2048 and hd <= 1024.
 kernel void attn_decode_hca(const device float *q [[buffer(0)]], const device float *kv [[buffer(1)]],
                             const device float *comp [[buffer(2)]], const device uint *sel [[buffer(3)]],
                             const device float *sinks [[buffer(4)]], device float *out [[buffer(5)]],
                             const device uint *params [[buffer(6)]],
-                            const uint h [[thread_position_in_grid]]) {
+                            const uint3 tg [[threadgroup_position_in_grid]],
+                            const uint3 tid [[thread_position_in_threadgroup]]) {
   const uint n_head = params[0];
   const uint hd = params[1];
   const uint n_win = params[2];
@@ -1195,42 +1196,61 @@ kernel void attn_decode_hca(const device float *q [[buffer(0)]], const device fl
   const uint pos = params[4];
   const uint n_swa = params[5];
   const float scale = uint_bits_to_float(params[6]);
-  if (h >= n_head) return;
+  const uint h = tg.x;
+  if (h >= n_head || hd > 1024u) return;
   const uint n_keys = n_win + n_comp;
-  if (n_keys > 2048) return; // host caps max_seq
-  float scores[2048];
-  for (uint u = 0; u < n_win; ++u) {
+  if (n_keys == 0 || n_keys > 2048) return; // host caps max_seq
+  const uint lane = tid.x;
+  threadgroup float tg_scores[2048];
+  const device float *qrow = q + uint(h) * hd;
+  // Phase 1: masked scores; lanes stride over keys.
+  for (uint u = lane; u < n_keys; u += 128u) {
     float d = 0.0f;
-    for (uint a = 0; a < hd; ++a) d += kv[u * hd + a] * q[h * hd + a];
-    float wp = d * scale;
-    if (pos - u >= n_swa) wp = -INFINITY;
-    scores[u] = wp;
+    if (u < n_win) {
+      const device float *krow = kv + uint(u) * hd;
+      for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+      tg_scores[u] = (pos - u >= n_swa) ? -INFINITY : d * scale;
+    } else {
+      const uint j = u - n_win;
+      const device float *krow = comp + uint(j) * hd;
+      for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+      tg_scores[u] = (sel[j] != 0 && j < pos + 1u) ? d * scale : -INFINITY;
+    }
   }
-  for (uint j = 0; j < n_comp; ++j) {
-    float d = 0.0f;
-    for (uint a = 0; a < hd; ++a) d += comp[j * hd + a] * q[h * hd + a];
-    float wp = (sel[j] != 0 && j < pos + 1) ? d * scale : -INFINITY;
-    scores[n_win + j] = wp;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Phase 2: softmax with sink (lane 0; n_keys <= 2048).
+  if (lane == 0) {
+    float m = tg_scores[0];
+    for (uint u = 1; u < n_keys; ++u) m = max(m, tg_scores[u]);
+    const float sink = sinks[h];
+    m = max(m, sink);
+    float sum = 0.0f;
+    for (uint u = 0; u < n_keys; ++u) {
+      tg_scores[u] = exp(tg_scores[u] - m);
+      sum += tg_scores[u];
+    }
+    sum += exp(sink - m);
+    const float inv = 1.0f / sum;
+    for (uint u = 0; u < n_keys; ++u) tg_scores[u] *= inv;
   }
-  float m = scores[0];
-  for (uint u = 1; u < n_keys; ++u) m = max(m, scores[u]);
-  const float sink = sinks[h];
-  m = max(m, sink);
-  float sum = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Phase 3: weighted accumulation, lanes stride over output dims,
+  // keys ascending per output element.
+  float acc[8];
+  const uint ndims = (hd + 127u) / 128u;
+  for (uint i = 0; i < ndims; ++i) acc[i] = 0.0f;
   for (uint u = 0; u < n_keys; ++u) {
-    scores[u] = exp(scores[u] - m);
-    sum += scores[u];
+    const float p = tg_scores[u];
+    const device float *vrow = (u < n_win) ? (kv + uint(u) * hd) : (comp + uint(u - n_win) * hd);
+    for (uint i = 0; i < ndims; ++i) {
+      const uint d = lane + i * 128u;
+      if (d < hd) acc[i] += p * vrow[d];
+    }
   }
-  sum += exp(sink - m);
-  const float inv = 1.0f / sum;
-  for (uint d = 0; d < hd; ++d) out[h * hd + d] = 0.0f;
-  for (uint u = 0; u < n_win; ++u) {
-    const float p = scores[u] * inv;
-    for (uint d = 0; d < hd; ++d) out[h * hd + d] += p * kv[u * hd + d];
-  }
-  for (uint j = 0; j < n_comp; ++j) {
-    const float p = scores[n_win + j] * inv;
-    for (uint d = 0; d < hd; ++d) out[h * hd + d] += p * comp[j * hd + d];
+  device float *orow = out + uint(h) * hd;
+  for (uint i = 0; i < ndims; ++i) {
+    const uint d = lane + i * 128u;
+    if (d < hd) orow[d] = acc[i];
   }
 }
 
@@ -1513,45 +1533,67 @@ kernel void kv_append(const device float *src [[buffer(0)]], device float *kv [[
   kv[params[0] * params[1] + d] = v;
 }
 
-// params: [n_head, head_dim, n_keys, n_swa, kq_scale_bits]. One thread per
-// head; K == V (MLA window row). Softmax mirrors ops::softmax_row_sinks
-// exactly: wp = x*scale + mask (masked u: -inf), M = max(max wp, sink),
-// p = exp(wp-M) / (sum + exp(sink-M)), accumulate u ascending.
-// Mask: u > pos is impossible (n_keys == pos+1); mask iff (pos-u) >= n_swa.
+// params: [n_head, head_dim, n_keys, n_swa, kq_scale_bits]. One
+// threadgroup (128 threads) per head; lanes stride over keys and each
+// key's dot uses the same sequential `hd` loop as the scalar kernel
+// (bit-identical reduction). Softmax mirrors ops::softmax_row_sinks
+// exactly (masked u: -inf; sink denominator-only), output accumulation
+// over keys ascending per output element. K == V.
+// Host caps n_keys <= 1024 and head_dim <= 1024.
 kernel void attn_decode(const device float *q [[buffer(0)]], const device float *kv [[buffer(1)]],
                         const device float *sinks [[buffer(2)]], device float *out [[buffer(3)]],
                         const device uint *params [[buffer(4)]],
-                        const uint h [[thread_position_in_grid]]) {
+                        const uint3 tg [[threadgroup_position_in_grid]],
+                        const uint3 tid [[thread_position_in_threadgroup]]) {
   const uint n_head = params[0];
   const uint hd = params[1];
   const uint n_keys = params[2];
   const uint n_swa = params[3];
   const float scale = uint_bits_to_float(params[4]);
-  if (h >= n_head) return;
+  const uint h = tg.x;
+  if (h >= n_head || hd > 1024u) return;
+  if (n_keys == 0 || n_keys > 1024) return; // host caps max_seq
   const uint pos = n_keys - 1;
-  float scores[1024];
-  if (n_keys > 1024) return; // host caps max_seq; decode uses n_keys <= max_seq
-  for (uint u = 0; u < n_keys; ++u) {
+  const uint lane = tid.x;
+  threadgroup float tg_scores[1024];
+  const device float *qrow = q + uint(h) * hd;
+  for (uint u = lane; u < n_keys; u += 128u) {
+    const device float *krow = kv + uint(u) * hd;
     float d = 0.0f;
-    for (uint a = 0; a < hd; ++a) d += kv[u * hd + a] * q[h * hd + a];
-    float wp = d * scale;
-    if (pos - u >= n_swa) wp = -INFINITY;
-    scores[u] = wp;
+    for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+    tg_scores[u] = (pos - u >= n_swa) ? -INFINITY : d * scale;
   }
-  float m = scores[0];
-  for (uint u = 1; u < n_keys; ++u) m = max(m, scores[u]);
-  const float sink = sinks[h];
-  m = max(m, sink);
-  float sum = 0.0f;
-  for (uint u = 0; u < n_keys; ++u) {
-    scores[u] = exp(scores[u] - m);
-    sum += scores[u];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) {
+    float m = tg_scores[0];
+    for (uint u = 1; u < n_keys; ++u) m = max(m, tg_scores[u]);
+    const float sink = sinks[h];
+    m = max(m, sink);
+    float sum = 0.0f;
+    for (uint u = 0; u < n_keys; ++u) {
+      tg_scores[u] = exp(tg_scores[u] - m);
+      sum += tg_scores[u];
+    }
+    sum += exp(sink - m);
+    const float inv = 1.0f / sum;
+    for (uint u = 0; u < n_keys; ++u) tg_scores[u] *= inv;
   }
-  sum += exp(sink - m);
-  const float inv = 1.0f / sum;
-  for (uint d = 0; d < hd; ++d) out[h * hd + d] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float acc[8];
+  const uint ndims = (hd + 127u) / 128u;
+  for (uint i = 0; i < ndims; ++i) acc[i] = 0.0f;
   for (uint u = 0; u < n_keys; ++u) {
-    const float p = scores[u] * inv;
-    for (uint d = 0; d < hd; ++d) out[h * hd + d] += p * kv[u * hd + d];
+    const float p = tg_scores[u];
+    const device float *vrow = kv + uint(u) * hd;
+    for (uint i = 0; i < ndims; ++i) {
+      const uint d = lane + i * 128u;
+      if (d < hd) acc[i] += p * vrow[d];
+    }
+  }
+  device float *orow = out + uint(h) * hd;
+  for (uint i = 0; i < ndims; ++i) {
+    const uint d = lane + i * 128u;
+    if (d < hd) orow[d] = acc[i];
   }
 }
+

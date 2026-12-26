@@ -1360,8 +1360,8 @@ pub fn kv_append_dispatch<D: Dispatch>(
     )
 }
 
-/// Window attention decode for one token: one thread per head over the
-/// preallocated KV cache (`n_keys == pos+1`, K == V).
+/// Window attention decode for one token: one threadgroup (128 threads)
+/// per head over the preallocated KV cache (`n_keys == pos+1`, K == V).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_decode(
     ctx: &MetalContext,
@@ -1422,7 +1422,7 @@ pub fn attn_decode_dispatch<D: Dispatch>(
             n_swa as u32,
             kq_scale.to_bits(),
         ],
-        round_up(n_head, 128),
+        n_head * 128,
         128,
     )
 }
@@ -1507,7 +1507,7 @@ pub fn attn_decode_hca_dispatch<D: Dispatch>(
             n_swa as u32,
             kq_scale.to_bits(),
         ],
-        round_up(n_head, 128),
+        n_head * 128,
         128,
     )
 }

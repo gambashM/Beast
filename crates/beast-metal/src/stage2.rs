@@ -27,11 +27,11 @@ use crate::fp16::f32_to_fp16;
 use crate::gguf_stage2::LoadedStage2;
 use crate::hc::{build_hc_mixes, hc_mix_dim, hc_mixes_from_row, hc_post, hc_pre};
 use crate::kernels::{
-    attn_decode_dispatch, attn_decode_hca, axpy_into_dispatch, gemm_resident,
-    gemm_resident_dispatch, gemm_resident_q8k, hc_post_into, hc_pre_into, hc_pre_into_dispatch,
-    kv_append_dispatch, quantize_act_q8k, rmsnorm_into_dispatch, rmsnorm_weighted_into,
-    rmsnorm_weighted_into_dispatch, rope_into, rope_into_dispatch, swiglu_into_dispatch,
-    QuantizedAct, ResidentWeight,
+    attn_decode_dispatch, attn_decode_hca_dispatch, axpy_into_dispatch, gemm_resident,
+    gemm_resident_dispatch, gemm_resident_q8k, hc_post_into, hc_post_into_dispatch, hc_pre_into,
+    hc_pre_into_dispatch, kv_append_dispatch, quantize_act_q8k, rmsnorm_into_dispatch,
+    rmsnorm_weighted_into, rmsnorm_weighted_into_dispatch, rope_into, rope_into_dispatch,
+    swiglu_into_dispatch, QuantizedAct, ResidentWeight,
 };
 use crate::ops::{argmax, rms_norm_weighted, swiglu_clamp, top_k_indices};
 use crate::quant::{dequantize_row, gemm_cpu, QuantType};
@@ -1153,6 +1153,11 @@ pub struct Stage2Runner {
     /// Keeps weight + KV buffers pinned resident (see
     /// `MetalContext::pin_resident_buffers`); must outlive the runner.
     residency_set: Option<crate::ffi::ResidencySet>,
+    /// `(arena offset, n_comp)` of the last incremental `comp_latent`
+    /// staging. The arena is rewound each step but contents persist, and
+    /// the allocation order before `comp_latent` is fixed, so only the
+    /// newest row needs writing when the offset matches.
+    comp_latent_cache: Option<(usize, usize)>,
 }
 
 /// Best-effort residency pin over every resident weight + KV buffer
@@ -1165,6 +1170,7 @@ fn pin_residency(
     output_norm: &crate::ffi::Buffer,
     output: &ResidentWeight,
     kv_caches: &[crate::ffi::Buffer],
+    arena: &crate::arena::Arena,
 ) -> Option<crate::ffi::ResidencySet> {
     fn push_w(buffers: &mut Vec<crate::ffi::Buffer>, w: &ResidentWeight) {
         buffers.push(w.buffer.clone());
@@ -1206,6 +1212,9 @@ fn pin_residency(
     buffers.push(output_norm.clone());
     push_w(&mut buffers, output);
     buffers.extend(kv_caches.iter().cloned());
+    // The arena is touched by the first dispatch of every step; pinning
+    // it stops idle-gap fault-in from landing in the first hc phase.
+    buffers.push(arena.buffer().clone());
     match ctx.pin_resident_buffers(&buffers) {
         Ok(set) => set,
         Err(e) => {
@@ -1341,7 +1350,14 @@ impl Stage2Runner {
             weights.output.n_rows,
             weights.output.n_cols,
         )?;
-        let residency_set = pin_residency(&ctx, &resident, &output_norm_buf, &output_w, &kv_caches);
+        let residency_set = pin_residency(
+            &ctx,
+            &resident,
+            &output_norm_buf,
+            &output_w,
+            &kv_caches,
+            &arena,
+        );
         Ok(Self {
             ctx,
             cfg,
@@ -1355,6 +1371,7 @@ impl Stage2Runner {
             next_pos: 0,
             pre_prev: None,
             hca_comp: Vec::new(),
+            comp_latent_cache: None,
             residency_set,
         })
     }
@@ -1556,7 +1573,14 @@ impl Stage2Runner {
         let arena = Arena::new(&ctx, arena_capacity)?;
         let output_norm_buf = f32buf("output_norm.weight", cfg.n_embd)?;
         let output_w = upload("output.weight", cfg.vocab, cfg.n_embd)?;
-        let residency_set = pin_residency(&ctx, &resident, &output_norm_buf, &output_w, &kv_caches);
+        let residency_set = pin_residency(
+            &ctx,
+            &resident,
+            &output_norm_buf,
+            &output_w,
+            &kv_caches,
+            &arena,
+        );
         // `loaded` (descriptors only) is dropped here; the guard below
         // measures the single-copy steady state.
         let snap = ctx.memory_snapshot();
@@ -1582,6 +1606,7 @@ impl Stage2Runner {
             next_pos: 0,
             pre_prev: None,
             hca_comp: Vec::new(),
+            comp_latent_cache: None,
             residency_set,
         })
     }
@@ -1614,6 +1639,7 @@ impl Stage2Runner {
         self.next_pos = 0;
         self.pre_prev = None;
         self.hca_comp.clear();
+        self.comp_latent_cache = None;
     }
 
     /// gemm_resident from an arena f32 slice, converting the activation to
@@ -1719,25 +1745,28 @@ impl Stage2Runner {
         )
     }
 
-    /// HC mixes for one token via GPU hc_fn GEMM + CPU affine/sinkhorn.
-    fn hc_mixes_gpu(
-        &mut self,
+    /// Encode `rmsnorm(inp) -> hc_fn GEMM` into `batch`, then commit,
+    /// read the mixes row, and finish affine/sinkhorn on the host.
+    /// The caller may encode a producer kernel (e.g. `hc_post`) into
+    /// the same batch first; `inp_slice` must be its output. Takes the
+    /// runner's fields directly: `batch` borrows `&ctx`, so a `&mut
+    /// self` receiver would conflict with the caller's batch.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mixes_tail(
+        ctx: &MetalContext,
+        arena: &mut Arena,
+        cfg: Stage2Config,
+        batch: Batch,
         inp_slice: crate::arena::ArenaSlice,
         fn_w: &ResidentWeight,
         scale: &[f32],
         base: &[f32],
     ) -> Result<Mixes3, MetalError> {
-        let (hc, n_embd, eps, hc_eps, sinkhorn_iters) = (
-            self.cfg.hc,
-            self.cfg.n_embd,
-            self.cfg.eps,
-            self.cfg.hc_eps,
-            self.cfg.sinkhorn_iters,
-        );
-        let arena_buf = self.arena.buffer().clone();
-        let normed = self.arena_alloc(hc * n_embd)?;
-        let row = self.arena_alloc(hc_mix_dim(hc))?;
-        let batch = Batch::begin(&self.ctx)?;
+        let (hc, n_embd, eps, hc_eps, sinkhorn_iters) =
+            (cfg.hc, cfg.n_embd, cfg.eps, cfg.hc_eps, cfg.sinkhorn_iters);
+        let arena_buf = arena.buffer().clone();
+        let normed = arena.alloc(hc * n_embd * 4, 16)?;
+        let row = arena.alloc(hc_mix_dim(hc) * 4, 16)?;
         rmsnorm_into_dispatch(
             &batch,
             &arena_buf,
@@ -1749,7 +1778,7 @@ impl Stage2Runner {
             eps,
         )?;
         gemm_resident_dispatch(
-            &self.ctx,
+            ctx,
             &batch,
             fn_w,
             &arena_buf,
@@ -1757,12 +1786,86 @@ impl Stage2Runner {
             1,
             &arena_buf,
             row.offset,
-            &mut self.arena,
+            arena,
         )?;
         batch.commit()?;
-        let row_host = self.read_f32(&arena_buf, row.offset, hc_mix_dim(hc))?;
+        let mut bytes = vec![0u8; hc_mix_dim(hc) * 4];
+        ctx.buffer_read(&arena_buf, &mut bytes, row.offset)?;
+        let row_host: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
+            .collect();
         let mixes = hc_mixes_from_row(&row_host, hc, scale, base, hc_eps, sinkhorn_iters)?;
         Ok((mixes.pre, mixes.post, mixes.comb))
+    }
+
+    /// HC mixes for one token via GPU hc_fn GEMM + CPU affine/sinkhorn.
+    fn hc_mixes_gpu(
+        &mut self,
+        inp_slice: crate::arena::ArenaSlice,
+        fn_w: &ResidentWeight,
+        scale: &[f32],
+        base: &[f32],
+    ) -> Result<Mixes3, MetalError> {
+        let batch = Batch::begin(&self.ctx)?;
+        Self::hc_mixes_tail(
+            &self.ctx,
+            &mut self.arena,
+            self.cfg,
+            batch,
+            inp_slice,
+            fn_w,
+            scale,
+            base,
+        )
+    }
+
+    /// `hc_post` fused with the following layer's FFN mixes: one batch
+    /// encodes `hc_post -> rmsnorm -> hc_fn GEMM`, one commit, one
+    /// host read. `post`/`comb` must already be staged in the arena.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_post_then_mixes(
+        &mut self,
+        x_slice: crate::arena::ArenaSlice,
+        residual: crate::arena::ArenaSlice,
+        post: crate::arena::ArenaSlice,
+        comb: crate::arena::ArenaSlice,
+        out: crate::arena::ArenaSlice,
+        fn_w: &ResidentWeight,
+        scale: &[f32],
+        base: &[f32],
+    ) -> Result<Mixes3, MetalError> {
+        let arena_buf = self.arena.buffer().clone();
+        let (n_embd, hc) = (self.cfg.n_embd, self.cfg.hc);
+        let batch = Batch::begin(&self.ctx)?;
+        hc_post_into_dispatch(
+            &batch,
+            &arena_buf,
+            x_slice.offset,
+            &arena_buf,
+            residual.offset,
+            &arena_buf,
+            post.offset,
+            &arena_buf,
+            comb.offset,
+            &arena_buf,
+            out.offset,
+            n_embd,
+            hc,
+            1,
+        )?;
+        Self::hc_mixes_tail(
+            &self.ctx,
+            &mut self.arena,
+            self.cfg,
+            batch,
+            out,
+            fn_w,
+            scale,
+            base,
+        )
     }
 
     /// One decode step. `pos` must equal `kv_len()` (or 0 to reset first).
@@ -1958,11 +2061,29 @@ impl Stage2Runner {
             comp_dim = step.comp_dim;
             self.hca_comp.extend_from_slice(step.rows);
             let n_comp = self.hca_comp.len() / comp_dim;
-            let latent: Vec<f32> = (0..n_comp)
-                .flat_map(|j| self.hca_comp[j * comp_dim..j * comp_dim + cfg.head_dim].to_vec())
-                .collect();
-            let slice = self.arena.alloc(latent.len() * 4, 16)?;
-            self.write_f32(&arena_buf, slice.offset, &latent)?;
+            let slice = self.arena.alloc(n_comp * cfg.head_dim * 4, 16)?;
+            // The arena is rewound each step but contents persist and
+            // the pre-`comp_latent` allocation order is fixed, so when
+            // the offset matches the previous step only the newest
+            // row's latent part needs (re)writing.
+            let incremental = matches!(
+                self.comp_latent_cache,
+                Some((off, prev)) if off == slice.offset && n_comp == prev + 1
+            );
+            if incremental {
+                let j = n_comp - 1;
+                self.write_f32(
+                    &arena_buf,
+                    slice.offset + j * cfg.head_dim * 4,
+                    &self.hca_comp[j * comp_dim..j * comp_dim + cfg.head_dim],
+                )?;
+            } else {
+                let latent: Vec<f32> = (0..n_comp)
+                    .flat_map(|j| self.hca_comp[j * comp_dim..j * comp_dim + cfg.head_dim].to_vec())
+                    .collect();
+                self.write_f32(&arena_buf, slice.offset, &latent)?;
+            }
+            self.comp_latent_cache = Some((slice.offset, n_comp));
             comp_latent = Some((slice, n_comp));
         }
         let mut topk36: Option<Vec<u32>> = None;
@@ -1994,48 +2115,49 @@ impl Stage2Runner {
             } else {
                 pre_prev.as_deref()
             };
-            match first_pre {
+            // Stage `pre_s` (or the identity copy) now; `hc_pre` +
+            // `attn_norm` are encoded into the attn batch below so the
+            // pre-collapse costs no extra commit.
+            let need_hc_pre = match first_pre {
                 Some(p) => {
                     self.write_f32(&arena_buf, pre_s.offset, p)?;
-                    hc_pre_into(
-                        &self.ctx,
-                        &arena_buf,
-                        inp.offset,
-                        &arena_buf,
-                        pre_s.offset,
-                        &arena_buf,
-                        cur.offset,
-                        cfg.n_embd,
-                        cfg.hc,
-                        1,
-                    )?;
+                    true
                 }
                 None if pos == 0 => {
                     // First layer, fresh sequence: identity copy-0 (engine :1164).
                     self.write_f32(&arena_buf, cur.offset, &residual[..cfg.n_embd])?;
+                    false
                 }
                 None => {
                     // No chained pre-mix available (fresh runner at pos > 0):
                     // fall back to the zero-weight collapse used by the CPU
                     // reference when pre_prev_in is absent.
                     self.write_f32(&arena_buf, pre_s.offset, &vec![0.0f32; cfg.hc])?;
-                    hc_pre_into(
-                        &self.ctx,
-                        &arena_buf,
-                        inp.offset,
-                        &arena_buf,
-                        pre_s.offset,
-                        &arena_buf,
-                        cur.offset,
-                        cfg.n_embd,
-                        cfg.hc,
-                        1,
-                    )?;
+                    true
                 }
+            };
+            add_us!(hc_us, hc_phase);
+            let attn_phase = Instant::now();
+            // hc_pre + attn_norm + Q LoRA + KV row: one batched command
+            // buffer (pure GPU chain; no host value is needed until the
+            // HCA indexer scoring below, which runs after this commit).
+            let attn_batch = Batch::begin(&self.ctx)?;
+            if need_hc_pre {
+                hc_pre_into_dispatch(
+                    &attn_batch,
+                    &arena_buf,
+                    inp.offset,
+                    &arena_buf,
+                    pre_s.offset,
+                    &arena_buf,
+                    cur.offset,
+                    cfg.n_embd,
+                    cfg.hc,
+                    1,
+                )?;
             }
-            // attn_norm (in place)
-            rmsnorm_weighted_into(
-                &self.ctx,
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
                 &arena_buf,
                 cur.offset,
                 &layer.attn_norm,
@@ -2046,12 +2168,6 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
-            add_us!(hc_us, hc_phase);
-            let attn_phase = Instant::now();
-            // Q LoRA + KV row: one batched command buffer (pure GPU
-            // chain; no host value is needed until the HCA indexer
-            // scoring below, which runs after this commit).
-            let attn_batch = Batch::begin(&self.ctx)?;
             gemm_resident_dispatch(
                 &self.ctx,
                 &attn_batch,
@@ -2232,8 +2348,9 @@ impl Stage2Runner {
                     &crate::context::u32_bytes(&sel),
                     sel_slice.offset,
                 )?;
-                attn_decode_hca(
-                    &self.ctx,
+                let dec_batch = Batch::begin(&self.ctx)?;
+                attn_decode_hca_dispatch(
+                    &dec_batch,
                     &arena_buf,
                     attn_raw.offset,
                     &kv_cache,
@@ -2254,6 +2371,7 @@ impl Stage2Runner {
                     cfg.n_swa,
                     kq_scale,
                 )?;
+                dec_batch.commit()?;
             } else {
                 let dec_batch = Batch::begin(&self.ctx)?;
                 attn_decode_dispatch(
@@ -2329,25 +2447,13 @@ impl Stage2Runner {
             }
             add_us!(attn_us, attn_phase);
             let hc_phase = Instant::now();
-            // hc_post (attn mix)
-            hc_post_into(
-                &self.ctx,
-                &arena_buf,
-                attn_out.offset,
-                &arena_buf,
-                inp.offset,
-                &arena_buf,
-                post_s.offset,
-                &arena_buf,
-                comb_s.offset,
-                &arena_buf,
-                inp2.offset,
-                cfg.n_embd,
-                cfg.hc,
-                1,
-            )?;
-            // FFN mixes; pre-collapse uses the ATTN pre (engine :1180)
-            let (ffn_pre, ffn_post, ffn_comb) = self.hc_mixes_gpu(
+            // hc_post (attn mix) fused with the FFN mixes: one batch,
+            // one commit. Pre-collapse uses the ATTN pre (engine :1180).
+            let (ffn_pre, ffn_post, ffn_comb) = self.hc_post_then_mixes(
+                attn_out,
+                inp,
+                post_s,
+                comb_s,
                 inp2,
                 &layer.hc_ffn_fn,
                 &layer.hc_ffn_scale,
@@ -2554,25 +2660,30 @@ impl Stage2Runner {
                 }
             }
             let hc_phase = Instant::now();
-            // hc_post (ffn mix)
+            // hc_post (ffn mix). On the last layer of an untraced step
+            // it is deferred into the head batch below (one commit for
+            // hc_post + hc_pre + output_norm); traced steps keep the
+            // sync call so layer_outs can be read back.
             self.write_f32(&arena_buf, post_s.offset, &ffn_post)?;
             self.write_f32(&arena_buf, comb_s.offset, &ffn_comb)?;
-            hc_post_into(
-                &self.ctx,
-                &arena_buf,
-                ffn_out.offset,
-                &arena_buf,
-                inp2.offset,
-                &arena_buf,
-                post_s.offset,
-                &arena_buf,
-                comb_s.offset,
-                &arena_buf,
-                inp.offset,
-                cfg.n_embd,
-                cfg.hc,
-                1,
-            )?;
+            if !(li + 1 == self.resident.len() && trace.is_none()) {
+                hc_post_into(
+                    &self.ctx,
+                    &arena_buf,
+                    ffn_out.offset,
+                    &arena_buf,
+                    inp2.offset,
+                    &arena_buf,
+                    post_s.offset,
+                    &arena_buf,
+                    comb_s.offset,
+                    &arena_buf,
+                    inp.offset,
+                    cfg.n_embd,
+                    cfg.hc,
+                    1,
+                )?;
+            }
             add_us!(hc_us, hc_phase);
             if let Some(tr) = trace.as_mut() {
                 let out = self.read_f32(&arena_buf, inp.offset, cfg.hc * cfg.n_embd)?;
@@ -2620,8 +2731,50 @@ impl Stage2Runner {
                 tr.final_last = self.read_f32(&arena_buf, cur.offset, cfg.n_embd)?;
             }
         } else {
-            let split_signaled = self.hc_pre_then_norm_split(inp, pre_s, cur, &last_ffn_pre)?;
-            let _ = split_signaled;
+            // Single batch: deferred final hc_post, then hc_pre +
+            // output_norm (sequential in one command buffer).
+            let head_batch = Batch::begin(&self.ctx)?;
+            hc_post_into_dispatch(
+                &head_batch,
+                &arena_buf,
+                ffn_out.offset,
+                &arena_buf,
+                inp2.offset,
+                &arena_buf,
+                post_s.offset,
+                &arena_buf,
+                comb_s.offset,
+                &arena_buf,
+                inp.offset,
+                cfg.n_embd,
+                cfg.hc,
+                1,
+            )?;
+            hc_pre_into_dispatch(
+                &head_batch,
+                &arena_buf,
+                inp.offset,
+                &arena_buf,
+                pre_s.offset,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                cfg.hc,
+                1,
+            )?;
+            rmsnorm_weighted_into_dispatch(
+                &head_batch,
+                &arena_buf,
+                cur.offset,
+                &self.output_norm,
+                0,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                1,
+                cfg.eps,
+            )?;
+            head_batch.commit()?;
         }
         add_us!(hc_us, hc_phase);
         let head_phase = Instant::now();
@@ -2665,56 +2818,5 @@ impl Stage2Runner {
             topk_us,
             timing,
         })
-    }
-
-    /// Encode `hc_pre` on command buffer A and `rmsnorm_weighted` on
-    /// command buffer B, joined by `MTLEvent` kick/end (`dispatch_split`).
-    fn hc_pre_then_norm_split(
-        &self,
-        inp: crate::arena::ArenaSlice,
-        pre: crate::arena::ArenaSlice,
-        cur: crate::arena::ArenaSlice,
-        _last_ffn_pre: &[f32],
-    ) -> Result<u64, MetalError> {
-        let cfg = self.cfg;
-        let arena = self.arena.buffer().clone();
-        let arena2 = arena.clone();
-        let pso_pre = self.ctx.pso("hc_pre")?;
-        let pso_norm = self.ctx.pso("rmsnorm_weighted")?;
-        let out_norm = self.output_norm.clone();
-        self.ctx.dispatch_split(
-            move |enc| {
-                crate::ffi::encoder_set_pso(enc, &pso_pre);
-                crate::ffi::encoder_set_buffer(enc, &arena, inp.offset, 0);
-                crate::ffi::encoder_set_buffer(enc, &arena, pre.offset, 1);
-                crate::ffi::encoder_set_buffer(enc, &arena, cur.offset, 2);
-                crate::ffi::encoder_set_bytes(
-                    enc,
-                    &crate::context::u32_bytes(&[cfg.n_embd as u32, cfg.hc as u32, 1]),
-                    3,
-                );
-                crate::ffi::encoder_dispatch_threads(
-                    enc,
-                    (crate::context::round_up(cfg.n_embd, 128), 1, 1),
-                    (128, 1, 1),
-                );
-            },
-            move |enc| {
-                crate::ffi::encoder_set_pso(enc, &pso_norm);
-                crate::ffi::encoder_set_buffer(enc, &arena2, cur.offset, 0);
-                crate::ffi::encoder_set_buffer(enc, &out_norm, 0, 1);
-                crate::ffi::encoder_set_buffer(enc, &arena2, cur.offset, 2);
-                crate::ffi::encoder_set_bytes(
-                    enc,
-                    &crate::context::u32_bytes(&[cfg.n_embd as u32, cfg.eps.to_bits(), 1]),
-                    3,
-                );
-                crate::ffi::encoder_dispatch_threads(
-                    enc,
-                    (crate::context::round_up(cfg.n_embd, 128), 1, 1),
-                    (128, 1, 1),
-                );
-            },
-        )
     }
 }
