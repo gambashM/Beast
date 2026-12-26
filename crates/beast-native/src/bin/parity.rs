@@ -924,6 +924,7 @@ fn replay2_stage2(
     };
     backend.set_streaming(true);
     let ph0 = beast_native::gpu::phase_snapshot();
+    let cs0 = beast_ffi::cuda_gpu_stats();
     let step = |eng: &mut Engine,
                 backend: &mut WiredBackend,
                 client: &mut Stage2Client,
@@ -935,14 +936,24 @@ fn replay2_stage2(
     let mut pending: Option<Stage2Response> = None;
     let mut first_full_logits: Option<Vec<f32>> = None;
     let prompt_len = tokens.len();
+    // Wall-clock decode timing + inter-step gap: `last_step_returned`
+    // is stamped when each step() returns; the gap to the next step()
+    // invocation is recorded so overhead between steps can never
+    // hide inside Mac `recv_us` again.
+    let mut last_step_returned: Option<std::time::Instant> = None;
+    let mut inter_step_ms: Vec<f64> = Vec::new();
+    let mut t_decode: Option<std::time::Instant> = None;
     for (pos, &tok_id) in tokens[..prompt_len].iter().enumerate() {
-        match step(eng, backend, &mut client, tok_id, pos) {
+        let result = step(eng, backend, &mut client, tok_id, pos);
+        last_step_returned = Some(std::time::Instant::now());
+        match result {
             Ok(r) => {
                 if pos + 1 == prompt_len {
                     if r.full_logits.is_some() {
                         first_full_logits = r.full_logits.clone();
                     }
                     pending = Some(r);
+                    t_decode = Some(std::time::Instant::now());
                 }
             }
             Err(e) => return report_err(&e),
@@ -981,9 +992,14 @@ fn replay2_stage2(
             eprintln!("replay2: token #1 = {next}");
         }
         if step_idx + 1 < gen_count {
+            if let Some(t0) = last_step_returned {
+                inter_step_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
             tokens.push(next);
             let pos = tokens.len() - 1;
-            match step(eng, backend, &mut client, next, pos) {
+            let result = step(eng, backend, &mut client, next, pos);
+            last_step_returned = Some(std::time::Instant::now());
+            match result {
                 Ok(r) => {
                     if dump_logits.is_some() {
                         if let Some(full) = &r.full_logits {
@@ -999,6 +1015,16 @@ fn replay2_stage2(
             }
         }
     }
+    if let Some(t0) = t_decode {
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let n = gen_ids.len().max(1) as f64;
+        eprintln!(
+            "stage2: decode wall-clock {wall_ms:.1} ms over {} generated token(s) = {:.1} ms/tok ({:.3} tok/s); inter_step_ms={inter_step_ms:?}",
+            gen_ids.len(),
+            wall_ms / n,
+            1000.0 / (wall_ms / n),
+        );
+    }
     if let Some(full) = &first_full_logits {
         if let Err(e) = write_logits_dump(dump_logits, full) {
             eprintln!("replay2: logits dump failed: {e}");
@@ -1012,6 +1038,22 @@ fn replay2_stage2(
     }
     let ph1 = beast_native::gpu::phase_snapshot();
     print_stage1_breakdown(&ph0, &ph1);
+    let cs1 = beast_ffi::cuda_gpu_stats();
+    let n = ph1.forwards.saturating_sub(ph0.forwards).max(1) as f64;
+    let c = |a: u64, b: u64| b.saturating_sub(a) as f64 / n;
+    eprintln!(
+        "stage2: steps cuda/tok: gemv_calls {:.0} h2d {:.2} MiB d2h {:.2} MiB | h2d {:.2} quant {:.2} gemv_launch {:.2} d2h_wait {:.2} ms | blocks {:.0} syncs {:.0} block {:.2} ms",
+        c(cs0.calls, cs1.calls),
+        c(cs0.h2d_bytes, cs1.h2d_bytes) / 1048576.0,
+        c(cs0.d2h_bytes, cs1.d2h_bytes) / 1048576.0,
+        c(cs0.h2d_ns, cs1.h2d_ns) / 1e6,
+        c(cs0.quant_ns, cs1.quant_ns) / 1e6,
+        c(cs0.gemv_ns, cs1.gemv_ns) / 1e6,
+        c(cs0.d2h_ns, cs1.d2h_ns) / 1e6,
+        c(cs0.blocks, cs1.blocks),
+        c(cs0.syncs, cs1.syncs),
+        c(cs0.block_ns, cs1.block_ns) / 1e6,
+    );
     dump_gpu_stats();
     dump_slab_stats(eng);
     dump_kv_stats(backend);
@@ -1049,14 +1091,18 @@ fn write_logits_dump(dump_logits: Option<&Path>, logits: &[f32]) -> std::io::Res
     let Some(p) = dump_logits else {
         return Ok(());
     };
+    // One buffer + one write_all: the old per-float write_all loop was
+    // 129,280 syscalls per forward (~400 ms/tok inter-step gap in
+    // --stage2-addr decode with --dump-logits).
+    let mut buf = Vec::with_capacity(logits.len() * 4);
+    for &v in logits {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(p)?;
-    for &v in logits {
-        f.write_all(&v.to_le_bytes())?;
-    }
-    Ok(())
+    f.write_all(&buf)
 }
 
 #[allow(clippy::too_many_arguments)] // CLI flag bundle (parsed by clap)

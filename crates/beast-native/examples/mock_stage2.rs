@@ -10,9 +10,12 @@ use std::io::Write;
 use std::net::TcpListener;
 
 fn main() {
-    let addr = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let addr = args
+        .get(1)
+        .cloned()
         .unwrap_or_else(|| "127.0.0.1:7701".into());
+    let full_logits = args.iter().any(|a| a == "--full-logits");
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("mock_stage2: bind {addr}: {e}");
         std::process::exit(2);
@@ -57,14 +60,27 @@ fn main() {
                 pre_prev,
                 hca.topk32.len()
             );
-            let mut resp = vec![0u8; HEADER_LEN + 4 + 3 * 12 + 4];
+            let full: Option<Vec<f32>> = full_logits.then(|| {
+                // argmax = 201 with a clear margin, rest descending noise.
+                (0..129_280usize)
+                    .map(|i| {
+                        if i == 201 {
+                            18.0
+                        } else {
+                            10.0 - (i % 100) as f32 * 0.01
+                        }
+                    })
+                    .collect()
+            });
+            let mut resp =
+                vec![0u8; HEADER_LEN + 4 + 3 * 12 + full.as_ref().map_or(0, |f| f.len() * 4) + 4];
             let n = encode_response_into(
                 &mut resp,
                 201,
                 &[201, 7, 9],
                 &[3.0, 2.0, 1.0],
                 &[-0.1, -0.6, -1.2],
-                None,
+                full.as_deref(),
                 header.seq_id,
                 header.position,
                 620_000,
