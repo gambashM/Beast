@@ -635,10 +635,12 @@ fn phases_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("BEAST_NATIVE_GPU_STATS").is_some())
 }
 
-/// Always-on buckets (>= PH_ROUTER) record even without
-/// BEAST_NATIVE_GPU_STATS; legacy buckets keep the env gate.
+/// Always-on buckets record even without BEAST_NATIVE_GPU_STATS: the
+/// breakdown buckets (>= PH_ROUTER) plus TOTAL / FFN_ROUTED, which the
+/// default `stage1-breakdown` summary decomposes. Other legacy
+/// buckets keep the env gate.
 fn bucket_on(which: usize) -> bool {
-    which >= PH_ROUTER || phases_on()
+    which >= PH_ROUTER || which == PH_TOTAL || which == PH_FFN_ROUTED || phases_on()
 }
 
 /// Accumulate one phase's nanoseconds (legacy buckets: no-op unless
