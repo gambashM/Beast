@@ -534,12 +534,16 @@ fn dump_slab_stats(eng: &Engine) {
 }
 
 /// Stage-1 per-bucket breakdown (default summary, always on): phase
-/// deltas per forward between two snapshots. `gpu_dense_ms` is the
-/// residual `total - ffn_routed - cpu_spilled_dense` (same definition
-/// as the dense-split line); `cpu_spilled_dense_ms` is PHASE_DENSE_CPU;
-/// `slab_wait_ms` + `cpu_moe_compute_ms` decompose PHASE_FFN_ROUTED
-/// (fill vs. callback compute). Buckets overlap (ffn_routed contains
-/// slab_wait + moe_compute) — read as a decomposition, not a sum.
+/// deltas divided by the actual forward count between two snapshots
+/// (split mode records TOTAL/forwards at the Stage-1 boundary, so this
+/// is a true ms/tok there too). The top-level buckets partition total:
+/// `total = gpu_dense_residual + cpu_spilled_dense + routed`, where
+/// `gpu_dense_residual = total - routed - cpu_spilled_dense` (GPU
+/// dense + attn/HC/head host overhead, same definition as the
+/// dense-split line) and `cpu_spilled_dense` is PHASE_DENSE_CPU.
+/// `router`, `slab_wait`, `cpu_moe_compute`, `pregate` are sub-buckets
+/// (slab_wait + cpu_moe_compute decompose `routed`) — annotations,
+/// not additional terms.
 fn print_stage1_breakdown(
     ph0: &beast_native::gpu::PhaseSnapshot,
     ph1: &beast_native::gpu::PhaseSnapshot,

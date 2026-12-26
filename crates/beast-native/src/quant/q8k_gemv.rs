@@ -151,72 +151,99 @@ pub fn expert_matmul_q8k(
     matmul(qt, w, n_out, n_in, x, y)
 }
 
+/// Pre-quantized activation (SoA triple from `quantize_act_soa`).
+pub type ActSoa = (Vec<f32>, Vec<i8>, Vec<i16>);
+
+/// `expert_matmul_q8k` with pre-quantized activation (gate/up share one
+/// `quantize_act_soa` call in `moe::expert_ffn`). Err when the kernel is
+/// unavailable/disabled/failed — caller falls back to `moe_gemv`.
+pub fn expert_matmul_q8k_prequant(
+    qt: QuantType,
+    w: &[u8],
+    n_out: usize,
+    n_in: usize,
+    act: &ActSoa,
+    y: &mut [f32],
+) -> Result<(), MatmulError> {
+    let Some(fmt) = kernel_fmt(qt) else {
+        return Err(MatmulError::Unsupported("prequant: no kernel format"));
+    };
+    if !kernel_enabled() {
+        return Err(MatmulError::Unsupported("prequant: kernel disabled"));
+    }
+    let row_bytes = n_in / 256 * fmt.block_bytes();
+    if !n_in.is_multiple_of(256)
+        || w.len() != n_out * row_bytes
+        || y.len() != n_out
+        || act.0.len() * 256 != n_in
+    {
+        return Err(MatmulError::Unsupported("prequant: shape mismatch"));
+    }
+    run_kernel_gemv_prequant(fmt, w, n_out, act, y)
+}
+
 /// Row-chunked kernel GEMV across up to 8 threads. Returns Err on any kernel
 /// failure (the caller then falls back to scalar, which recomputes all rows).
 fn run_kernel_gemv(
     fmt: KernelFmt,
     w: &[u8],
     n_out: usize,
-    n_in: usize,
+    _n_in: usize,
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), MatmulError> {
-    let (act_d, act_qs, act_bs) = quantize_act_soa(x)?;
-    let row_bytes = n_in / 256 * fmt.block_bytes();
+    let act = quantize_act_soa(x)?;
+    run_kernel_gemv_prequant(fmt, w, n_out, &act, y)
+}
+
+fn run_kernel_gemv_prequant(
+    fmt: KernelFmt,
+    w: &[u8],
+    n_out: usize,
+    act: &ActSoa,
+    y: &mut [f32],
+) -> Result<(), MatmulError> {
+    let (act_d, act_qs, act_bs) = (&act.0, &act.1, &act.2);
+    let row_bytes = act_d.len() * fmt.block_bytes();
     if n_out < PAR_MIN_ROWS {
-        beast_ffi::expert_gemv_q8k(fmt, w, &act_d, &act_qs, &act_bs, y)
+        beast_ffi::expert_gemv_q8k(fmt, w, act_d, act_qs, act_bs, y)
             .map_err(kernel_to_matmul_err)?;
         return Ok(());
     }
-    let n_threads = PAR_MAX_THREADS.min(n_out).max(1);
-    // Borrow `w`/activations once (shared): the `move` closures capture the
-    // COPYABLE shared references (matmul.rs's `act_ref` pattern — moving the
-    // Vecs themselves into the first closure would fail the second). Each
-    // worker gets a disjoint `&mut` sub-slice of `y` + a disjoint `w` row
-    // range (split_at_mut), so no aliasing. The scope joins all workers
-    // before returning.
-    let (d_ref, qs_ref, bs_ref) = (&act_d, &act_qs, &act_bs);
-    std::thread::scope(|s| {
-        let per = n_out.div_ceil(n_threads);
-        let mut rest: &mut [f32] = y;
-        let mut row0 = 0usize;
-        let mut handles = Vec::with_capacity(n_threads);
-        for t in 0..n_threads {
-            let take = per.min(rest.len());
-            if take == 0 {
-                break;
+    // Persistent rayon workers (no per-GEMV spawn/pin: measured ~0.9 ms
+    // of spawn+pin overhead per call on the 7800X3D). Chunks are the
+    // same contiguous row ranges as the old scope dispatch, so results
+    // stay bit-identical. The calling thread participates. Pool capped
+    // at PAR_MAX_THREADS (8 physical cores, not 16 SMT threads).
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(PAR_MAX_THREADS)
+        .build_global()
+        .ok();
+    let per = n_out.div_ceil(PAR_MAX_THREADS);
+    let first_err = std::sync::Mutex::new(None::<MatmulError>);
+    use rayon::prelude::*;
+    y.par_chunks_mut(per)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let start = chunk_idx * per;
+            if let Err(e) = beast_ffi::expert_gemv_q8k(
+                fmt,
+                &w[start * row_bytes..(start + chunk.len()) * row_bytes],
+                act_d,
+                act_qs,
+                act_bs,
+                chunk,
+            ) {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(kernel_to_matmul_err(e));
+                }
             }
-            let (chunk, tail) = rest.split_at_mut(take);
-            rest = tail;
-            let start = row0;
-            row0 += take;
-            let w_chunk = &w[start * row_bytes..(start + take) * row_bytes];
-            handles.push(s.spawn(move || {
-                // Pin this worker to one physical core at thread start
-                // (owner spec: "pinned 8-core dispatch"; without it two
-                // workers can land on one physical core's SMT siblings and
-                // the call waits for the slowest chunk — measured ~40%
-                // trial-to-trial swings on the 7800X3D). Results are
-                // unaffected (the row split is fixed above).
-                beast_ffi::pin_q8k_worker(t);
-                beast_ffi::expert_gemv_q8k(fmt, w_chunk, d_ref, qs_ref, bs_ref, chunk)
-                    .map_err(kernel_to_matmul_err)
-            }));
-        }
-        let mut first_err: Option<MatmulError> = None;
-        for h in handles {
-            // A worker panic is a bug (expert_gemv_q8k is infallible on
-            // validated inputs) -> propagate via expect; a kernel io error
-            // -> fall back to scalar.
-            if let Err(e) = h.join().expect("q8k kernel gemv worker panicked") {
-                first_err.get_or_insert(e);
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    })
+        });
+    match first_err.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn kernel_to_matmul_err(e: std::io::Error) -> MatmulError {

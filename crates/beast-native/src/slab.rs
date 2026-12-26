@@ -725,17 +725,22 @@ impl Slab {
 
     /// Insert bytes already loaded out-of-band (async prefetch worker)
     /// into a fresh slot. Lossless by construction: resident keys are a
-    /// no-op, wrong-length bytes are rejected, and allocation NEVER
-    /// evicts — when no free/carve/new-block room exists it returns
-    /// `false` and the caller falls through to a normal (evicting)
-    /// `fetch_batch_with`, which re-reads the same bytes. Success
-    /// counts as `prefetch_loads` (not a fetch miss).
+    /// no-op, wrong-length bytes are rejected, and the bytes served
+    /// are exactly the shard bytes the worker read. Allocation may
+    /// evict LFU warm/hot entries via the normal `allocate` path —
+    /// `evict_one` never evicts pinned entries — but a misprediction
+    /// can never change bytes or routing. (A no-evict variant starved
+    /// on a full 32 GiB slab: staged entries never landed and every
+    /// fetch missed.) Returns `false` only on allocation failure
+    /// (all residents pinned / too large), in which case the caller
+    /// falls through to `fetch_batch_with`. Success counts as
+    /// `prefetch_loads` (not a fetch miss).
     pub fn insert_prefetched(&mut self, key: &SlabKey, bytes: &[u8]) -> bool {
         if key.len == 0 || bytes.len() as u64 != key.len || self.entries.contains_key(key) {
             return false;
         }
         let (_, head, aligned_len) = superset(key.offset, key.len);
-        let Some((block, offset)) = self.allocate_no_evict(aligned_len as usize) else {
+        let Ok((block, offset)) = self.allocate(aligned_len as usize, &HashSet::new()) else {
             return false;
         };
         self.blocks[block].data[offset + head as usize..offset + head as usize + bytes.len()]
@@ -970,6 +975,8 @@ struct Staging {
     order: VecDeque<SlabKey>,
     bytes: usize,
     stats: PrefetchStats,
+    /// Keys the worker is currently reading (dedup across batches).
+    inflight: HashSet<SlabKey>,
 }
 
 impl Staging {
@@ -979,7 +986,11 @@ impl Staging {
             order: VecDeque::new(),
             bytes: 0,
             stats: PrefetchStats::default(),
+            inflight: HashSet::new(),
         }
+    }
+    fn pending(&self, key: &SlabKey) -> bool {
+        self.map.contains_key(key) || self.inflight.contains(key)
     }
     fn insert(&mut self, key: SlabKey, data: Vec<u8>) -> bool {
         if self.map.contains_key(&key) || data.len() as u64 != key.len {
@@ -1031,7 +1042,11 @@ pub struct PrefetchWorker {
 
 impl PrefetchWorker {
     pub fn spawn(dir: PathBuf, qd: usize) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(64);
+        // Queue cap: 4 batches (~72 keys). The old cap of 64 batches let
+        // ~21 GB of speculative reads pile up ahead of the consumer,
+        // starving cpu_moe_compute on DDR5; a full queue drops the
+        // submission (best-effort) instead of buffering it.
+        let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(4);
         let staging = Arc::new(Mutex::new(Staging::new()));
         let staging_thread = staging.clone();
         let handle = std::thread::Builder::new()
@@ -1060,6 +1075,12 @@ impl PrefetchWorker {
     /// Pull a finished entry out of staging (main thread only).
     pub fn take(&self, key: &SlabKey) -> Option<Vec<u8>> {
         self.staging.lock().ok()?.take(key)
+    }
+
+    /// True when `key` is staged or currently being read by the worker
+    /// (engine-side dedup before queueing).
+    pub fn is_pending(&self, key: &SlabKey) -> bool {
+        self.staging.lock().is_ok_and(|g| g.pending(key))
     }
 
     pub fn stats(&self) -> PrefetchStats {
@@ -1093,15 +1114,19 @@ fn prefetch_thread(
     let mut handles: BTreeMap<String, beast_ffi::DirectIoFile> = BTreeMap::new();
     while let Ok(batch) = rx.recv() {
         let mut reader = DirectIoReader::new(&dir, &mut handles, qd);
-        let mut inflight: HashSet<SlabKey> = HashSet::new();
         let mut jobs: Vec<(SlabKey, Vec<u8>)> = Vec::new();
         {
             let Ok(mut g) = staging.lock() else { return };
-            g.stats.submitted += batch.len() as u64;
+            // Dedup against staged AND in-flight (across batches, not
+            // just this batch): re-reading a key already being loaded
+            // was the bulk of the submitted/taken waste.
             for k in batch {
-                if g.map.contains_key(&k) || !inflight.insert(k.clone()) {
+                if g.pending(&k) {
+                    g.stats.dropped += 1;
                     continue;
                 }
+                g.stats.submitted += 1;
+                g.inflight.insert(k.clone());
                 let (_, _, aligned_len) = superset(k.offset, k.len);
                 jobs.push((k, vec![0u8; aligned_len as usize]));
             }
@@ -1113,14 +1138,14 @@ fn prefetch_thread(
             .iter_mut()
             .map(|(k, b)| (&*k, b.as_mut_slice()))
             .collect();
-        if reader.read_superset_batch(&mut refs).is_err() {
-            if let Ok(mut g) = staging.lock() {
-                g.stats.dropped += jobs.len() as u64;
-            }
-            continue;
-        }
+        let read_ok = reader.read_superset_batch(&mut refs).is_ok();
         if let Ok(mut g) = staging.lock() {
             for (k, buf) in jobs {
+                g.inflight.remove(&k);
+                if !read_ok {
+                    g.stats.dropped += 1;
+                    continue;
+                }
                 let (_, head, _) = superset(k.offset, k.len);
                 let served = buf[head as usize..head as usize + k.len as usize].to_vec();
                 if g.insert(k, served) {

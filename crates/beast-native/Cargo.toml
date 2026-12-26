@@ -22,6 +22,9 @@ beast-check = { path = "../beast-check" }
 # wrapper only). Optional at runtime: if the native lib did not build, the
 # sequential pread fallback stays in charge (beast_ffi::available()).
 beast-ffi = { path = "../beast-ffi" }
+# Persistent work-stealing thread pool for Q8_K GEMV row chunks (replaces
+# per-GEMV thread::scope spawn+pin, measured ~0.9 ms/call overhead).
+rayon = "1"
 
 [dev-dependencies]
 # golden dequant files are committed under tests/golden/ (hermetic: no model, no network)

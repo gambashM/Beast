@@ -93,7 +93,10 @@
 
 use crate::ops::act::swiglu_clamp_rows;
 use crate::ops::moe::{moe_select, sqrt_softplus_inplace, MoeSelection};
-use crate::quant::{dense_matmul, expert_matmul_q8k, matmul, MatmulError, QuantType};
+use crate::quant::{
+    dense_matmul, expert_matmul_q8k, expert_matmul_q8k_prequant, matmul, quantize_act_soa,
+    MatmulError, QuantType,
+};
 
 /// N3-2 E2E per-projection dispatch (bit-exact vs `matmul` for every format):
 /// routed-expert 6 formats -> Q8_K VNNI/VBMI `expert_matmul_q8k` (env
@@ -408,11 +411,34 @@ pub fn expert_ffn(
         ));
     }
     // gate/up projections (llama-graph.cpp:2662 up, :2671 gate — separate
-    // path; deepseek41 passes neither gate_up_exps nor biases)
+    // path; deepseek41 passes neither gate_up_exps nor biases). Both
+    // consume the SAME activation x: quantize it once for the kernel
+    // path and reuse the SoA triple; fall back to the plain dispatch
+    // (which re-quantizes / falls to scalar) when the kernel is
+    // unavailable or fails.
     let mut gate_out = vec![0.0f32; n_ff];
     let mut up_out = vec![0.0f32; n_ff];
-    moe_gemv(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
-    moe_gemv(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
+    if beast_ffi::KernelFmt::from_quant_index(gate_wt as i32).is_some()
+        && beast_ffi::KernelFmt::from_quant_index(up_wt as i32).is_some()
+    {
+        if let Ok(act) = quantize_act_soa(x) {
+            if expert_matmul_q8k_prequant(gate_wt, gate_w, n_ff, n_embd, &act, &mut gate_out)
+                .is_ok()
+                && expert_matmul_q8k_prequant(up_wt, up_w, n_ff, n_embd, &act, &mut up_out).is_ok()
+            {
+                // both kernel paths landed — skip to swiglu
+            } else {
+                moe_gemv(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
+                moe_gemv(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
+            }
+        } else {
+            moe_gemv(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
+            moe_gemv(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
+        }
+    } else {
+        moe_gemv(gate_wt, gate_w, n_ff, n_embd, x, &mut gate_out)?;
+        moe_gemv(up_wt, up_w, n_ff, n_embd, x, &mut up_out)?;
+    }
     // swiglu_clamp(gate, up, limit) (llama-graph.cpp:2689-2704, DEEPSEEK41
     // branch :2692-2693); exact op form in ops::act::swiglu_clamp
     let mut act = vec![0.0f32; n_ff];

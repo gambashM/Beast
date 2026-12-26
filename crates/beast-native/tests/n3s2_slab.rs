@@ -372,25 +372,29 @@ fn queue_prefetch_is_io_free_then_drains() {
 }
 
 #[test]
-fn insert_prefetched_never_evicts_and_serves_exact_bytes() {
+fn insert_prefetched_evicts_lfu_not_pinned_and_serves_exact_bytes() {
     let data = pattern(65536, 31337);
     let mut reader = MemReader::new("shard.gguf", data.clone());
-    // one 16 KiB block == exactly four 4096-B slots; fill it, then a
-    // prefetch insert must REFUSE rather than evict (lossless rule).
+    // one 16 KiB block == exactly four 4096-B slots; fill it, pin one
+    // entry, then a prefetch insert evicts an unpinned LFU victim —
+    // never the pinned entry, never wrong bytes.
     let mut slab = small_slab(16 * 1024, 16 * 1024);
     let ks: Vec<SlabKey> = (0..4u64).map(|i| key(i * 4096 + 37, 4000)).collect();
     for k in &ks {
         slab.fetch(k, &mut reader).unwrap();
     }
-    let evictions_before = slab.stats().evictions;
+    assert!(slab.pin(&ks[0]));
     let extra = key(16384 + 37, 4000);
-    assert!(!slab.insert_prefetched(
+    assert!(slab.insert_prefetched(
         &extra,
         &data[extra.offset as usize..extra.offset as usize + extra.len as usize]
     ));
-    assert_eq!(slab.stats().evictions, evictions_before);
-    assert!(!slab.contains(&extra));
-    assert!(ks.iter().all(|k| slab.contains(k)), "residents untouched");
+    assert!(slab.contains(&extra), "prefetch insert landed");
+    assert!(slab.contains(&ks[0]), "pinned entry must never evict");
+    assert_eq!(
+        slab.get(&extra).unwrap(),
+        &data[extra.offset as usize..extra.offset as usize + extra.len as usize]
+    );
     // wrong-length bytes rejected; resident key is a no-op
     assert!(!slab.insert_prefetched(&extra, &data[..100]));
     assert!(!slab.insert_prefetched(

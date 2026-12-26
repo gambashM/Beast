@@ -106,8 +106,7 @@ fn run_kernel(
                 return beast_ffi::dense_gemv_q8_0(w, &d, &qs, y).map_err(to_matmul_err);
             }
             let (d_ref, qs_ref) = (&d, &qs);
-            chunked(n_out, row_bytes, y, w, |t, w_chunk, chunk| {
-                beast_ffi::pin_q8k_worker(t);
+            chunked(n_out, row_bytes, y, w, |_t, w_chunk, chunk| {
                 beast_ffi::dense_gemv_q8_0(w_chunk, d_ref, qs_ref, chunk).map_err(to_matmul_err)
             })
         }
@@ -119,8 +118,7 @@ fn run_kernel(
                     .map_err(to_matmul_err);
             }
             let (d_ref, qs_ref, bs_ref) = (&d, &qs, &bs);
-            chunked(n_out, row_bytes, y, w, |t, w_chunk, chunk| {
-                beast_ffi::pin_q8k_worker(t);
+            chunked(n_out, row_bytes, y, w, |_t, w_chunk, chunk| {
                 beast_ffi::dense_gemv_q8k_act(qt as i32, w_chunk, d_ref, qs_ref, bs_ref, chunk)
                     .map_err(to_matmul_err)
             })
@@ -129,7 +127,8 @@ fn run_kernel(
     }
 }
 
-/// Row-chunked dispatch across up to 8 pinned threads. `work` is called once
+/// Row-chunked dispatch via the persistent rayon pool (no per-GEMV
+/// spawn/pin — same diagnosis as `q8k_gemv`). `work` is called once
 /// per chunk with shared (read-only) act borrows captured by the caller.
 fn chunked(
     n_out: usize,
@@ -138,36 +137,32 @@ fn chunked(
     w: &[u8],
     work: impl Fn(usize, &[u8], &mut [f32]) -> Result<(), MatmulError> + Sync + Send,
 ) -> Result<(), MatmulError> {
-    let n_threads = PAR_MAX_THREADS.min(n_out).max(1);
-    let work_ref = &work;
-    std::thread::scope(|s| {
-        let per = n_out.div_ceil(n_threads);
-        let mut rest: &mut [f32] = y;
-        let mut row0 = 0usize;
-        let mut handles = Vec::with_capacity(n_threads);
-        for t in 0..n_threads {
-            let take = per.min(rest.len());
-            if take == 0 {
-                break;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(PAR_MAX_THREADS)
+        .build_global()
+        .ok();
+    let per = n_out.div_ceil(PAR_MAX_THREADS);
+    let first_err = std::sync::Mutex::new(None::<MatmulError>);
+    use rayon::prelude::*;
+    y.par_chunks_mut(per)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let start = chunk_idx * per;
+            if let Err(e) = work(
+                chunk_idx,
+                &w[start * row_bytes..(start + chunk.len()) * row_bytes],
+                chunk,
+            ) {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(e);
+                }
             }
-            let (chunk, tail) = rest.split_at_mut(take);
-            rest = tail;
-            let start = row0;
-            row0 += take;
-            let w_chunk = &w[start * row_bytes..(start + take) * row_bytes];
-            handles.push(s.spawn(move || work_ref(t, w_chunk, chunk)));
-        }
-        let mut first_err: Option<MatmulError> = None;
-        for h in handles {
-            if let Err(e) = h.join().expect("dense kernel gemv worker panicked") {
-                first_err.get_or_insert(e);
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    })
+        });
+    match first_err.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn to_matmul_err(e: std::io::Error) -> MatmulError {

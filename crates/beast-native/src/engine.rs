@@ -1049,9 +1049,13 @@ fn routed_expert_slots(
     // attention compute. Submission itself never blocks on I/O.
     if let Some((target, predicted, keys)) = pending_pregate {
         if let Some(worker) = state.prefetch.as_ref() {
-            let filtered = filter_prefetch_keys(&keys, |k| state.slab.contains(k));
+            // Count the prediction unconditionally (hit-rate denominator
+            // must match the scoring pass, which runs for every
+            // recorded prediction, queue-full or not).
+            state.pregate_stats.predicted += predicted.len() as u64;
+            let filtered =
+                filter_prefetch_keys(&keys, |k| state.slab.contains(k) || worker.is_pending(k));
             if worker.submit(&filtered) == 1 {
-                state.pregate_stats.predicted += predicted.len() as u64;
                 state.pregate_stats.submitted += filtered.len() as u64;
             }
             // Record the prediction for scoring at the next layer even
@@ -1070,7 +1074,7 @@ fn routed_expert_slots(
     } = &mut *state;
     let mut reader = crate::slab::DirectIoReader::new(dir.clone(), &mut *handles, slab.config().qd);
     for (ci, chunk) in pairs.chunks(EXPERT_BATCH_CHUNK).enumerate() {
-        // Consume staged prefetch entries (no-evict insert; misses
+        // Consume staged prefetch entries (insert_prefetched; misses
         // fall through to the QD batch fetch below).
         let keys = make_keys(chunk);
         if let Some(worker) = prefetch.as_ref() {
@@ -1082,16 +1086,17 @@ fn routed_expert_slots(
                 }
             }
         }
-        // Next chunk: async submit when a worker exists (loads overlap
-        // this chunk's compute), else the synchronous queue+drain.
-        if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
-            let next_keys = make_keys(next);
-            if let Some(worker) = prefetch.as_ref() {
-                let filtered = filter_prefetch_keys(&next_keys, |k| slab.contains(k));
-                let _ = worker.submit(&filtered);
-            } else {
+        // Next chunk (nt > 1, prefill only): synchronous queue+drain.
+        // Async submission loses the race here — the next chunk's fetch
+        // starts before the worker finishes reading it (measured:
+        // total loads identical, only accounting shifted to misses),
+        // so keep the blocking drain that converts them to hits.
+        // Decode (nt == 1) has a single chunk; its lookahead is the
+        // next-layer router pre-gate above, submitted async.
+        if nt > 1 {
+            if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
                 let t_drain = std::time::Instant::now();
-                slab.queue_prefetch(&next_keys);
+                slab.queue_prefetch(&make_keys(next));
                 slab.drain_prefetch(&mut reader, 1024)
                     .map_err(|e| EngineError::Shape(format!("slab drain_prefetch: {e}")))?;
                 crate::gpu::phase_add(
@@ -2264,6 +2269,15 @@ fn run_forward_at_inner_ex(
     // not set it or its shape is not [HC].
     if let Some(split) = split {
         let stage1_ms = stage1_t0.elapsed().as_secs_f64() * 1e3;
+        // PHASE_TOTAL / forward count for the LOCAL Stage-1 work only
+        // (excludes the LAN ship + Stage-2 compute, which stage1_ms
+        // also excludes). Without this, --stage2-addr breakdowns
+        // divided by zero forwards and printed total 0.0.
+        crate::gpu::phase_add(
+            crate::gpu::PHASE_TOTAL,
+            stage1_t0.elapsed().as_nanos() as u64,
+        );
+        crate::gpu::phase_forward();
         let start_layer = split.start_layer();
         let position = pos[0] as usize;
         let pre_prev_arr: [f32; 4] = match pre_prev.as_deref() {

@@ -33,7 +33,7 @@ pub use matmul::{
     bf16_bits_to_f32, dot_row, f32_to_bf16_bits, matmul, nearest_int, quantize_act,
     quantize_row_q8_0, quantize_row_q8_k, ActQ, MatmulError, Q8KBlock, Q8_0Block,
 };
-pub use q8k_gemv::{expert_matmul_q8k, quantize_act_soa};
+pub use q8k_gemv::{expert_matmul_q8k, expert_matmul_q8k_prequant, quantize_act_soa, ActSoa};
 pub use tables_gen::{
     IQ1_S_GRID, IQ2_S_GRID, IQ2_XS_GRID, IQ2_XXS_GRID, IQ3_XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
     NGRID_IQ1S,

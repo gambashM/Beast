@@ -636,11 +636,16 @@ fn phases_on() -> bool {
 }
 
 /// Always-on buckets record even without BEAST_NATIVE_GPU_STATS: the
-/// breakdown buckets (>= PH_ROUTER) plus TOTAL / FFN_ROUTED, which the
-/// default `stage1-breakdown` summary decomposes. Other legacy
+/// breakdown buckets (>= PH_ROUTER) plus TOTAL / FFN_ROUTED / DENSE_CPU,
+/// which the default `stage1-breakdown` summary decomposes. Other legacy
 /// buckets keep the env gate.
 fn bucket_on(which: usize) -> bool {
-    which >= PH_ROUTER || which == PH_TOTAL || which == PH_FFN_ROUTED || phases_on()
+    which >= PH_ROUTER
+        || which == PH_TOTAL
+        || which == PH_FORWARDS
+        || which == PH_FFN_ROUTED
+        || which == PH_DENSE_CPU
+        || phases_on()
 }
 
 /// Accumulate one phase's nanoseconds (legacy buckets: no-op unless
