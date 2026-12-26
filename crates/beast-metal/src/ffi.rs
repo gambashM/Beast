@@ -18,7 +18,7 @@ use objc2_metal::MTLCommandEncoder as _;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLLibrary,
-    MTLResourceOptions, MTLSharedEvent, MTLSize,
+    MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -30,6 +30,7 @@ pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 pub type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 pub type Event = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+pub type ResidencySet = Retained<ProtocolObject<dyn MTLResidencySet>>;
 
 fn ns_error_detail(e: &objc2_foundation::NSError) -> String {
     e.localizedDescription().to_string()
@@ -210,6 +211,56 @@ pub fn new_compute_pipeline_state(device: &Device, function: &Function) -> Resul
         .map_err(|e| {
             MetalError::unavailable(format!("newComputePipelineState: {}", ns_error_detail(&e)))
         })
+}
+
+/// Create an `MTLResidencySet` (macOS 15+ / Metal 3.2). `initial_capacity`
+/// is a hint for the number of allocations to be added.
+pub fn new_residency_set(
+    device: &Device,
+    initial_capacity: usize,
+) -> Result<ResidencySet, MetalError> {
+    let desc = MTLResidencySetDescriptor::new();
+    // SAFETY: `setInitialCapacity` is marked unsafe by objc2 because the
+    // runtime does not bounds-check the hint; a plain `usize` count is a
+    // valid hint.
+    unsafe {
+        desc.setInitialCapacity(initial_capacity as NSUInteger);
+    }
+    device
+        .newResidencySetWithDescriptor_error(&desc)
+        .map_err(|e| {
+            MetalError::unavailable(format!(
+                "newResidencySetWithDescriptor: {}",
+                ns_error_detail(&e)
+            ))
+        })
+}
+
+/// Add one buffer's allocation to a (not yet committed) residency set.
+/// `MTLBuffer` conforms to `MTLAllocation` via `MTLResource`.
+pub fn residency_set_add_buffer(set: &ResidencySet, buffer: &Buffer) {
+    // `MTLBuffer` conforms to `MTLAllocation` via `MTLResource`; `as_ref`
+    // reinterprets the same object as the supertrait protocol object.
+    let allocation: &ProtocolObject<dyn objc2_metal::MTLAllocation> = buffer.as_ref();
+    set.addAllocation(allocation);
+}
+
+pub fn residency_set_commit(set: &ResidencySet) {
+    set.commit();
+}
+
+pub fn residency_set_request_residency(set: &ResidencySet) {
+    set.requestResidency();
+}
+
+pub fn residency_set_allocated_size(set: &ResidencySet) -> u64 {
+    set.allocatedSize()
+}
+
+/// Attach a residency set to a command queue so its allocations stay
+/// resident during execution of every command buffer committed to it.
+pub fn queue_add_residency_set(queue: &Queue, set: &ResidencySet) {
+    queue.addResidencySet(set);
 }
 
 pub fn new_event(device: &Device) -> Result<Event, MetalError> {

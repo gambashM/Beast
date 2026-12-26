@@ -1150,6 +1150,69 @@ pub struct Stage2Runner {
     /// HCA compressed rows `[n_comp, comp_dim]` appended from Stage-1
     /// (ratio 1); reset at `pos == 0`.
     hca_comp: Vec<f32>,
+    /// Keeps weight + KV buffers pinned resident (see
+    /// `MetalContext::pin_resident_buffers`); must outlive the runner.
+    residency_set: Option<crate::ffi::ResidencySet>,
+}
+
+/// Best-effort residency pin over every resident weight + KV buffer
+/// (expert-stack views deduplicated inside `pin_resident_buffers`).
+/// A device without `MTLResidencySet` support falls back to the previous
+/// unpinned behaviour with a warning instead of failing the runner.
+fn pin_residency(
+    ctx: &crate::MetalContext,
+    resident: &[ResidentLayer],
+    output_norm: &crate::ffi::Buffer,
+    output: &ResidentWeight,
+    kv_caches: &[crate::ffi::Buffer],
+) -> Option<crate::ffi::ResidencySet> {
+    fn push_w(buffers: &mut Vec<crate::ffi::Buffer>, w: &ResidentWeight) {
+        buffers.push(w.buffer.clone());
+    }
+    if std::env::var_os("BEAST_DISABLE_RESIDENCY").is_some() {
+        eprintln!("stage2: BEAST_DISABLE_RESIDENCY set, skipping residency pin");
+        return None;
+    }
+    let mut buffers: Vec<crate::ffi::Buffer> = Vec::new();
+    for l in resident {
+        buffers.push(l.attn_norm.clone());
+        push_w(&mut buffers, &l.q_a);
+        buffers.push(l.q_a_norm.clone());
+        push_w(&mut buffers, &l.q_b);
+        push_w(&mut buffers, &l.attn_kv);
+        buffers.push(l.kv_a_norm.clone());
+        buffers.push(l.sinks.clone());
+        push_w(&mut buffers, &l.wo_a);
+        push_w(&mut buffers, &l.wo_b);
+        buffers.push(l.ffn_norm.clone());
+        push_w(&mut buffers, &l.router);
+        push_w(&mut buffers, &l.gate_shexp);
+        push_w(&mut buffers, &l.up_shexp);
+        push_w(&mut buffers, &l.down_shexp);
+        for (gate, up, down) in &l.experts {
+            push_w(&mut buffers, gate);
+            push_w(&mut buffers, up);
+            push_w(&mut buffers, down);
+        }
+        push_w(&mut buffers, &l.hc_attn_fn);
+        push_w(&mut buffers, &l.hc_ffn_fn);
+        if let Some(w) = &l.idx_qb {
+            push_w(&mut buffers, w);
+        }
+        if let Some(w) = &l.idx_proj {
+            push_w(&mut buffers, w);
+        }
+    }
+    buffers.push(output_norm.clone());
+    push_w(&mut buffers, output);
+    buffers.extend(kv_caches.iter().cloned());
+    match ctx.pin_resident_buffers(&buffers) {
+        Ok(set) => set,
+        Err(e) => {
+            eprintln!("stage2: residency set unavailable, continuing unpinned: {e}");
+            None
+        }
+    }
 }
 
 impl Stage2Runner {
@@ -1278,6 +1341,7 @@ impl Stage2Runner {
             weights.output.n_rows,
             weights.output.n_cols,
         )?;
+        let residency_set = pin_residency(&ctx, &resident, &output_norm_buf, &output_w, &kv_caches);
         Ok(Self {
             ctx,
             cfg,
@@ -1291,6 +1355,7 @@ impl Stage2Runner {
             next_pos: 0,
             pre_prev: None,
             hca_comp: Vec::new(),
+            residency_set,
         })
     }
 
@@ -1491,6 +1556,7 @@ impl Stage2Runner {
         let arena = Arena::new(&ctx, arena_capacity)?;
         let output_norm_buf = f32buf("output_norm.weight", cfg.n_embd)?;
         let output_w = upload("output.weight", cfg.vocab, cfg.n_embd)?;
+        let residency_set = pin_residency(&ctx, &resident, &output_norm_buf, &output_w, &kv_caches);
         // `loaded` (descriptors only) is dropped here; the guard below
         // measures the single-copy steady state.
         let snap = ctx.memory_snapshot();
@@ -1516,6 +1582,7 @@ impl Stage2Runner {
             next_pos: 0,
             pre_prev: None,
             hca_comp: Vec::new(),
+            residency_set,
         })
     }
 
@@ -1529,6 +1596,14 @@ impl Stage2Runner {
 
     pub fn kv_len(&self) -> usize {
         self.next_pos
+    }
+
+    /// Committed size of the residency set pinning weights + KV, or
+    /// `None` when the device could not provide one.
+    pub fn residency_allocated_size(&self) -> Option<u64> {
+        self.residency_set
+            .as_ref()
+            .map(crate::ffi::residency_set_allocated_size)
     }
 
     pub fn reset(&mut self) {

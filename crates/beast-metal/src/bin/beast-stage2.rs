@@ -220,6 +220,8 @@ fn main() -> std::process::ExitCode {
         if let Err(e) = handle_conn(&mut stream, &mut runner, k, full_logits) {
             eprintln!("beast-stage2: connection error: {e}");
         }
+        // Clean EOF disconnects return Ok(()) from handle_conn (logged
+        // there); anything reaching the arm above is a real error.
     }
     return std::process::ExitCode::SUCCESS;
 
@@ -362,6 +364,18 @@ fn main() -> std::process::ExitCode {
         let mut acc = beast_metal::stage2::StepTiming::default();
         let mut compute_sum: u64 = 0;
         for pos in 1..=2usize {
+            // Idle-gap probe: BEAST_BISECT_GAP_MS sleeps before pos=2 so a
+            // residency-eviction penalty on the next step is observable.
+            if pos == 2 {
+                if let Ok(gap) = std::env::var("BEAST_BISECT_GAP_MS") {
+                    if let Ok(ms) = gap.parse::<u64>() {
+                        if ms > 0 {
+                            eprintln!("bisect telemetry: sleeping {ms} ms before pos=2");
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                    }
+                }
+            }
             match runner.step(&hidden, Some(&hc_residual), pos, k, false, Some(&hca_step)) {
                 Ok(o) => {
                     acc.attn_us += o.timing.attn_us;
@@ -416,7 +430,14 @@ fn main() -> std::process::ExitCode {
         stream.set_nodelay(true)?;
         loop {
             let t_recv = Instant::now();
-            let frame = read_frame(stream)?;
+            let frame = match read_frame(stream) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    eprintln!("beast-stage2: client disconnected (EOF)");
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
             if frame.len() < HEADER_LEN {
                 return Err("short frame".into());
             }
@@ -498,7 +519,7 @@ fn main() -> std::process::ExitCode {
             buf[52..60].copy_from_slice(&serialize_us.to_le_bytes());
             send_frame(stream, &buf)?;
             eprintln!(
-                "beast-stage2: seq={} pos={} recv_us={} compute_us={} topk_us={} serialize_us={} total_us={} token={} kv_len={}",
+                "beast-stage2: seq={} pos={} recv_us={} compute_us={} topk_us={} serialize_us={} total_us={} attn={} router={} routed={} shared={} hc={} head={} (us) token={} kv_len={}",
                 hdr.seq_id,
                 hdr.position,
                 recv_us,
@@ -506,6 +527,12 @@ fn main() -> std::process::ExitCode {
                 out.topk_us,
                 serialize_us,
                 recv_us + step_us + serialize_us,
+                out.timing.attn_us,
+                out.timing.router_us,
+                out.timing.routed_us,
+                out.timing.shared_us,
+                out.timing.hc_us,
+                out.timing.head_us,
                 out.selected_token,
                 runner.kv_len()
             );

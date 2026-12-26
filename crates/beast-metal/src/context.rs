@@ -167,6 +167,40 @@ impl MetalContext {
         ffi::buffer_write(buffer, src, offset)
     }
 
+    /// Pin `buffers` (weight + KV buffers; duplicates such as expert-stack
+    /// views are deduplicated by identity) into one `MTLResidencySet`,
+    /// commit it, request residency, and attach it to the command queue.
+    /// Without this, `StorageModeShared` weight pages can be unwired during
+    /// idle gaps between decode steps and fault back in on the next step.
+    /// Returns the set, which the caller must keep alive for as long as
+    /// residency is wanted. `Ok(None)` when `buffers` is empty.
+    pub fn pin_resident_buffers(
+        &self,
+        buffers: &[ffi::Buffer],
+    ) -> Result<Option<ffi::ResidencySet>, MetalError> {
+        if buffers.is_empty() {
+            return Ok(None);
+        }
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let unique: Vec<&ffi::Buffer> = buffers
+            .iter()
+            .filter(|b| seen.insert(objc2::rc::Retained::as_ptr(&**b) as usize))
+            .collect();
+        let set = ffi::new_residency_set(&self.device, unique.len())?;
+        for b in &unique {
+            ffi::residency_set_add_buffer(&set, b);
+        }
+        ffi::residency_set_commit(&set);
+        ffi::residency_set_request_residency(&set);
+        ffi::queue_add_residency_set(&self.queue, &set);
+        eprintln!(
+            "metal: residency set pinned {} buffers ({} bytes) on the command queue",
+            unique.len(),
+            ffi::residency_set_allocated_size(&set)
+        );
+        Ok(Some(set))
+    }
+
     pub fn buffer_read(
         &self,
         buffer: &ffi::Buffer,
