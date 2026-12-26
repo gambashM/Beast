@@ -21,14 +21,17 @@
 //! (the real compressed regime is a documented deviation in NOTES).
 
 use crate::arena::Arena;
-use crate::context::{f32_bytes, MetalContext};
+use crate::context::{f32_bytes, Batch, MetalContext};
 use crate::error::MetalError;
 use crate::fp16::f32_to_fp16;
 use crate::gguf_stage2::LoadedStage2;
 use crate::hc::{build_hc_mixes, hc_mix_dim, hc_mixes_from_row, hc_post, hc_pre};
 use crate::kernels::{
-    attn_decode, attn_decode_hca, gemm_resident, hc_post_into, hc_pre_into, kv_append,
-    rmsnorm_into, rmsnorm_weighted_into, rope_into, swiglu_into, ResidentWeight,
+    attn_decode_dispatch, attn_decode_hca, axpy_into_dispatch, gemm_resident,
+    gemm_resident_dispatch, gemm_resident_q8k, hc_post_into, hc_pre_into, hc_pre_into_dispatch,
+    kv_append_dispatch, quantize_act_q8k, rmsnorm_into_dispatch, rmsnorm_weighted_into,
+    rmsnorm_weighted_into_dispatch, rope_into, rope_into_dispatch, swiglu_into_dispatch,
+    QuantizedAct, ResidentWeight,
 };
 use crate::ops::{argmax, rms_norm_weighted, swiglu_clamp, top_k_indices};
 use crate::quant::{dequantize_row, gemm_cpu, QuantType};
@@ -1605,6 +1608,42 @@ impl Stage2Runner {
         self.arena.alloc(floats * 4, 16)
     }
 
+    /// True when `w` consumes a Q8_K-family activation (GPU-quantizable).
+    fn needs_q8k(w: &ResidentWeight) -> bool {
+        matches!(
+            w.wt,
+            QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ3_XXS
+                | QuantType::IQ2_S
+        )
+    }
+
+    /// GEMM from `cur` into `y_off` on `batch`, reusing a pre-quantized
+    /// activation when one is supplied and the weight is Q8_K-family;
+    /// otherwise quantizes (GPU) or dispatches directly.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_from_cur_batch(
+        ctx: &MetalContext,
+        batch: &Batch,
+        w: &ResidentWeight,
+        arena_buf: &crate::ffi::Buffer,
+        cur_off: usize,
+        y_off: usize,
+        cur_q: Option<&QuantizedAct>,
+        arena: &mut Arena,
+    ) -> Result<(), MetalError> {
+        if let Some(act) = cur_q {
+            if Self::needs_q8k(w) {
+                return gemm_resident_q8k(batch, w, act, arena, arena_buf, y_off);
+            }
+        }
+        gemm_resident_dispatch(
+            ctx, batch, w, arena_buf, cur_off, 1, arena_buf, y_off, arena,
+        )
+    }
+
     /// HC mixes for one token via GPU hc_fn GEMM + CPU affine/sinkhorn.
     fn hc_mixes_gpu(
         &mut self,
@@ -1622,8 +1661,10 @@ impl Stage2Runner {
         );
         let arena_buf = self.arena.buffer().clone();
         let normed = self.arena_alloc(hc * n_embd)?;
-        rmsnorm_into(
-            &self.ctx,
+        let row = self.arena_alloc(hc_mix_dim(hc))?;
+        let batch = Batch::begin(&self.ctx)?;
+        rmsnorm_into_dispatch(
+            &batch,
             &arena_buf,
             inp_slice.offset,
             &arena_buf,
@@ -1632,9 +1673,9 @@ impl Stage2Runner {
             1,
             eps,
         )?;
-        let row = self.arena_alloc(hc_mix_dim(hc))?;
-        gemm_resident(
+        gemm_resident_dispatch(
             &self.ctx,
+            &batch,
             fn_w,
             &arena_buf,
             normed.offset,
@@ -1643,6 +1684,7 @@ impl Stage2Runner {
             row.offset,
             &mut self.arena,
         )?;
+        batch.commit()?;
         let row_host = self.read_f32(&arena_buf, row.offset, hc_mix_dim(hc))?;
         let mixes = hc_mixes_from_row(&row_host, hc, scale, base, hc_eps, sinkhorn_iters)?;
         Ok((mixes.pre, mixes.post, mixes.comb))
@@ -1931,9 +1973,13 @@ impl Stage2Runner {
             )?;
             add_us!(hc_us, hc_phase);
             let attn_phase = Instant::now();
-            // Q LoRA
-            gemm_resident(
+            // Q LoRA + KV row: one batched command buffer (pure GPU
+            // chain; no host value is needed until the HCA indexer
+            // scoring below, which runs after this commit).
+            let attn_batch = Batch::begin(&self.ctx)?;
+            gemm_resident_dispatch(
                 &self.ctx,
+                &attn_batch,
                 &layer.q_a,
                 &arena_buf,
                 cur.offset,
@@ -1942,8 +1988,8 @@ impl Stage2Runner {
                 qr.offset,
                 &mut self.arena,
             )?;
-            rmsnorm_weighted_into(
-                &self.ctx,
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
                 &arena_buf,
                 qr.offset,
                 &layer.q_a_norm,
@@ -1954,8 +2000,9 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
-            gemm_resident(
+            gemm_resident_dispatch(
                 &self.ctx,
+                &attn_batch,
                 &layer.q_b,
                 &arena_buf,
                 qr.offset,
@@ -1964,8 +2011,9 @@ impl Stage2Runner {
                 attn_raw.offset,
                 &mut self.arena,
             )?;
-            rope_into(
+            rope_into_dispatch(
                 &self.ctx,
+                &attn_batch,
                 &arena_buf,
                 attn_raw.offset,
                 cfg.head_dim,
@@ -1977,8 +2025,9 @@ impl Stage2Runner {
                 &mut self.arena,
             )?;
             // KV row
-            gemm_resident(
+            gemm_resident_dispatch(
                 &self.ctx,
+                &attn_batch,
                 &layer.attn_kv,
                 &arena_buf,
                 cur.offset,
@@ -1987,8 +2036,8 @@ impl Stage2Runner {
                 kv_row.offset,
                 &mut self.arena,
             )?;
-            rmsnorm_weighted_into(
-                &self.ctx,
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
                 &arena_buf,
                 kv_row.offset,
                 &layer.kv_a_norm,
@@ -1999,8 +2048,9 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
-            rope_into(
+            rope_into_dispatch(
                 &self.ctx,
+                &attn_batch,
                 &arena_buf,
                 kv_row.offset,
                 cfg.head_dim,
@@ -2011,8 +2061,8 @@ impl Stage2Runner {
                 false,
                 &mut self.arena,
             )?;
-            kv_append(
-                &self.ctx,
+            kv_append_dispatch(
+                &attn_batch,
                 &arena_buf,
                 kv_row.offset,
                 &kv_cache,
@@ -2021,6 +2071,7 @@ impl Stage2Runner {
                 cfg.head_dim,
                 true,
             )?;
+            attn_batch.commit()?;
             // Attention + inverse RoPE
             if cfg.hca {
                 let (comp_slice, n_comp) = comp_latent.expect("HCA comp staged");
@@ -2129,8 +2180,9 @@ impl Stage2Runner {
                     kq_scale,
                 )?;
             } else {
-                attn_decode(
-                    &self.ctx,
+                let dec_batch = Batch::begin(&self.ctx)?;
+                attn_decode_dispatch(
+                    &dec_batch,
                     &arena_buf,
                     attn_raw.offset,
                     &kv_cache,
@@ -2145,9 +2197,12 @@ impl Stage2Runner {
                     cfg.n_swa,
                     kq_scale,
                 )?;
+                dec_batch.commit()?;
             }
-            rope_into(
+            let wo_batch = Batch::begin(&self.ctx)?;
+            rope_into_dispatch(
                 &self.ctx,
+                &wo_batch,
                 &arena_buf,
                 attn_raw.offset,
                 cfg.head_dim,
@@ -2168,8 +2223,9 @@ impl Stage2Runner {
                 wo_a_g.n_rows = cfg.o_lora_rank;
                 wo_a_g.byte_offset +=
                     g as u64 * cfg.o_lora_rank as u64 * layer.wo_a.row_bytes() as u64;
-                gemm_resident(
+                gemm_resident_dispatch(
                     &self.ctx,
+                    &wo_batch,
                     &wo_a_g,
                     &arena_buf,
                     attn_raw.offset + g * hpg * cfg.head_dim * 4,
@@ -2179,8 +2235,9 @@ impl Stage2Runner {
                     &mut self.arena,
                 )?;
             }
-            gemm_resident(
+            gemm_resident_dispatch(
                 &self.ctx,
+                &wo_batch,
                 &layer.wo_b,
                 &arena_buf,
                 oa2d.offset,
@@ -2189,6 +2246,7 @@ impl Stage2Runner {
                 attn_out.offset,
                 &mut self.arena,
             )?;
+            wo_batch.commit()?;
             if li == 0 {
                 if let Some(tr) = trace.as_mut() {
                     tr.l33_attn = Some(self.read_f32(&arena_buf, attn_out.offset, cfg.n_embd)?);
@@ -2221,8 +2279,9 @@ impl Stage2Runner {
                 &layer.hc_ffn_base,
             )?;
             self.write_f32(&arena_buf, pre_s.offset, &pre)?;
-            hc_pre_into(
-                &self.ctx,
+            let ffn_batch = Batch::begin(&self.ctx)?;
+            hc_pre_into_dispatch(
+                &ffn_batch,
                 &arena_buf,
                 inp2.offset,
                 &arena_buf,
@@ -2233,8 +2292,8 @@ impl Stage2Runner {
                 cfg.hc,
                 1,
             )?;
-            rmsnorm_weighted_into(
-                &self.ctx,
+            rmsnorm_weighted_into_dispatch(
+                &ffn_batch,
                 &arena_buf,
                 cur.offset,
                 &layer.ffn_norm,
@@ -2245,11 +2304,15 @@ impl Stage2Runner {
                 1,
                 cfg.eps,
             )?;
+            ffn_batch.commit()?;
             add_us!(hc_us, hc_phase);
             let router_phase = Instant::now();
-            // Router
-            gemm_resident(
+            // Router: one batched GEMM, then the host read that
+            // selects the routed experts (genuine sync point).
+            let router_batch = Batch::begin(&self.ctx)?;
+            gemm_resident_dispatch(
                 &self.ctx,
+                &router_batch,
                 &layer.router,
                 &arena_buf,
                 cur.offset,
@@ -2258,6 +2321,7 @@ impl Stage2Runner {
                 router_logits.offset,
                 &mut self.arena,
             )?;
+            router_batch.commit()?;
             let logits_host = self.read_f32(&arena_buf, router_logits.offset, cfg.n_experts)?;
             let (experts, ew) = route_from_logits(
                 &logits_host,
@@ -2274,30 +2338,55 @@ impl Stage2Runner {
                 }
             }
             add_us!(router_us, router_phase);
+            // Pre-quantize `cur` ONCE on GPU for every Q8_K-family
+            // gate/up below (shared + all routed experts share this
+            // input vector); each GEMM reuses the quantized buffers.
+            let any_q8k = Self::needs_q8k(&layer.gate_shexp)
+                || Self::needs_q8k(&layer.up_shexp)
+                || experts.iter().any(|&e| {
+                    let (g, u, _) = &layer.experts[e as usize];
+                    Self::needs_q8k(g) || Self::needs_q8k(u)
+                });
             let shared_phase = Instant::now();
-            // Shared expert
-            gemm_resident(
+            // Shared expert: quantize `cur` once (inside this batch),
+            // gate+up from the pre-quantization, then swiglu + down
+            // (down quantizes `act` on GPU). `cur_q` stays valid for
+            // the routed batch below.
+            let shared_batch = Batch::begin(&self.ctx)?;
+            let cur_q = if any_q8k {
+                Some(quantize_act_q8k(
+                    &shared_batch,
+                    &arena_buf,
+                    cur.offset,
+                    cfg.n_embd,
+                    1,
+                    &mut self.arena,
+                )?)
+            } else {
+                None
+            };
+            Self::gemm_from_cur_batch(
                 &self.ctx,
+                &shared_batch,
                 &layer.gate_shexp,
                 &arena_buf,
                 cur.offset,
-                1,
-                &arena_buf,
                 gate.offset,
+                cur_q.as_ref(),
                 &mut self.arena,
             )?;
-            gemm_resident(
+            Self::gemm_from_cur_batch(
                 &self.ctx,
+                &shared_batch,
                 &layer.up_shexp,
                 &arena_buf,
                 cur.offset,
-                1,
-                &arena_buf,
                 up.offset,
+                cur_q.as_ref(),
                 &mut self.arena,
             )?;
-            swiglu_into(
-                &self.ctx,
+            swiglu_into_dispatch(
+                &shared_batch,
                 &arena_buf,
                 gate.offset,
                 &arena_buf,
@@ -2307,8 +2396,9 @@ impl Stage2Runner {
                 cfg.n_ff,
                 cfg.swiglu_limit,
             )?;
-            gemm_resident(
+            gemm_resident_dispatch(
                 &self.ctx,
+                &shared_batch,
                 &layer.down_shexp,
                 &arena_buf,
                 act.offset,
@@ -2317,34 +2407,40 @@ impl Stage2Runner {
                 down.offset,
                 &mut self.arena,
             )?;
-            let mut moe_out = self.read_f32(&arena_buf, down.offset, cfg.n_embd)?;
+            shared_batch.commit()?;
+            let moe_out = self.read_f32(&arena_buf, down.offset, cfg.n_embd)?;
             add_us!(shared_us, shared_phase);
             let routed_phase = Instant::now();
-            // Routed experts, slot order accumulation
+            // Routed experts in slot order, all in ONE command buffer:
+            // gate+up from the shared pre-quantization, swiglu, down
+            // (GPU-quantized `act`), then `ffn_out += w * down` via
+            // axpy. One commit + one readback for the whole group.
+            self.write_f32(&arena_buf, ffn_out.offset, &moe_out)?;
+            let routed_batch = Batch::begin(&self.ctx)?;
             for (&e, &w) in experts.iter().zip(ew.iter()) {
                 let (g, u, d) = &layer.experts[e as usize];
-                gemm_resident(
+                Self::gemm_from_cur_batch(
                     &self.ctx,
+                    &routed_batch,
                     g,
                     &arena_buf,
                     cur.offset,
-                    1,
-                    &arena_buf,
                     gate.offset,
+                    cur_q.as_ref(),
                     &mut self.arena,
                 )?;
-                gemm_resident(
+                Self::gemm_from_cur_batch(
                     &self.ctx,
+                    &routed_batch,
                     u,
                     &arena_buf,
                     cur.offset,
-                    1,
-                    &arena_buf,
                     up.offset,
+                    cur_q.as_ref(),
                     &mut self.arena,
                 )?;
-                swiglu_into(
-                    &self.ctx,
+                swiglu_into_dispatch(
+                    &routed_batch,
                     &arena_buf,
                     gate.offset,
                     &arena_buf,
@@ -2354,8 +2450,9 @@ impl Stage2Runner {
                     cfg.n_ff,
                     cfg.swiglu_limit,
                 )?;
-                gemm_resident(
+                gemm_resident_dispatch(
                     &self.ctx,
+                    &routed_batch,
                     d,
                     &arena_buf,
                     act.offset,
@@ -2364,18 +2461,23 @@ impl Stage2Runner {
                     down.offset,
                     &mut self.arena,
                 )?;
-                let down_host = self.read_f32(&arena_buf, down.offset, cfg.n_embd)?;
-                for (o, &v) in moe_out.iter_mut().zip(down_host.iter()) {
-                    *o += w * v;
-                }
+                axpy_into_dispatch(
+                    &routed_batch,
+                    &arena_buf,
+                    down.offset,
+                    &arena_buf,
+                    ffn_out.offset,
+                    cfg.n_embd,
+                    w,
+                )?;
             }
+            routed_batch.commit()?;
             add_us!(routed_us, routed_phase);
             if li == 0 {
                 if let Some(tr) = trace.as_mut() {
-                    tr.l33_ffn = Some(moe_out.clone());
+                    tr.l33_ffn = Some(self.read_f32(&arena_buf, ffn_out.offset, cfg.n_embd)?);
                 }
             }
-            self.write_f32(&arena_buf, ffn_out.offset, &moe_out)?;
             let hc_phase = Instant::now();
             // hc_post (ffn mix)
             self.write_f32(&arena_buf, post_s.offset, &ffn_post)?;

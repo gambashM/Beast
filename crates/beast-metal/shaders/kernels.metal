@@ -537,6 +537,102 @@ static float q8_0_block(const device uchar *wb, const device uchar *arow, float 
   return float(sumi) * (half_bits_to_float(load_u16_le(wb)) * act_d_b);
 }
 
+// nearest_int (ggml-quants.c:630-635): magic-number round-to-nearest,
+// bit-exact port of crates/beast-metal/src/quant.rs::nearest_int.
+static int nearest_int(float f) {
+  FloatBits fb;
+  fb.f = f + 12582912.0f;
+  return int(fb.u & 0x007fffffu) - 0x00400000;
+}
+
+// quantize_row_q8_k (ggml-quants.c:2883-2920), bit-exact port. One
+// threadgroup (128 threads) per 256-element block; each lane owns the
+// strided elements lane, lane+32, ..., lane+224. The max scan picks
+// the first (smallest-index) element of maximum |x| — ties broken by
+// index, matching the CPU scan's strict `>` update. Writes qs as bytes
+// (signed i8 bit patterns), d as float, bsums as int16[16].
+// Buffers: 0 x float*, 1 qs uchar*, 2 d float*, 3 bsums short*,
+// 4 params [n_cols, total_blocks].
+kernel void quantize_q8_k(const device float *x [[buffer(0)]], device uchar *qs [[buffer(1)]],
+                          device float *d [[buffer(2)]], device short *bsums [[buffer(3)]],
+                          const device uint *params [[buffer(4)]],
+                          const uint3 tg [[threadgroup_position_in_grid]],
+                          const uint3 tid [[thread_position_in_threadgroup]]) {
+  const uint n_cols = params[0];
+  const uint block = tg.x;
+  const uint n_per_row = n_cols / 256u;
+  if (block >= params[1]) return;
+  const uint row = block / n_per_row;
+  const uint in_row = block % n_per_row;
+  const device float *xr = x + uint(row) * n_cols + uint(in_row) * 256u;
+  device uchar *qr = qs + uint(block) * 256u;
+  threadgroup uint tg_absbits[128];
+  threadgroup uint tg_idx[128];
+  threadgroup float tg_val[128];
+  threadgroup uint tg_amaxbits[1];
+  threadgroup float tg_max[1];
+  threadgroup int tg_q[256];
+  // Compare |x| by float-bit magnitude (integer order on the masked
+  // bits is the float order, subnormals included): fabs() flushes
+  // subnormals to 0 on this toolchain, which would misclassify a
+  // subnormal-only block as all-zero.
+  uint best_bits = 0u;
+  uint best_idx = 0xFFFFFFFFu;
+  float best_val = 0.0f;
+  for (uint s = 0; s < 2u; ++s) {
+    uint i = tid.x + s * 128u;
+    FloatBits fb; fb.f = xr[i];
+    uint ab = fb.u & 0x7fffffffu;
+    if (ab > best_bits || (ab == best_bits && i < best_idx)) {
+      best_bits = ab; best_idx = i; best_val = xr[i];
+    }
+  }
+  tg_absbits[tid.x] = best_bits;
+  tg_idx[tid.x] = best_idx;
+  tg_val[tid.x] = best_val;
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (tid.x == 0) {
+    uint ba = 0u; uint bi = 0xFFFFFFFFu; float bv = 0.0f;
+    for (uint j = 0; j < 128u; ++j) {
+      if (tg_absbits[j] > ba || (tg_absbits[j] == ba && tg_idx[j] < bi)) {
+        ba = tg_absbits[j]; bi = tg_idx[j]; bv = tg_val[j];
+      }
+    }
+    tg_amaxbits[0] = ba;
+    tg_max[0] = bv;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const uint amax_bits = tg_amaxbits[0];
+  const float mx = tg_max[0];
+  if (amax_bits == 0u) {
+    for (uint s = 0; s < 2u; ++s) {
+      uint i = tid.x + s * 128u;
+      tg_q[i] = 0;
+      qr[i] = 0u;
+    }
+    if (tid.x == 0) {
+      d[block] = 0.0f;
+      for (uint g = 0; g < 16u; ++g) bsums[uint(block) * 16u + g] = 0;
+    }
+  } else {
+    const float iscale = -127.0f / mx;
+    for (uint s = 0; s < 2u; ++s) {
+      uint i = tid.x + s * 128u;
+      int q = nearest_int(iscale * xr[i]);
+      if (q > 127) q = 127;
+      tg_q[i] = q;
+      qr[i] = uchar(q);
+    }
+    if (tid.x == 0) d[block] = 1.0f / iscale;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (tid.x < 16u) {
+      int sum = 0;
+      for (uint l = 0; l < 16u; ++l) sum += tg_q[tid.x * 16u + l];
+      bsums[uint(block) * 16u + tid.x] = short(sum);
+    }
+  }
+}
+
 static float q6_k_block(const device uchar *wb, const device uchar *arow, float act_d_b) {
   int q6[256];
   uint q4o = 0, qho = 128, ao = 0;
@@ -1187,6 +1283,21 @@ kernel void rmsnorm_weighted(const device float *x [[buffer(0)]], const device f
   device float *yr = y + uint(tg.x) * n;
   for (uint i = tid.x; i < n; i += 128u) yr[i] = w[i] * (xr[i] * tg_partial[0]);
 }
+
+// y[i] += alpha * x[i]. params: [n, alpha_bits]. FP_CONTRACT off:
+// the CPU reference rounds the product and the add separately, and
+// this toolchain contracts `y += alpha*x` to a single FMA otherwise.
+#pragma STDC FP_CONTRACT OFF
+kernel void axpy(const device float *x [[buffer(0)]], device float *y [[buffer(1)]],
+                 const device uint *params [[buffer(2)]],
+                 const uint i [[thread_position_in_grid]]) {
+  if (i >= params[0]) return;
+  y[i] += uint_bits_to_float(params[1]) * x[i];
+}
+// FP_CONTRACT is file-scoped: restore the default so kernels defined
+// after axpy (swiglu_clamp, rope, attn_decode, ...) keep the
+// codegen they had before axpy existed.
+#pragma STDC FP_CONTRACT ON
 
 // params: [len, limit_bits]
 kernel void swiglu_clamp(const device float *gate [[buffer(0)]], const device float *up [[buffer(1)]],

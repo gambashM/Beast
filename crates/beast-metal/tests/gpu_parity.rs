@@ -5,15 +5,17 @@
 //! exact greedy argmax / top-k index order on the synthetic vocab test.
 //! Tests skip (with a message) when no Metal device is available.
 
+use beast_metal::arena::Arena;
 use beast_metal::error::MetalError;
 use beast_metal::fp16::f32_to_fp16;
 use beast_metal::hc::{build_hc_mixes, hc_mixes_from_row, hc_post, hc_pre};
 use beast_metal::kernels;
+use beast_metal::kernels::{gemm_resident_q8k, quantize_act_q8k};
 use beast_metal::ops::{
     argmax, histogram_64, rms_norm_row, rms_norm_weighted, swiglu_clamp, top_k_indices,
 };
 use beast_metal::parity::assert_parity;
-use beast_metal::quant::{gemm_cpu, QuantType};
+use beast_metal::quant::{gemm_cpu, quantize_row_q8_k, Q8KBlock, QuantType};
 use beast_metal::{MetalContext, QuantType as QT};
 
 fn ctx() -> Option<MetalContext> {
@@ -948,4 +950,201 @@ fn error_paths() {
     assert!(kernels::topk(&c, &[1.0, 2.0], 17).is_err());
     assert!(kernels::topk(&c, &[1.0, 2.0], 0).is_err());
     let _ = MetalError::invalid("unused");
+}
+
+#[test]
+fn quantize_q8_k_gpu_vs_cpu() {
+    let Some(c) = ctx() else { return };
+    let cases: Vec<(Vec<f32>, &str)> = {
+        let mut v: Vec<(Vec<f32>, &str)> = Vec::new();
+        v.push((vec![0.0f32; 256], "zeros"));
+        v.push((vec![1.0f32; 256], "all ones"));
+        v.push((vec![-1.0f32; 256], "all minus ones"));
+        // Max-|x| tie between index 32 (+1) and index 1 (-1): the CPU
+        // scan keeps the FIRST (index 1), so iscale must be +127.
+        let mut tie = vec![0.1f32; 256];
+        tie[32] = 1.0;
+        tie[1] = -1.0;
+        v.push((tie, "tie abs, first index wins"));
+        // Tie at half/1.5 scales: exercise nearest_int tie-to-even.
+        let mut halves = vec![0.0f32; 256];
+        for (i, x) in halves.iter_mut().enumerate() {
+            *x = match i % 4 {
+                0 => 0.5,
+                1 => -0.5,
+                2 => 1.5,
+                _ => -1.5,
+            };
+        }
+        v.push((halves, "half/1.5 ties"));
+        // Max only in the last lane group / last element.
+        let mut last = vec![0.01f32; 256];
+        last[255] = -3.25;
+        v.push((last, "max at last element"));
+        // Large and tiny magnitudes.
+        v.push((
+            (0..256)
+                .map(|i| if i % 2 == 0 { 1.0e6 } else { -1.0e-6 })
+                .collect(),
+            "large/tiny",
+        ));
+        v.push((vec![f32::MIN_POSITIVE / 2.0; 256], "subnormal-ish"));
+        v
+    };
+    for (x, label) in &cases {
+        let mut want = [Q8KBlock::default(); 1];
+        quantize_row_q8_k(x, &mut want).unwrap();
+        let xbuf = c
+            .make_buffer(&x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+            .unwrap();
+        let mut arena = Arena::new(&c, 1 << 20).unwrap();
+        let act = quantize_act_q8k(&c, &xbuf, 0, 256, 1, &mut arena).unwrap();
+        let mut qs = vec![0u8; 256];
+        c.buffer_read(arena.buffer(), &mut qs, act.qs_off).unwrap();
+        let mut db = [0u8; 4];
+        c.buffer_read(arena.buffer(), &mut db, act.d_off).unwrap();
+        let d = f32::from_le_bytes(db);
+        assert_eq!(
+            d.to_bits(),
+            want[0].d.to_bits(),
+            "quantize_q8_k {label}: d bits"
+        );
+        for (j, (&q, wq)) in qs.iter().zip(want[0].qs.iter()).enumerate() {
+            assert_eq!(q as i8, *wq, "quantize_q8_k {label}: qs[{j}]");
+        }
+        let mut bb = vec![0u8; 32];
+        c.buffer_read(arena.buffer(), &mut bb, act.bsums_off)
+            .unwrap();
+        for (g, chunk) in bb.chunks_exact(2).enumerate() {
+            assert_eq!(
+                i16::from_le_bytes([chunk[0], chunk[1]]),
+                want[0].bsums[g],
+                "quantize_q8_k {label}: bsums[{g}]"
+            );
+        }
+    }
+    // Two blocks in one dispatch (n_cols=512): per-block scales differ.
+    let mut x = vec![0.0f32; 512];
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = if i < 256 { 0.25 } else { -4.0 };
+    }
+    let mut want = [Q8KBlock::default(); 2];
+    quantize_row_q8_k(&x, &mut want).unwrap();
+    let xbuf = c
+        .make_buffer(&x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+        .unwrap();
+    let mut arena = Arena::new(&c, 1 << 20).unwrap();
+    let act = quantize_act_q8k(&c, &xbuf, 0, 512, 1, &mut arena).unwrap();
+    assert_eq!(act.n_blocks, 2);
+    for (b, want_blk) in want.iter().enumerate() {
+        let mut db = [0u8; 4];
+        c.buffer_read(arena.buffer(), &mut db, act.d_off + b * 4)
+            .unwrap();
+        assert_eq!(
+            f32::from_le_bytes(db).to_bits(),
+            want_blk.d.to_bits(),
+            "512-wide block {b}: d bits"
+        );
+    }
+}
+
+#[test]
+fn gemm_resident_q8k_matches_gemm_resident() {
+    let Some(c) = ctx() else { return };
+    for wt in [QuantType::Q6_K, QuantType::IQ2_XXS] {
+        let (n_rows, n_cols) = (8usize, 512usize);
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c16);
+        let mut w = vec![0u8; n_rows * (n_cols / 256) * wt.block_bytes()];
+        rng.fill_bytes(&mut w);
+        for blk in w.chunks_exact_mut(wt.block_bytes()) {
+            set_half(blk, 0, 0.5);
+        }
+        let rw = kernels::ResidentWeight::upload(&c, wt, &w, n_rows, n_cols).unwrap();
+        let x: Vec<f32> = (0..n_cols)
+            .map(|i| ((i * 37) % 100) as f32 / 100.0 - 0.5)
+            .collect();
+        let mut arena = Arena::new(&c, 1 << 20).unwrap();
+        let xs = arena.alloc(n_cols * 4, 16).unwrap();
+        let ys = arena.alloc(n_rows * 4, 16).unwrap();
+        c.buffer_write(
+            arena.buffer(),
+            &x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
+            xs.offset,
+        )
+        .unwrap();
+        // Pre-quantized path
+        let abuf = arena.buffer().clone();
+        let act = quantize_act_q8k(&c, &abuf, xs.offset, n_cols, 1, &mut arena).unwrap();
+        let yq = arena.alloc(n_rows * 4, 16).unwrap();
+        gemm_resident_q8k(&c, &rw, &act, &arena, &arena.buffer().clone(), yq.offset).unwrap();
+        let mut qb = vec![0u8; n_rows * 4];
+        c.buffer_read(arena.buffer(), &mut qb, yq.offset).unwrap();
+        let got: Vec<f32> = qb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        // Plain gemm_resident (GPU-quantizes internally) must agree.
+        let abuf = arena.buffer().clone();
+        kernels::gemm_resident(&c, &rw, &abuf, xs.offset, 1, &abuf, ys.offset, &mut arena).unwrap();
+        let mut sb = vec![0u8; n_rows * 4];
+        c.buffer_read(arena.buffer(), &mut sb, ys.offset).unwrap();
+        let want: Vec<f32> = sb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let max_err = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-6,
+            "gemm_resident_q8k vs gemm_resident {wt:?}: max_err {max_err}"
+        );
+        assert_parity(
+            &got,
+            &gemm_ref(wt, &w, n_rows, n_cols, &x, 1),
+            &format!("gemm_resident_q8k {wt:?}"),
+        );
+    }
+}
+
+#[test]
+fn axpy_bit_exact_vs_host() {
+    let Some(c) = ctx() else { return };
+    let n = 512usize;
+    let x: Vec<f32> = (0..n)
+        .map(|i| ((i * 37) % 100) as f32 / 100.0 - 0.5)
+        .collect();
+    let y: Vec<f32> = (0..n)
+        .map(|i| ((i * 53) % 100) as f32 / 100.0 - 0.5)
+        .collect();
+    let alpha = 0.37f32;
+    let xb = c
+        .make_buffer(&x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+        .unwrap();
+    let yb = c
+        .make_buffer(&y.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+        .unwrap();
+    kernels::axpy_into(&c, &xb, 0, &yb, 0, n, alpha).unwrap();
+    let mut out = vec![0u8; n * 4];
+    c.buffer_read(&yb, &mut out, 0).unwrap();
+    let got: Vec<f32> = out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    // Separate product/add rounding (the kernel uses FP_CONTRACT OFF).
+    let want: Vec<f32> = y.iter().zip(&x).map(|(yi, xi)| yi + alpha * xi).collect();
+    assert!(
+        got.iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "axpy must be bit-exact vs host (no FMA contraction)"
+    );
 }

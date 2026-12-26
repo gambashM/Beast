@@ -37,6 +37,8 @@ pub const KERNEL_NAMES: &[&str] = &[
     "topk_sram",
     "logits_minmax",
     "histogram_64",
+    "quantize_q8_k",
+    "axpy",
     "rope",
     "kv_append",
     "attn_decode",
@@ -234,7 +236,97 @@ impl MetalContext {
         ffi::cb_commit(&cb);
         ffi::cb_wait_until_completed(&cb)
     }
+}
 
+pub trait Dispatch {
+    fn dispatch(
+        &self,
+        name: &'static str,
+        buffers: &[BufferBinding],
+        params: &[u32],
+        grid: usize,
+        tpg: usize,
+    ) -> Result<(), MetalError>;
+}
+
+impl Dispatch for MetalContext {
+    fn dispatch(
+        &self,
+        name: &'static str,
+        buffers: &[BufferBinding],
+        params: &[u32],
+        grid: usize,
+        tpg: usize,
+    ) -> Result<(), MetalError> {
+        self.dispatch_sync(name, buffers, params, grid, tpg)
+    }
+}
+
+/// One command buffer accumulating many kernel encodings. `commit()`
+/// ends encoding, commits, and waits — the only synchronization point.
+/// Host reads/writes of `StorageModeShared` buffers are safe between
+/// `begin()` and `commit()` only for slices no encoded kernel touches
+/// (nothing has been submitted yet); after `commit()` the GPU is idle.
+pub struct Batch<'a> {
+    ctx: &'a MetalContext,
+    cb: ffi::CmdBuf,
+    enc: RefCell<ffi::Encoder>,
+}
+
+impl<'a> Batch<'a> {
+    pub fn begin(ctx: &'a MetalContext) -> Result<Self, MetalError> {
+        let cb = ffi::new_command_buffer(&ctx.queue)?;
+        let enc = ffi::new_compute_encoder(&cb)?;
+        Ok(Self {
+            ctx,
+            cb,
+            enc: RefCell::new(enc),
+        })
+    }
+
+    pub fn encode(
+        &self,
+        name: &'static str,
+        buffers: &[BufferBinding],
+        params: &[u32],
+        grid: usize,
+        tpg: usize,
+    ) -> Result<(), MetalError> {
+        let pso = self.ctx.pso(name)?;
+        let enc = self.enc.borrow();
+        ffi::encoder_set_pso(&enc, &pso);
+        for b in buffers {
+            ffi::encoder_set_buffer(&enc, &b.buffer, b.offset, b.index);
+        }
+        if !params.is_empty() {
+            ffi::encoder_set_bytes(&enc, &u32_bytes(params), buffers.len());
+        }
+        ffi::encoder_dispatch_threads(&enc, (grid, 1, 1), (tpg, 1, 1));
+        Ok(())
+    }
+
+    /// End encoding, commit, and wait for completion.
+    pub fn commit(self) -> Result<(), MetalError> {
+        ffi::encoder_end(&self.enc.borrow());
+        ffi::cb_commit(&self.cb);
+        ffi::cb_wait_until_completed(&self.cb)
+    }
+}
+
+impl Dispatch for Batch<'_> {
+    fn dispatch(
+        &self,
+        name: &'static str,
+        buffers: &[BufferBinding],
+        params: &[u32],
+        grid: usize,
+        tpg: usize,
+    ) -> Result<(), MetalError> {
+        self.encode(name, buffers, params, grid, tpg)
+    }
+}
+
+impl MetalContext {
     /// Dual-command-buffer `MTLEvent` `kick_end` pattern: `first` runs on
     /// command buffer A and signals the event, `second` waits on the event
     /// on command buffer B. Both buffers are committed; B is awaited.
