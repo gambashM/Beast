@@ -208,13 +208,29 @@ impl Engine {
         &mut self,
         force_layers: Option<usize>,
     ) -> std::io::Result<crate::gpu::GpuReport> {
+        self.attach_gpu_dense_limited(force_layers, None)
+    }
+
+    /// `attach_gpu_dense` scoped to layers `0..layer_limit` (exclusive),
+    /// for split mode (`Some(stage2_start_layer)`): no L>=limit tensors
+    /// and no `output.weight` upload — Stage-2 owns those.
+    pub fn attach_gpu_dense_limited(
+        &mut self,
+        force_layers: Option<usize>,
+        layer_limit: Option<usize>,
+    ) -> std::io::Result<crate::gpu::GpuReport> {
         if crate::gpu::disabled_by_env() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "BEAST_NATIVE_NO_GPU_DENSE set — CPU dense path",
             ));
         }
-        let g = crate::gpu::attach(&mut self.model, crate::gpu::MIN_HEADROOM, force_layers)?;
+        let g = crate::gpu::attach_limited(
+            &mut self.model,
+            crate::gpu::MIN_HEADROOM,
+            force_layers,
+            layer_limit,
+        )?;
         let report = g.report.clone();
         self.gpu = Some(g);
         Ok(report)

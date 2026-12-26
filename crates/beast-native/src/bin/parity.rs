@@ -430,18 +430,21 @@ fn nvidia_smi_vram() -> String {
 /// log the budget decision + nvidia-smi before/after (owner G2-d requirement).
 /// `force_layers`: the `--gpu-dense-layers` CLI override, or the
 /// BEAST_NATIVE_GPU_DENSE_LAYERS env mirror when the flag is absent (N3-C).
-fn attach_gpu(eng: &mut Engine, force_layers: Option<usize>) {
+/// `layer_limit`: exclusive layer scope for split mode
+/// (`Some(stage2_start_layer)` — L>=limit + `output.weight` never upload);
+/// `None` = unscoped full-forward attach.
+fn attach_gpu(eng: &mut Engine, force_layers: Option<usize>, layer_limit: Option<usize>) {
     if beast_native::gpu::disabled_by_env() {
         eprintln!("gpu-dense: OFF (BEAST_NATIVE_NO_GPU_DENSE) — CPU dense path");
         return;
     }
     let force = force_layers.or_else(beast_native::gpu::layers_override_from_env);
     eprintln!("gpu-dense: nvidia-smi before init: {}", nvidia_smi_vram());
-    match eng.attach_gpu_dense(force) {
+    match eng.attach_gpu_dense_limited(force, layer_limit) {
         Ok(r) => {
             let gib = (1u64 << 30) as f64;
             eprintln!(
-                "gpu-dense: n_gpu_dense_layers={}/{} output_pinned={} tensors_uploaded={} bytes_pinned={:.3} GiB spilled_layers={} headroom={:.2} GiB cuda-free {:.0} -> {:.0} MiB{}{}",
+                "gpu-dense: n_gpu_dense_layers={}/{} output_pinned={} tensors_uploaded={} bytes_pinned={:.3} GiB spilled_layers={} headroom={:.2} GiB cuda-free {:.0} -> {:.0} MiB{}{}{}",
                 r.n_gpu_dense_layers,
                 r.n_layers_total,
                 r.output_pinned,
@@ -456,6 +459,10 @@ fn attach_gpu(eng: &mut Engine, force_layers: Option<usize>) {
                     " SHRUNK-after-upload (post-upload free was below the scratch reserve)"
                 } else {
                     ""
+                },
+                match r.layer_limit {
+                    Some(lim) => format!(" L{lim}-only (Stage-2 owns L{lim}.. + head)"),
+                    None => String::new(),
                 },
             );
             eprintln!("gpu-dense: nvidia-smi after init: {}", nvidia_smi_vram());
@@ -1039,7 +1046,7 @@ fn replay1(
         Ok(e) => e,
         Err(e) => return report_err(&e),
     };
-    attach_gpu(&mut eng, gpu_dense_layers);
+    attach_gpu(&mut eng, gpu_dense_layers, None);
     attach_slab(&mut eng, slab_gb);
     let mut backend = match build_backend(md, table) {
         Ok(b) => b,
@@ -1127,13 +1134,17 @@ fn replay2(
         Ok(e) => e,
         Err(e) => return report_err(&e),
     };
-    // Distributed mode owns the output head remotely: skip GPU-dense
-    // attach (it uploads output.weight into VRAM unconditionally);
+    // Distributed mode: GPU-dense attach scoped to L0..stage2_start_layer
+    // (Stage-2 owns L>=start_layer + output head, so those never upload);
     // the slab stays lazy (L33+ experts are never fetched locally).
     if beast_native::stage2_client::stage2_enabled(stage2_addr) {
-        eprintln!("stage2: GPU-dense attach skipped (Stage-2 owns L{stage2_start_layer}.. + head)");
+        if let Err(e) = beast_native::stage2_client::validate_start_layer(stage2_start_layer) {
+            eprintln!("beast-native-parity: {e}");
+            return 2;
+        }
+        attach_gpu(&mut eng, gpu_dense_layers, Some(stage2_start_layer));
     } else {
-        attach_gpu(&mut eng, gpu_dense_layers);
+        attach_gpu(&mut eng, gpu_dense_layers, None);
     }
     attach_slab(&mut eng, slab_gb);
     let tok = match eng.tokenizer() {

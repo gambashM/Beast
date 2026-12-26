@@ -109,6 +109,30 @@ pub fn dense_layer_tensor(name: &str) -> Option<(usize, String)> {
     }
 }
 
+/// `dense_layer_tensor` restricted to `il < layer_limit` (exclusive).
+/// `None` = no limit (full local forward). Split mode passes
+/// `Some(stage2_start_layer)` so Stage-2-owned layers never upload.
+/// Pure (unit-tested).
+pub fn dense_layer_tensor_scoped(
+    name: &str,
+    layer_limit: Option<usize>,
+) -> Option<(usize, String)> {
+    let (il, suffix) = dense_layer_tensor(name)?;
+    if let Some(lim) = layer_limit {
+        if il >= lim {
+            return None;
+        }
+    }
+    Some((il, suffix))
+}
+
+/// Whether the LM head (`output.weight`) may be resident under
+/// `layer_limit`. Split mode (`Some(..)`) never uploads it: Stage-2
+/// owns the head. Pure.
+pub fn output_head_in_scope(layer_limit: Option<usize>) -> bool {
+    layer_limit.is_none()
+}
+
 /// Pure VRAM budget plan (unit-tested hermetically): how many contiguous
 /// dense layers fit under `free - headroom - scratch_reserve`, output head
 /// first. `layer_bytes[il]` = total dense bytes of layer `il` (0 = no dense
@@ -192,6 +216,9 @@ pub fn shrink_release_plan(
 pub struct GpuReport {
     pub n_gpu_dense_layers: usize,
     pub n_layers_total: usize,
+    /// Exclusive layer scope (`Some(stage2_start_layer)` in split mode);
+    /// `None` = unscoped full-forward attach.
+    pub layer_limit: Option<usize>,
     pub bytes_pinned: u64,
     pub output_pinned: bool,
     pub spilled_layers: usize,
@@ -274,6 +301,22 @@ pub fn attach(
     headroom: u64,
     force_layers: Option<usize>,
 ) -> Result<GpuDense, io::Error> {
+    attach_limited(model, headroom, force_layers, None)
+}
+
+/// `attach` scoped to layers `0..layer_limit` (exclusive), for split
+/// mode (`Some(stage2_start_layer)`): the census, budget plan and upload
+/// loop see only layers below the limit, and the output head is never
+/// uploaded (Stage-2 owns L>=limit + head). `force_layers` is clamped
+/// to the limit, never beyond it. `None` = unscoped (see [`attach`]).
+/// The budget plan is unchanged otherwise: prefix layers pin under the
+/// conservative headroom, the rest spill to the CPU path.
+pub fn attach_limited(
+    model: &mut Model,
+    headroom: u64,
+    force_layers: Option<usize>,
+    layer_limit: Option<usize>,
+) -> Result<GpuDense, io::Error> {
     if !have_device() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -297,25 +340,30 @@ pub fn attach(
     // TensorInfo is CLONED out of the table so the upload loop can take
     // `&mut model` (pread) without borrowing the table.
     let n_layer = model.hparams.n_layer;
+    // Scoped census: layers >= layer_limit (and, when scoped, the output
+    // head) are Stage-2-owned and never enter the plan/upload loop.
+    let effective_n_layer = layer_limit.unwrap_or(n_layer).min(n_layer);
     let mut layer_bytes = vec![0u64; n_layer];
     let mut layer_tensors: Vec<Vec<TensorInfo>> = vec![Vec::new(); n_layer];
     let mut output_info: Option<TensorInfo> = None;
     let mut output_fmt = None;
     for t in &model.table.tensors {
         if t.name == OUTPUT_TENSOR {
-            if let Some(qt) = t
-                .ty_str
-                .parse::<i32>()
-                .ok()
-                .and_then(CudaFmt::from_quant_index)
-            {
-                output_info = Some(t.clone());
-                output_fmt = Some(qt);
+            if output_head_in_scope(layer_limit) {
+                if let Some(qt) = t
+                    .ty_str
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(CudaFmt::from_quant_index)
+                {
+                    output_info = Some(t.clone());
+                    output_fmt = Some(qt);
+                }
             }
             continue;
         }
-        if let Some((il, _)) = dense_layer_tensor(&t.name) {
-            if il < n_layer
+        if let Some((il, _)) = dense_layer_tensor_scoped(&t.name, layer_limit) {
+            if il < effective_n_layer
                 && t.ty_str
                     .parse::<i32>()
                     .ok()
@@ -330,8 +378,14 @@ pub fn attach(
     let output_bytes = output_info.as_ref().map(|t| t.nbytes).unwrap_or(0);
     let output_fits_fmt = output_fmt.is_some();
     let (n_gpu, _plan_pinned, _plan_spilled) = match force_layers {
-        Some(n) => (n.min(n_layer), 0, 0),
-        None => plan_gpu_layers(free, headroom, output_bytes, output_fits_fmt, &layer_bytes),
+        Some(n) => (n.min(effective_n_layer), 0, 0),
+        None => plan_gpu_layers(
+            free,
+            headroom,
+            output_bytes,
+            output_fits_fmt,
+            &layer_bytes[..effective_n_layer],
+        ),
     };
 
     // upload output head first, then layers 0..n_gpu (all-or-nothing per
@@ -440,10 +494,13 @@ pub fn attach(
     }
     // report reflects the POST-verify residency: a dense layer counts as
     // resident iff it still holds handles; everything else with dense bytes
-    // is spilled to the CPU path.
+    // (within the scope) is spilled to the CPU path. Layers >= layer_limit
+    // are Stage-2-owned, not spilled.
     let resident_layer = |il: usize| !per_layer[il].is_empty() && layer_bytes[il] > 0;
-    let n_resident = (0..n_layer).filter(|&il| resident_layer(il)).count();
-    let spilled = (0..n_layer)
+    let n_resident = (0..effective_n_layer)
+        .filter(|&il| resident_layer(il))
+        .count();
+    let spilled = (0..effective_n_layer)
         .filter(|&il| layer_bytes[il] > 0 && !resident_layer(il))
         .count();
     let output_pinned = output.is_some();
@@ -453,6 +510,7 @@ pub fn attach(
         report: GpuReport {
             n_gpu_dense_layers: n_resident,
             n_layers_total: n_layer,
+            layer_limit,
             bytes_pinned: pinned_actual,
             output_pinned,
             spilled_layers: spilled,
@@ -713,6 +771,74 @@ mod tests {
         assert_eq!(dense_layer_tensor("output.weight"), None);
         assert_eq!(dense_layer_tensor("blk.0.attn_norm.weight"), None);
         assert_eq!(dense_layer_tensor("token_embd.weight"), None);
+    }
+
+    #[test]
+    fn split_mode_scope_excludes_stage2_layers_and_head() {
+        // stage2_start_layer = 33: L0..32 in scope, L33+ and output.weight out.
+        let lim = Some(33usize);
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.0.attn_q_a.weight", lim),
+            Some((0, "attn_q_a.weight".to_string()))
+        );
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.32.ffn_down_shexp.weight", lim),
+            Some((32, "ffn_down_shexp.weight".to_string()))
+        );
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.32.hc_ffn_fn.weight", lim).map(|(i, _)| i),
+            Some(32)
+        );
+        for name in [
+            "blk.33.attn_q_a.weight",
+            "blk.33.ffn_gate_inp.weight",
+            "blk.36.indexer.proj.weight",
+            "blk.39.ffn_down_shexp.weight",
+            "blk.100.attn_kv.weight",
+        ] {
+            assert_eq!(
+                dense_layer_tensor_scoped(name, lim),
+                None,
+                "{name} must be Stage-2-owned"
+            );
+        }
+        assert!(
+            !output_head_in_scope(lim),
+            "head is Stage-2-owned in split mode"
+        );
+        assert!(
+            dense_layer_tensor("blk.33.attn_q_a.weight").is_some(),
+            "unscoped still sees L33"
+        );
+        assert!(
+            output_head_in_scope(None),
+            "head in scope for full forwards"
+        );
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.39.attn_q_a.weight", None).map(|(i, _)| i),
+            Some(39)
+        );
+        // non-dense names stay out under both scopes
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.1.attn_norm.weight", lim),
+            None
+        );
+        assert_eq!(
+            dense_layer_tensor_scoped("blk.1.attn_norm.weight", None),
+            None
+        );
+        // budget plan over the scoped prefix only: plan sees 33 layers,
+        // never the L33+ tail; output excluded when scoped.
+        let gib = 1u64 << 30;
+        let layer_bytes = vec![200u64 * 1024 * 1024; 40];
+        let (n, pinned, _) = plan_gpu_layers(16 * gib, MIN_HEADROOM, 0, false, &layer_bytes[..33]);
+        assert!(n <= 33, "scoped plan must not exceed 33 layers, got {n}");
+        assert!(pinned <= 16 * gib - MIN_HEADROOM - SCRATCH_RESERVE);
+        let (n_full, _, _) = plan_gpu_layers(16 * gib, MIN_HEADROOM, 0, false, &layer_bytes);
+        assert!(
+            n_full > n,
+            "unscoped plan should see the full 40-layer prefix"
+        );
     }
 
     #[test]
