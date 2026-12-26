@@ -544,12 +544,14 @@ pub fn shared_expert_ffn_dev(
     }
     let mut gate_out = vec![0.0f32; n_ff];
     let mut up_out = vec![0.0f32; n_ff];
-    gate.gemv(x, &mut gate_out)?;
-    up.gemv(x, &mut up_out)?;
+    crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+        gate.gemv(x, &mut gate_out)
+    })?;
+    crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || up.gemv(x, &mut up_out))?;
     let mut act = vec![0.0f32; n_ff];
     swiglu_clamp_rows(&gate_out, &up_out, clamp_limit_shexp, &mut act);
     let mut out = vec![0.0f32; n_embd];
-    down.gemv(&act, &mut out)?;
+    crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || down.gemv(&act, &mut out))?;
     Ok(out)
 }
 

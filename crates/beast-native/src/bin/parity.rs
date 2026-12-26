@@ -516,8 +516,14 @@ fn dump_slab_stats(eng: &Engine) {
     }
     if let Some(p) = eng.prefetch_stats() {
         eprintln!(
-            "prefetch-stats: submitted={} completed={} dropped={} taken={} staging_entries={} staging_bytes={}",
-            p.submitted, p.completed, p.dropped, p.taken, p.staging_entries, p.staging_bytes
+            "prefetch-stats: submitted={} completed={} dropped={} taken={} staging_evicted={} staging_entries={} staging_bytes={}",
+            p.submitted,
+            p.completed,
+            p.dropped,
+            p.taken,
+            p.staging_evicted,
+            p.staging_entries,
+            p.staging_bytes
         );
     }
     if let Some(g) = eng.pregate_stats() {
@@ -563,6 +569,27 @@ fn print_stage1_breakdown(
         d(ph0.moe_compute_ns, ph1.moe_compute_ns),
         d(ph0.pregate_ns, ph1.pregate_ns),
         routed,
+    );
+    // Sub-decomposition of gpu_dense_residual: cuda_stream (dense-stream
+    // run/fetch host time incl. GPU compute + sync), attn_glue (host
+    // norms/rope/attend/indexer/comp pooling), hc_norms (hc_pre/post,
+    // norms, hc mixes), shexp (host swiglu), engram. `other` is the
+    // uninstrumented remainder (read_f32 preads, aggregation, misc).
+    let cuda_stream = d(ph0.cuda_stream_ns, ph1.cuda_stream_ns);
+    let attn_glue = d(ph0.attn_glue_ns, ph1.attn_glue_ns);
+    let hc_norms = d(ph0.hc_norms_ns, ph1.hc_norms_ns);
+    let shexp = d(ph0.shexp_ns, ph1.shexp_ns);
+    let engram = d(ph0.engram_ns, ph1.engram_ns);
+    let gpu_resid = total - routed - cpu_dense;
+    eprintln!(
+        "gpu_dense_sub ms/tok: cuda_stream {:.1} | attn_glue {:.1} | hc_norms {:.1} | shexp {:.1} | engram {:.1} | other {:.1} (residual {:.1})",
+        cuda_stream,
+        attn_glue,
+        hc_norms,
+        shexp,
+        engram,
+        gpu_resid - (cuda_stream + attn_glue + hc_norms + shexp + engram),
+        gpu_resid,
     );
 }
 

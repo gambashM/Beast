@@ -389,6 +389,11 @@ pub struct WiredBackend {
     /// Reusable pread scratch (resized to the largest merged page range per
     /// gather — engram_inject.rs `max_plan_len`).
     scratch: Vec<u8>,
+    /// Immutable `engram_kv.weight` bytes per PLE layer, cached on first
+    /// use: 128.8 MiB per layer (2 PLE layers) re-read via pread every
+    /// token previously cost ~30 ms/layer of the engram bucket. Bytes are
+    /// model constants — caching cannot change results.
+    kv_cache: std::collections::HashMap<usize, Vec<u8>>,
 }
 
 impl WiredBackend {
@@ -412,6 +417,7 @@ impl WiredBackend {
             kv_stats_accum: crate::attention::KvStats::default(),
             engram,
             scratch: Vec::new(),
+            kv_cache: std::collections::HashMap::new(),
         })
     }
 
@@ -904,7 +910,12 @@ impl SublayerBackend for WiredBackend {
         //    cols; deepseek41.cpp:552) + engram_gate (F32 [5120, 4]).
         let kv_name = lname(il, "engram_kv.weight");
         let kv_qt = w.quant_of(&kv_name)?;
-        let kv_bytes = w.read_bytes(&kv_name)?;
+        // Cache the immutable 128.8 MiB kv tensor per PLE layer (first
+        // use reads it; every later token borrows the cached bytes).
+        if let std::collections::hash_map::Entry::Vacant(e) = self.kv_cache.entry(il) {
+            e.insert(w.read_bytes(&kv_name)?);
+        }
+        let kv_bytes: &[u8] = &self.kv_cache[&il];
         let n_kv = (hc + 1) * n_embd;
         if !rows_dim.is_multiple_of(kv_qt.block_elems())
             || kv_bytes.len() != n_kv * (rows_dim / kv_qt.block_elems() * kv_qt.block_bytes())
@@ -928,7 +939,7 @@ impl SublayerBackend for WiredBackend {
             eps: self.hp.norm_rms_eps,
         };
         let mut x = inp.to_vec();
-        engram_inject(&mut x, &rows, kv_qt, &kv_bytes, &egate, None, &cfg)
+        engram_inject(&mut x, &rows, kv_qt, kv_bytes, &egate, None, &cfg)
             .map_err(|e| shape_err(format!("wired engram(layer {il}): {e}")))?;
         Ok(x)
     }

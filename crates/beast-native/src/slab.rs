@@ -966,6 +966,8 @@ pub struct PrefetchStats {
     pub completed: u64,
     pub dropped: u64,
     pub taken: u64,
+    /// Staged entries FIFO-evicted before the main thread took them.
+    pub staging_evicted: u64,
     pub staging_entries: usize,
     pub staging_bytes: usize,
 }
@@ -1003,6 +1005,7 @@ impl Staging {
             };
             if let Some(v) = self.map.remove(&old) {
                 self.bytes = self.bytes.saturating_sub(v.len());
+                self.stats.staging_evicted += 1;
             }
         }
         if self.bytes + data.len() > PREFETCH_STAGING_CAP_BYTES
@@ -1042,11 +1045,12 @@ pub struct PrefetchWorker {
 
 impl PrefetchWorker {
     pub fn spawn(dir: PathBuf, qd: usize) -> io::Result<Self> {
-        // Queue cap: 4 batches (~72 keys). The old cap of 64 batches let
-        // ~21 GB of speculative reads pile up ahead of the consumer,
-        // starving cpu_moe_compute on DDR5; a full queue drops the
-        // submission (best-effort) instead of buffering it.
-        let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(4);
+        // Queue cap: 1 batch. The worker must never run more than one
+        // layer ahead of the consumer — with cap 4 it staged ~4 batches
+        // (~720 MB) and FIFO-evicted the current layer's entries
+        // (measured staging_evicted ~= completed) before consumption.
+        // A full queue drops the submission (best-effort).
+        let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(1);
         let staging = Arc::new(Mutex::new(Staging::new()));
         let staging_thread = staging.clone();
         let handle = std::thread::Builder::new()
@@ -1105,6 +1109,17 @@ impl Drop for PrefetchWorker {
     }
 }
 
+/// Allocate a 4 KiB-aligned buffer of `len` bytes (safe Rust: oversized
+/// Vec + aligned sub-slice). `read_batch_direct` requires aligned dst;
+/// plain `vec!` allocations are not, so the unaligned version always
+/// fell back to the slow staged per-job path and lagged the main
+/// thread by a full layer.
+fn aligned_vec(len: usize) -> (Vec<u8>, usize) {
+    let v = vec![0u8; len + ALIGNMENT];
+    let base = align_up(v.as_ptr() as usize, ALIGNMENT) - v.as_ptr() as usize;
+    (v, base)
+}
+
 fn prefetch_thread(
     dir: PathBuf,
     qd: usize,
@@ -1114,7 +1129,7 @@ fn prefetch_thread(
     let mut handles: BTreeMap<String, beast_ffi::DirectIoFile> = BTreeMap::new();
     while let Ok(batch) = rx.recv() {
         let mut reader = DirectIoReader::new(&dir, &mut handles, qd);
-        let mut jobs: Vec<(SlabKey, Vec<u8>)> = Vec::new();
+        let mut jobs: Vec<(SlabKey, Vec<u8>, usize)> = Vec::new();
         {
             let Ok(mut g) = staging.lock() else { return };
             // Dedup against staged AND in-flight (across batches, not
@@ -1128,7 +1143,8 @@ fn prefetch_thread(
                 g.stats.submitted += 1;
                 g.inflight.insert(k.clone());
                 let (_, _, aligned_len) = superset(k.offset, k.len);
-                jobs.push((k, vec![0u8; aligned_len as usize]));
+                let (buf, base) = aligned_vec(aligned_len as usize);
+                jobs.push((k, buf, base));
             }
         }
         if jobs.is_empty() {
@@ -1136,18 +1152,22 @@ fn prefetch_thread(
         }
         let mut refs: Vec<(&SlabKey, &mut [u8])> = jobs
             .iter_mut()
-            .map(|(k, b)| (&*k, b.as_mut_slice()))
+            .map(|(k, b, base)| {
+                let (_, _, aligned_len) = superset(k.offset, k.len);
+                (&*k, &mut b[*base..*base + aligned_len as usize])
+            })
             .collect();
         let read_ok = reader.read_superset_batch(&mut refs).is_ok();
         if let Ok(mut g) = staging.lock() {
-            for (k, buf) in jobs {
+            for (k, buf, base) in jobs {
                 g.inflight.remove(&k);
                 if !read_ok {
                     g.stats.dropped += 1;
                     continue;
                 }
                 let (_, head, _) = superset(k.offset, k.len);
-                let served = buf[head as usize..head as usize + k.len as usize].to_vec();
+                let served =
+                    buf[base + head as usize..base + head as usize + k.len as usize].to_vec();
                 if g.insert(k, served) {
                     g.stats.completed += 1;
                 } else {

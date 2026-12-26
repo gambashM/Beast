@@ -319,7 +319,11 @@ pub fn build_hc_mixes_dev(
         rms_norm_row(&col, norm_rms_eps, &mut normed); // :416
         match fn_dev {
             // Step-2 GPU path: resident F32 GEMV (bounded f32 reorder only)
-            Some(dev) => dev.gemv(&normed, &mut row)?, // :417
+            Some(dev) => {
+                crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+                    dev.gemv(&normed, &mut row)
+                })? // :417
+            }
             // N3-2 Step 2: CPU dense dispatch (F32 in real model -> dense_matmul falls back to matmul; kept for uniformity).
             None => crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
                 dense_matmul(hc_fn_wt, hc_fn, HC_MIX_DIM, hc_dim, &normed, &mut row)

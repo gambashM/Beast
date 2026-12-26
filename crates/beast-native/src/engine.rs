@@ -95,6 +95,11 @@ pub struct Engine {
     /// `Engine::attach_slab`). `None` = engram Direct I/O batch path
     /// (`read_experts_batch`, the `BEAST_NATIVE_NO_SLAB=1` control).
     pub slab: Option<SlabState>,
+    /// Immutable small f32 weights (norms/scales/biases, <= 20 KiB each)
+    /// cached on first `read_f32`: they were pread + dequantized on
+    /// every token per layer (~240 reads/tok). Model constants —
+    /// caching cannot change results.
+    f32_cache: std::collections::HashMap<String, Vec<f32>>,
 }
 
 /// Pre-gate (next-layer router prediction) counters, main-thread only.
@@ -137,6 +142,31 @@ pub trait WeightSource {
     fn quant_of(&self, name: &str) -> Result<QuantType, EngineError>;
     /// Raw (quantized) tensor bytes, GGUF layout (dim0 contiguous).
     fn read_bytes(&mut self, name: &str) -> Result<Vec<u8>, EngineError>;
+
+    /// Byte range `[start, start + len)` of a tensor (pread, no whole-
+    /// tensor read). Default: whole-tensor read + slice (mocks/tests
+    /// unaffected); `Engine` overrides with a positional read so
+    /// `embed` fetches one token column (5 KiB) instead of the whole
+    /// 703 MiB `token_embd.weight` on every token.
+    fn read_bytes_range(
+        &mut self,
+        name: &str,
+        start: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        let bytes = self.read_bytes(name)?;
+        let start = start as usize;
+        bytes
+            .get(start..start + len)
+            .map(|s| s.to_vec())
+            .ok_or_else(|| {
+                EngineError::Shape(format!(
+                    "{name}: range [{start}, {}] past tensor len {}",
+                    start + len,
+                    bytes.len()
+                ))
+            })
+    }
     /// Dequantized f32 values (length = product of the tensor shape).
     fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, EngineError>;
     /// N2-2 Step 2: the resident GPU dense stack, when attached (Engine
@@ -244,6 +274,7 @@ impl Engine {
             model_dir: model_dir.to_path_buf(),
             gpu: None,
             slab: None,
+            f32_cache: std::collections::HashMap::new(),
         })
     }
 
@@ -339,10 +370,17 @@ impl Engine {
             qd,
             slab.config().block_bytes >> 20
         );
-        let prefetch = if std::env::var_os("BEAST_NATIVE_NO_PREGATE").is_some()
+        // Async prefetch is OPT-IN: clean A/B (2026-12-26, CS2 closed)
+        // measured enabled 831.2 ms/tok vs disabled 672.3 ms/tok — the
+        // staging-cache copies + worker NVMe contention cost more than
+        // the slab_wait saving (129.7 vs 158.3). Set
+        // BEAST_NATIVE_PREGATE=1 to enable; BEAST_NATIVE_NO_PREGATE /
+        // BEAST_NATIVE_NO_ASYNC_PREFETCH force it off.
+        let prefetch = if std::env::var_os("BEAST_NATIVE_PREGATE").is_none()
+            || std::env::var_os("BEAST_NATIVE_NO_PREGATE").is_some()
             || std::env::var_os("BEAST_NATIVE_NO_ASYNC_PREFETCH").is_some()
         {
-            eprintln!("slab: async prefetch OFF (env switch)");
+            eprintln!("slab: async prefetch OFF (opt-in via BEAST_NATIVE_PREGATE=1)");
             None
         } else {
             match crate::slab::PrefetchWorker::spawn(self.model_dir.clone(), qd) {
@@ -486,8 +524,30 @@ impl WeightSource for Engine {
     fn read_bytes(&mut self, name: &str) -> Result<Vec<u8>, EngineError> {
         Ok(self.read_tensor(name)?)
     }
+    fn read_bytes_range(
+        &mut self,
+        name: &str,
+        start: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        let (shard, offset, _nbytes) = self.tensor_meta(name)?;
+        let mut buf = vec![0u8; len];
+        self.model.pread(&shard, offset + start, &mut buf)?;
+        Ok(buf)
+    }
     fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, EngineError> {
-        Ok(self.dequant_f32(name)?.1)
+        // Cache small immutable f32 weights (norms/scales/biases):
+        // they were pread + dequantized on every token per layer.
+        // Only cache tensors up to 64 KiB of f32 (the forward's
+        // per-token small weights); larger f32 tensors stay uncached.
+        if let Some(v) = self.f32_cache.get(name) {
+            return Ok(v.clone());
+        }
+        let v = self.dequant_f32(name)?.1;
+        if v.len() <= 16_384 {
+            self.f32_cache.insert(name.to_string(), v.clone());
+        }
+        Ok(v)
     }
     fn read_expert(
         &mut self,
@@ -770,7 +830,6 @@ fn embed(
     let hc = hp.hc_mult;
     let nt = tokens.len();
     let qt = w.quant_of("token_embd.weight")?;
-    let bytes = w.read_bytes("token_embd.weight")?;
     let be = qt.block_elems();
     let bb = qt.block_bytes();
     if !n_embd.is_multiple_of(be) {
@@ -780,10 +839,10 @@ fn embed(
         )));
     }
     let row_bytes = n_embd / be * bb;
-    if bytes.len() != hp.n_vocab * row_bytes {
+    let (_, _, nbytes) = w.tensor_meta("token_embd.weight")?;
+    if nbytes != hp.n_vocab as u64 * row_bytes as u64 {
         return Err(EngineError::Shape(format!(
-            "token_embd: {} bytes != n_vocab {} * row_bytes {row_bytes}",
-            bytes.len(),
+            "token_embd: {nbytes} bytes != n_vocab {} * row_bytes {row_bytes}",
             hp.n_vocab
         )));
     }
@@ -791,14 +850,20 @@ fn embed(
     let mut out = vec![0.0f32; hc_dim * nt];
     let mut col = vec![0.0f32; n_embd];
     for (t, &tok) in tokens.iter().enumerate() {
-        let start = tok as usize * row_bytes;
-        if start + row_bytes > bytes.len() {
+        if tok as usize >= hp.n_vocab {
             return Err(EngineError::Shape(format!(
                 "token {tok}: embedding column out of range (n_vocab {})",
                 hp.n_vocab
             )));
         }
-        dequantize_row(qt, &bytes[start..start + row_bytes], &mut col)?;
+        // One column (row_bytes) per token — the old whole-tensor
+        // read re-fetched 703 MiB on every token.
+        let col_bytes = w.read_bytes_range(
+            "token_embd.weight",
+            tok as u64 * row_bytes as u64,
+            row_bytes,
+        )?;
+        dequantize_row(qt, &col_bytes, &mut col)?;
         for h in 0..hc {
             // out[e + h*n_embd + t*hc_dim] for e in 0..n_embd
             let base = h * n_embd + t * hc_dim;
@@ -1002,6 +1067,31 @@ fn routed_expert_slots(
     // borrow; prediction failures are non-fatal (prefetch only).
     let mut pending_pregate: Option<(usize, Vec<usize>, Vec<crate::slab::SlabKey>)> = None;
     if nt == 1 {
+        // Consume staged entries for THIS layer BEFORE predicting /
+        // submitting the next layer's keys: submitting L+1's batch
+        // first staged ~180 MB and FIFO-evicted this layer's staged
+        // entries (256 MiB staging) before they were ever taken.
+        if let Some(state) = w.slab_state() {
+            if let Some(worker) = state.prefetch.as_ref() {
+                let keys = make_keys(&pairs);
+                let mut took = 0usize;
+                for key in &keys {
+                    if let Some(bytes) = worker.take(key) {
+                        took += 1;
+                        if state.slab.insert_prefetched(key, &bytes) {
+                            state.pregate_stats.staged_used += 1;
+                        }
+                    }
+                }
+                if std::env::var_os("BEAST_NATIVE_PREGATE_DEBUG").is_some() {
+                    eprintln!(
+                        "pregate-debug: layer {il} keys={} took={took} worker_stats={:?}",
+                        keys.len(),
+                        worker.stats()
+                    );
+                }
+            }
+        }
         let worker_present = w.slab_state().is_some_and(|s| s.prefetch.is_some());
         if let Some(state) = w.slab_state() {
             if state.pregate_target == Some(il) {
@@ -1075,13 +1165,16 @@ fn routed_expert_slots(
     let mut reader = crate::slab::DirectIoReader::new(dir.clone(), &mut *handles, slab.config().qd);
     for (ci, chunk) in pairs.chunks(EXPERT_BATCH_CHUNK).enumerate() {
         // Consume staged prefetch entries (insert_prefetched; misses
-        // fall through to the QD batch fetch below).
+        // fall through to the QD batch fetch below). nt == 1 already
+        // consumed above, before the next-layer submission.
         let keys = make_keys(chunk);
-        if let Some(worker) = prefetch.as_ref() {
-            for key in &keys {
-                if let Some(bytes) = worker.take(key) {
-                    if slab.insert_prefetched(key, &bytes) {
-                        pregate_stats.staged_used += 1;
+        if nt > 1 {
+            if let Some(worker) = prefetch.as_ref() {
+                for key in &keys {
+                    if let Some(bytes) = worker.take(key) {
+                        if slab.insert_prefetched(key, &bytes) {
+                            pregate_stats.staged_used += 1;
+                        }
                     }
                 }
             }
@@ -1425,14 +1518,16 @@ fn layer_body_fused(
 
     // 2c. attention pre-collapse (unchanged)
     let mut cur = vec![0.0f32; n_embd * nt];
-    match pre_prev {
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || match pre_prev {
         Some(p) => hc::hc_pre(inp, n_embd, nt, p, &mut cur),
         None => hc::hc_stream_copy(inp, n_embd, nt, 0, &mut cur),
-    }
+    });
 
     // 2d. attn_norm (unchanged)
     let aw = w.read_f32(&lw(il, "attn_norm.weight"))?;
-    norm_rows(&aw, hp.norm_rms_eps, &mut cur, n_embd, nt);
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        norm_rows(&aw, hp.norm_rms_eps, &mut cur, n_embd, nt)
+    });
 
     // 2e. attention via the fused backend seam (A+/A2/B sub-blocks; the HC
     //     row comes back with the attention output)
@@ -1450,13 +1545,15 @@ fn layer_body_fused(
             "layer {il}: fused attention did not return the HC-attn row"
         ))
     })?;
-    let attn_mix = hc::hc_mixes_from_row(
-        &hc_row,
-        &hc_scale,
-        &hc_base,
-        hp.hc_eps,
-        hp.hc_sinkhorn_iters,
-    )?;
+    let attn_mix = crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_mixes_from_row(
+            &hc_row,
+            &hc_scale,
+            &hc_base,
+            hp.hc_eps,
+            hp.hc_sinkhorn_iters,
+        )
+    })?;
     if tr.enabled() {
         tr.dump(
             &format!("l{il:02}_attn_mix_pre"),
@@ -1482,15 +1579,17 @@ fn layer_body_fused(
 
     // 2f. fold back into the residual (unchanged)
     let mut inp2 = vec![0.0f32; hc::HC_MULT * n_embd * nt];
-    hc::hc_post(
-        &attn_out,
-        inp,
-        &attn_mix.post,
-        &attn_mix.comb,
-        n_embd,
-        nt,
-        &mut inp2,
-    );
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_post(
+            &attn_out,
+            inp,
+            &attn_mix.post,
+            &attn_mix.comb,
+            n_embd,
+            nt,
+            &mut inp2,
+        )
+    });
     tr.dump(
         &format!("l{il:02}_inp2"),
         "post-attn hc_post residual; (e,h,t) at e + h*n_embd + t*n_embd*hc; len=hc*n_embd*nt",
@@ -1501,11 +1600,17 @@ fn layer_body_fused(
     //     (unchanged); the HC-ffn GEMV is folded into the C1 sub-block.
     let ffn_scale = w.read_f32(&lw(il, "hc_ffn_scale.weight"))?;
     let ffn_base = w.read_f32(&lw(il, "hc_ffn_base.weight"))?;
-    let col2 = hc::hc_normed_col(&inp2, n_embd, 0, hp.norm_rms_eps)?;
+    let col2 = crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_normed_col(&inp2, n_embd, 0, hp.norm_rms_eps)
+    })?;
     let mut cur2 = vec![0.0f32; n_embd * nt];
-    hc::hc_pre(&inp2, n_embd, nt, &attn_mix.pre, &mut cur2);
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_pre(&inp2, n_embd, nt, &attn_mix.pre, &mut cur2)
+    });
     let fw = w.read_f32(&lw(il, "ffn_norm.weight"))?;
-    norm_rows(&fw, hp.norm_rms_eps, &mut cur2, n_embd, nt);
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        norm_rows(&fw, hp.norm_rms_eps, &mut cur2, n_embd, nt)
+    });
     tr.dump(
         &format!("l{il:02}_ffn_cur"),
         "post-ffn_norm FFN input; (t,e) at t*n_embd+e; len=n_embd*nt",
@@ -1585,37 +1690,41 @@ fn layer_body_fused(
     let mut logits = vec![0.0f32; cfg_moe.n_experts];
     let mut gate_out = vec![0.0f32; n_ff];
     let mut up_out = vec![0.0f32; n_ff];
-    beast_ffi::cuda::with_dense_stream(|s| {
-        s.run(
-            &[
-                Item {
-                    w: &hc_ffn_dev,
-                    x: &col2,
-                },
-                Item {
-                    w: &router_dev,
-                    x: &cur2,
-                },
-                Item {
-                    w: &sh_gate,
-                    x: &cur2,
-                },
-                Item {
-                    w: &sh_up,
-                    x: &cur2,
-                },
-            ],
-            &mut [&mut row2, &mut logits, &mut gate_out, &mut up_out],
-        )
+    crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+        beast_ffi::cuda::with_dense_stream(|s| {
+            s.run(
+                &[
+                    Item {
+                        w: &hc_ffn_dev,
+                        x: &col2,
+                    },
+                    Item {
+                        w: &router_dev,
+                        x: &cur2,
+                    },
+                    Item {
+                        w: &sh_gate,
+                        x: &cur2,
+                    },
+                    Item {
+                        w: &sh_up,
+                        x: &cur2,
+                    },
+                ],
+                &mut [&mut row2, &mut logits, &mut gate_out, &mut up_out],
+            )
+        })
     })?;
 
-    let ffn_mix = hc::hc_mixes_from_row(
-        &row2,
-        &ffn_scale,
-        &ffn_base,
-        hp.hc_eps,
-        hp.hc_sinkhorn_iters,
-    )?;
+    let ffn_mix = crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_mixes_from_row(
+            &row2,
+            &ffn_scale,
+            &ffn_base,
+            hp.hc_eps,
+            hp.hc_sinkhorn_iters,
+        )
+    })?;
     if tr.enabled() {
         tr.dump(
             &format!("l{il:02}_ffn_mix_pre"),
@@ -1657,7 +1766,9 @@ fn layer_body_fused(
     // swiglu (host — the shared expert's act, identical op to
     // moe::shared_expert_ffn_dev)
     let mut act = vec![0.0f32; n_ff];
-    crate::ops::act::swiglu_clamp_rows(&gate_out, &up_out, cfg_moe.swiglu_clamp_shexp, &mut act);
+    crate::gpu::time_phase(crate::gpu::PHASE_SHEXP, || {
+        crate::ops::act::swiglu_clamp_rows(&gate_out, &up_out, cfg_moe.swiglu_clamp_shexp, &mut act)
+    });
 
     // C2: enqueue the shared-expert down projection WITHOUT a sync — the
     // GEMV runs on the stream while the CPU routed experts below run.
@@ -1676,7 +1787,9 @@ fn layer_body_fused(
 
     // fetch C2 (the down GEMV completed under the expert time)
     let mut shexp_out = vec![0.0f32; n_embd];
-    beast_ffi::cuda::with_dense_stream(|s| s.fetch(&mut [&mut shexp_out]))?;
+    crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+        beast_ffi::cuda::with_dense_stream(|s| s.fetch(&mut [&mut shexp_out]))
+    })?;
 
     // aggregate in SLOT order + shared expert + y = moe + shexp (the
     // identical tail of `layer_ffn`; nt == 1)
@@ -1697,15 +1810,17 @@ fn layer_body_fused(
 
     // 2k. fold back (unchanged); 2l. cvec = identity (see run_forward docs)
     let mut inp3 = vec![0.0f32; hc::HC_MULT * n_embd * nt];
-    hc::hc_post(
-        &ffn_out,
-        &inp2,
-        &ffn_mix.post,
-        &ffn_mix.comb,
-        n_embd,
-        nt,
-        &mut inp3,
-    );
+    crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+        hc::hc_post(
+            &ffn_out,
+            &inp2,
+            &ffn_mix.post,
+            &ffn_mix.comb,
+            n_embd,
+            nt,
+            &mut inp3,
+        )
+    });
     tr.dump(
         &format!("l{il:02}_inp_out"),
         "post-ffn hc_post residual; (e,h,t) at e + h*n_embd + t*n_embd*hc; len=hc*n_embd*nt",
@@ -2083,7 +2198,9 @@ fn run_forward_at_inner_ex(
             } else {
                 None
             };
-            inp = backend.engram_inject(w, il, &inp, tokens, pos)?;
+            inp = crate::gpu::time_phase(crate::gpu::PHASE_ENGRAM, || {
+                backend.engram_inject(w, il, &inp, tokens, pos)
+            })?;
             if let (Some(b), true) = (before, tr.enabled()) {
                 let delta: Vec<f32> = inp.iter().zip(b.iter()).map(|(a, &x)| a - x).collect();
                 tr.dump(
@@ -2145,14 +2262,16 @@ fn run_forward_at_inner_ex(
         // 2c. attention pre-collapse (:1164-1166): identity copy-0 at layer 0,
         //     else the previous layer's FFN pre-mix
         let mut cur = vec![0.0f32; n_embd * nt];
-        match pre_prev.as_ref() {
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || match pre_prev.as_ref() {
             Some(p) => hc::hc_pre(&inp, n_embd, nt, p, &mut cur),
             None => hc::hc_stream_copy(&inp, n_embd, nt, 0, &mut cur),
-        }
+        });
 
         // 2d. attn_norm (:1168)
         let aw = w.read_f32(&lw(il, "attn_norm.weight"))?;
-        norm_rows(&aw, hp.norm_rms_eps, &mut cur, n_embd, nt);
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+            norm_rows(&aw, hp.norm_rms_eps, &mut cur, n_embd, nt)
+        });
         tr.dump(
             &format!("l{il:02}_attn_cur"),
             "post-attn_norm attention input; (t,e) at t*n_embd+e; len=n_embd*nt",
@@ -2178,15 +2297,17 @@ fn run_forward_at_inner_ex(
 
         // 2f. fold back into the residual (:1173)
         let mut inp2 = vec![0.0f32; hc * n_embd * nt];
-        hc::hc_post(
-            &cur,
-            &inp,
-            &attn_mix.post,
-            &attn_mix.comb,
-            n_embd,
-            nt,
-            &mut inp2,
-        );
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+            hc::hc_post(
+                &cur,
+                &inp,
+                &attn_mix.post,
+                &attn_mix.comb,
+                n_embd,
+                nt,
+                &mut inp2,
+            )
+        });
         tr.dump(
             &format!("l{il:02}_inp2"),
             "post-attn hc_post residual; (e,h,t) at e + h*n_embd + t*n_embd*hc; len=hc*n_embd*nt",
@@ -2223,11 +2344,15 @@ fn run_forward_at_inner_ex(
 
         // 2h. FFN pre-collapse uses THIS layer's attn pre-mix (:1180)
         let mut cur = vec![0.0f32; n_embd * nt];
-        hc::hc_pre(&inp2, n_embd, nt, &attn_mix.pre, &mut cur);
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+            hc::hc_pre(&inp2, n_embd, nt, &attn_mix.pre, &mut cur)
+        });
 
         // 2i. ffn_norm (:1187)
         let fw = w.read_f32(&lw(il, "ffn_norm.weight"))?;
-        norm_rows(&fw, hp.norm_rms_eps, &mut cur, n_embd, nt);
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+            norm_rows(&fw, hp.norm_rms_eps, &mut cur, n_embd, nt)
+        });
         tr.dump(
             &format!("l{il:02}_ffn_cur"),
             "post-ffn_norm FFN input; (t,e) at t*n_embd+e; len=n_embd*nt",
@@ -2245,7 +2370,9 @@ fn run_forward_at_inner_ex(
 
         // 2k. fold back (:1223); 2l. cvec (:1224) = identity (see fn docs)
         let mut inp3 = vec![0.0f32; hc * n_embd * nt];
-        hc::hc_post(&ffn_out, &inp2, &ffn_post, &ffn_comb, n_embd, nt, &mut inp3);
+        crate::gpu::time_phase(crate::gpu::PHASE_HC_NORMS, || {
+            hc::hc_post(&ffn_out, &inp2, &ffn_post, &ffn_comb, n_embd, nt, &mut inp3)
+        });
         tr.dump(
             &format!("l{il:02}_inp_out"),
             "(e,h,t) at e + h*n_embd + t*n_embd*hc; len=hc*n_embd*nt",
@@ -2994,6 +3121,12 @@ mod tests {
                 .map(|(_, b, _)| b.clone())
                 .ok_or_else(|| EngineError::Shape(format!("mock: no tensor {name:?}")))
         }
+        fn tensor_meta(&self, name: &str) -> Result<(String, u64, u64), EngineError> {
+            self.tensors
+                .get(name)
+                .map(|(_, b, _)| ("mock.gguf".to_string(), 0, b.len() as u64))
+                .ok_or_else(|| EngineError::Shape(format!("mock: no tensor {name:?}")))
+        }
         fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, EngineError> {
             let (q, b, n) = self
                 .tensors
@@ -3451,6 +3584,7 @@ mod tests {
             model_dir: dir.clone(),
             gpu: None,
             slab: None,
+            f32_cache: std::collections::HashMap::new(),
         };
         (engine, dir, shard_path)
     }

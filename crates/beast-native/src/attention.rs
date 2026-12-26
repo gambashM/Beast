@@ -385,7 +385,7 @@ impl QuantMat {
     ) -> Result<(), AttentionError> {
         if let Some(dev) = &self.dev {
             let view = dev.slice(row0, nrows)?;
-            view.gemv(x, y)?;
+            crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || view.gemv(x, y))?;
             return Ok(());
         }
         let rb = self.row_bytes();
@@ -2176,20 +2176,23 @@ pub fn build_attention41(
                         &comp[j * comp_dim..j * comp_dim + neh]
                     }
                 };
-                #[allow(clippy::needless_borrows_for_generic_args)]
-                // `key` closure is reused across heads; by-value would move it on head 0
-                for h in 0..cfg.n_head {
-                    attend_head(
-                        &q[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                        n_keys,
-                        &key,
-                        cfg.kq_scale,
-                        &mask_row,
-                        w.sinks[h],
-                        &mut attn
-                            [t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                    );
-                }
+                use rayon::prelude::*;
+                attn[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]
+                    .par_chunks_mut(neh)
+                    .enumerate()
+                    .for_each(|(h, out)| {
+                        #[allow(clippy::needless_borrows_for_generic_args)]
+                        attend_head(
+                            &q[t * cfg.n_head * neh + h * neh
+                                ..t * cfg.n_head * neh + (h + 1) * neh],
+                            n_keys,
+                            &key,
+                            cfg.kq_scale,
+                            &mask_row,
+                            w.sinks[h],
+                            out,
+                        );
+                    });
             }
         }
         state.add_key_counts(kr_hits, kr_misses);
@@ -2576,125 +2579,134 @@ pub fn build_attention41_step(
     }
     let mut attn = vec![0.0f32; cfg.n_head * neh];
     let attn_t0 = std::time::Instant::now();
-    let (kr_hits, kr_misses);
-    {
-        let packed = state.kv_dtype() != KvDtype::Fp16;
-        let wk = if packed {
-            None
-        } else {
-            let wk = state.window_k(il).unwrap(); // includes the row pushed above
-            assert_eq!(
-                wk.len(),
-                (pos as usize + 1) * neh,
-                "streaming window K row count at attention"
-            );
-            Some(wk)
-        };
-        let use_comp = ratio != 0 && n_comp > 0;
-        let comp = if packed || !use_comp {
-            None
-        } else {
-            Some(state.comp_rows(rd).unwrap())
-        };
-        let top_ids: &[u32] = if use_comp {
-            state
-                .topk_row(topk_src as usize, pos as usize)
-                .ok_or_else(|| {
-                    AttentionError::State(format!(
+    crate::gpu::time_phase(
+        crate::gpu::PHASE_ATTN_GLUE,
+        || -> Result<(), AttentionError> {
+            let (kr_hits, kr_misses);
+            {
+                let packed = state.kv_dtype() != KvDtype::Fp16;
+                let wk = if packed {
+                    None
+                } else {
+                    let wk = state.window_k(il).unwrap(); // includes the row pushed above
+                    assert_eq!(
+                        wk.len(),
+                        (pos as usize + 1) * neh,
+                        "streaming window K row count at attention"
+                    );
+                    Some(wk)
+                };
+                let use_comp = ratio != 0 && n_comp > 0;
+                let comp = if packed || !use_comp {
+                    None
+                } else {
+                    Some(state.comp_rows(rd).unwrap())
+                };
+                let top_ids: &[u32] = if use_comp {
+                    state
+                        .topk_row(topk_src as usize, pos as usize)
+                        .ok_or_else(|| {
+                            AttentionError::State(format!(
                         "layer {il}: streaming top-k row {pos} missing at source {topk_src} \
                          (layer order violated)"
                     ))
-                })?
-        } else {
-            &[]
-        };
-
-        let n_win = pos as usize + 1;
-        let n_keys = n_win + if use_comp { n_comp } else { 0 };
-        let mut mask_row = vec![0.0f32; n_keys];
-        // window mask: same function as the dense path (causal + SWA); for a
-        // single query at pos the causal term (u > t) is vacuous.
-        let posv: Vec<i32> = (0..=pos).collect();
-        window_mask_row(&posv, pos as usize, cfg.n_swa, &mut mask_row[..n_win]);
-        if use_comp {
-            // sel_mask = -inf everywhere, 0 at top-k ids, + visibility
-            // (dense :1113-1133)
-            let n_vis = ((pos as usize) + 1) / r;
-            let mut sel_flag = vec![false; n_comp];
-            for &id in top_ids {
-                let j = id as usize;
-                if j < n_comp {
-                    sel_flag[j] = true;
-                }
-            }
-            for (j, m) in mask_row[n_win..].iter_mut().enumerate() {
-                *m = if sel_flag[j] && j < n_vis {
-                    0.0
+                        })?
                 } else {
-                    f32::NEG_INFINITY
+                    &[]
                 };
-            }
-        }
-        // N3-3 Step 2: key-read hit/miss accounting (once per query;
-        // accumulated after the attention block, wk/comp borrow state).
-        (kr_hits, kr_misses) =
-            state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
-        if packed {
-            let key = |u: usize| -> &[u8] {
-                if u < n_win {
-                    state.window_packed_row(il, u)
-                } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
-                    seg
-                } else {
-                    state.comp_packed_segment(rd, u - n_win, 0)
+
+                let n_win = pos as usize + 1;
+                let n_keys = n_win + if use_comp { n_comp } else { 0 };
+                let mut mask_row = vec![0.0f32; n_keys];
+                // window mask: same function as the dense path (causal + SWA); for a
+                // single query at pos the causal term (u > t) is vacuous.
+                let posv: Vec<i32> = (0..=pos).collect();
+                window_mask_row(&posv, pos as usize, cfg.n_swa, &mut mask_row[..n_win]);
+                if use_comp {
+                    // sel_mask = -inf everywhere, 0 at top-k ids, + visibility
+                    // (dense :1113-1133)
+                    let n_vis = ((pos as usize) + 1) / r;
+                    let mut sel_flag = vec![false; n_comp];
+                    for &id in top_ids {
+                        let j = id as usize;
+                        if j < n_comp {
+                            sel_flag[j] = true;
+                        }
+                    }
+                    for (j, m) in mask_row[n_win..].iter_mut().enumerate() {
+                        *m = if sel_flag[j] && j < n_vis {
+                            0.0
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                    }
                 }
-            };
-            let resident = |u: usize| state.resident_window_row(il, u);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            for h in 0..cfg.n_head {
-                attend_head_packed(
-                    &q[h * neh..(h + 1) * neh],
-                    n_keys,
-                    &key,
-                    &resident,
-                    neh,
-                    n_rot,
-                    state.kv_dtype(),
-                    cfg.kq_scale,
-                    &mask_row,
-                    w.sinks[h],
-                    &mut attn[h * neh..(h + 1) * neh],
-                );
-            }
-        } else {
-            let wk = wk.unwrap();
-            let comp = comp.unwrap_or(&[]);
-            let key = |u: usize| -> &[f32] {
-                if u < n_win {
-                    &wk[u * neh..(u + 1) * neh]
+                // N3-3 Step 2: key-read hit/miss accounting (once per query;
+                // accumulated after the attention block, wk/comp borrow state).
+                (kr_hits, kr_misses) =
+                    state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
+                if packed {
+                    let key = |u: usize| -> &[u8] {
+                        if u < n_win {
+                            state.window_packed_row(il, u)
+                        } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
+                            seg
+                        } else {
+                            state.comp_packed_segment(rd, u - n_win, 0)
+                        }
+                    };
+                    let resident = |u: usize| state.resident_window_row(il, u);
+                    // Heads are independent (disjoint `attn` chunks,
+                    // shared read-only q/key/mask) — parallelize over
+                    // the 64 heads on the persistent rayon pool.
+                    use rayon::prelude::*;
+                    attn.par_chunks_mut(neh).enumerate().for_each(|(h, out)| {
+                        #[allow(clippy::needless_borrows_for_generic_args)]
+                        attend_head_packed(
+                            &q[h * neh..(h + 1) * neh],
+                            n_keys,
+                            &key,
+                            &resident,
+                            neh,
+                            n_rot,
+                            state.kv_dtype(),
+                            cfg.kq_scale,
+                            &mask_row,
+                            w.sinks[h],
+                            out,
+                        );
+                    });
                 } else {
-                    let j = u - n_win;
-                    // comp LATENT half (dense :1135-1151)
-                    &comp[j * comp_dim..j * comp_dim + neh]
+                    let wk = wk.unwrap();
+                    let comp = comp.unwrap_or(&[]);
+                    let key = |u: usize| -> &[f32] {
+                        if u < n_win {
+                            &wk[u * neh..(u + 1) * neh]
+                        } else {
+                            let j = u - n_win;
+                            // comp LATENT half (dense :1135-1151)
+                            &comp[j * comp_dim..j * comp_dim + neh]
+                        }
+                    };
+                    use rayon::prelude::*;
+                    attn.par_chunks_mut(neh).enumerate().for_each(|(h, out)| {
+                        #[allow(clippy::needless_borrows_for_generic_args)]
+                        attend_head(
+                            &q[h * neh..(h + 1) * neh],
+                            n_keys,
+                            &key,
+                            cfg.kq_scale,
+                            &mask_row,
+                            w.sinks[h],
+                            out,
+                        );
+                    });
                 }
-            };
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            // `key` closure is reused across heads; by-value would move it on head 0
-            // (same as the dense path)
-            for h in 0..cfg.n_head {
-                attend_head(
-                    &q[h * neh..(h + 1) * neh],
-                    n_keys,
-                    &key,
-                    cfg.kq_scale,
-                    &mask_row,
-                    w.sinks[h],
-                    &mut attn[h * neh..(h + 1) * neh],
-                );
+                state.add_key_counts(kr_hits, kr_misses);
             }
-        }
-        state.add_key_counts(kr_hits, kr_misses);
-    }
+            Ok(())
+        },
+    )?;
     state.note_attn(attn_t0.elapsed().as_nanos() as u64, 1);
 
     // ---- inverse rope (:1168-1181) ----
@@ -2979,67 +2991,75 @@ pub fn build_attention41_step_fused(
         if ratio != 0 && is_topk_src {
             ys.push(&mut iw);
         }
-        with_dense_stream(|s| s.run(&items, &mut ys))?;
+        crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+            with_dense_stream(|s| s.run(&items, &mut ys))
+        })?;
     }
 
     // ---- qr = rmsnorm(wq_a·cur) (dense :853-864; host elementwise) ----
-    let mut qr = vec![0.0f32; qlr];
-    let mut nrm = vec![0.0f32; qlr];
-    rms_norm_row(&tmp, eps, &mut nrm);
-    mul_weight_row(&w.q_a_norm, &nrm, &mut qr);
-
-    // ---- window-K row, F16-stored (dense :883-901; host) ----
-    {
+    let qr = crate::gpu::time_phase(crate::gpu::PHASE_ATTN_GLUE, || {
+        let mut qr = vec![0.0f32; qlr];
+        let mut nrm = vec![0.0f32; qlr];
+        rms_norm_row(&tmp, eps, &mut nrm);
+        mul_weight_row(&w.q_a_norm, &nrm, &mut qr);
+        // ---- window-K row, F16-stored (dense :883-901; host) ----
         let mut nrm2 = vec![0.0f32; neh];
         rms_norm_row(&wk, eps, &mut nrm2);
         mul_weight_row(&w.kv_norm, &nrm2, &mut wk);
         rope_apply(&mut wk, q_off, n_rot, &cache);
         state.push_window_k_row(il, &wk);
-    }
+        qr
+    });
 
     // ---- comp rows at kv-source layers (dense :903-971; host + the rare
     // group-boundary idx_k single legacy gemv) ----
-    if ratio != 0 && is_kv_src {
-        let comp_norm = w.comp_norm.as_ref().unwrap();
-        let idx_k = w.idx_k.as_ref().unwrap();
-        let idx_k_norm = w.idx_k_norm.as_ref().unwrap();
+    crate::gpu::time_phase(
+        crate::gpu::PHASE_ATTN_GLUE,
+        || -> Result<(), AttentionError> {
+            if ratio != 0 && is_kv_src {
+                let comp_norm = w.comp_norm.as_ref().unwrap();
+                let idx_k = w.idx_k.as_ref().unwrap();
+                let idx_k_norm = w.idx_k_norm.as_ref().unwrap();
 
-        state.push_comp_scratch(kv_src as usize, &s_kv, &s_sc);
+                state.push_comp_scratch(kv_src as usize, &s_kv, &s_sc);
 
-        if (pos as usize + 1).is_multiple_of(ratio as usize) {
-            let g = (pos as usize + 1) / ratio as usize - 1;
-            assert_eq!(
-                g,
-                state.comp_n_rows(kv_src as usize),
-                "streaming comp group order violated at source {kv_src}"
-            );
-            let (sc_kv, sc_sc) = state
-                .comp_scratch_rows(kv_src as usize)
-                .expect("scratch captured by dense prefill / prior steps");
-            let tok0 = g * ratio as usize;
-            let mut pooled = vec![0.0f32; neh];
-            let mut latent = vec![0.0f32; neh];
-            let mut ik = vec![0.0f32; ieh];
-            let mut row = vec![0.0f32; comp_dim];
-            let mut nrm_c = vec![0.0f32; neh.max(ieh)];
-            pool_group(sc_kv, sc_sc, neh, tok0, ratio as usize, &mut pooled);
-            rms_norm_row(&pooled, eps, &mut latent);
-            mul_weight_row(comp_norm, &latent, &mut nrm_c[..neh]);
-            latent.copy_from_slice(&nrm_c[..neh]);
-            idx_k.matmul_rows(&latent, &mut ik, 0, ieh)?;
-            let n_ik = &mut nrm_c[..ieh];
-            rms_norm_row(&ik, eps, n_ik);
-            mul_weight_row(idx_k_norm, n_ik, &mut ik);
-            let write_pos = tok0 as i32;
-            let gcache = regime.cache(write_pos, n_rot);
-            rope_apply(&mut ik, ik_off, n_rot, &gcache);
-            rope_apply(&mut latent, q_off, n_rot, &gcache);
-            row[..neh].copy_from_slice(&latent);
-            row[neh..].copy_from_slice(&ik);
+                if (pos as usize + 1).is_multiple_of(ratio as usize) {
+                    let g = (pos as usize + 1) / ratio as usize - 1;
+                    assert_eq!(
+                        g,
+                        state.comp_n_rows(kv_src as usize),
+                        "streaming comp group order violated at source {kv_src}"
+                    );
+                    let (sc_kv, sc_sc) = state
+                        .comp_scratch_rows(kv_src as usize)
+                        .expect("scratch captured by dense prefill / prior steps");
+                    let tok0 = g * ratio as usize;
+                    let mut pooled = vec![0.0f32; neh];
+                    let mut latent = vec![0.0f32; neh];
+                    let mut ik = vec![0.0f32; ieh];
+                    let mut row = vec![0.0f32; comp_dim];
+                    let mut nrm_c = vec![0.0f32; neh.max(ieh)];
+                    pool_group(sc_kv, sc_sc, neh, tok0, ratio as usize, &mut pooled);
+                    rms_norm_row(&pooled, eps, &mut latent);
+                    mul_weight_row(comp_norm, &latent, &mut nrm_c[..neh]);
+                    latent.copy_from_slice(&nrm_c[..neh]);
+                    idx_k.matmul_rows(&latent, &mut ik, 0, ieh)?;
+                    let n_ik = &mut nrm_c[..ieh];
+                    rms_norm_row(&ik, eps, n_ik);
+                    mul_weight_row(idx_k_norm, n_ik, &mut ik);
+                    let write_pos = tok0 as i32;
+                    let gcache = regime.cache(write_pos, n_rot);
+                    rope_apply(&mut ik, ik_off, n_rot, &gcache);
+                    rope_apply(&mut latent, q_off, n_rot, &gcache);
+                    row[..neh].copy_from_slice(&latent);
+                    row[neh..].copy_from_slice(&ik);
 
-            state.set_comp_row(kv_src as usize, g, &row);
-        }
-    }
+                    state.set_comp_row(kv_src as usize, g, &row);
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     // ---- Sub-block A2: wq_b(qr) [+ idx_qb(qr) at indexer sources] ----
     let mut q = vec![0.0f32; cfg.n_head * neh];
@@ -3067,68 +3087,74 @@ pub fn build_attention41_step_fused(
         if score_idx {
             ys.push(&mut iq);
         }
-        with_dense_stream(|s| s.run(&items, &mut ys))?;
+        crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+            with_dense_stream(|s| s.run(&items, &mut ys))
+        })?;
     }
 
     // ---- rope q (host) ----
-    for h in 0..cfg.n_head {
-        rope_apply(&mut q[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
-    }
+    crate::gpu::time_phase(crate::gpu::PHASE_ATTN_GLUE, || {
+        for h in 0..cfg.n_head {
+            rope_apply(&mut q[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
+        }
+    });
 
     // ---- indexer + top-k at indexer-source layers (dense :973-1075; host).
     // n_comp is read AFTER the comp block (the legacy position — a group
     // boundary pushes a new row first). ----
     let n_comp = if ratio != 0 { state.comp_n_rows(rd) } else { 0 };
-    if ratio != 0 && is_topk_src && n_comp > 0 {
-        let rows = if state.kv_dtype() == KvDtype::Fp16 {
-            Some(state.comp_rows(rd).unwrap()) // n_comp > 0 checked above
-        } else {
-            None
-        };
+    crate::gpu::time_phase(crate::gpu::PHASE_ATTN_GLUE, || {
+        if ratio != 0 && is_topk_src && n_comp > 0 {
+            let rows = if state.kv_dtype() == KvDtype::Fp16 {
+                Some(state.comp_rows(rd).unwrap()) // n_comp > 0 checked above
+            } else {
+                None
+            };
 
-        for h in 0..nih {
-            rope_apply(&mut iq[h * ieh..(h + 1) * ieh], ik_off, n_rot, &cache);
-        }
-        for v in iw.iter_mut() {
-            *v *= cfg.iw_scale; // 1/sqrtf(ieh*nih) (:715)
-        }
-
-        let pick_blk = cfg.cand_src == il as i32;
-        let use_blk = cfg.cand_src >= 0
-            && (cfg.cand_src as usize) < il
-            && state.cand_row(pos as usize).is_some();
-
-        let k_sel = cfg.indexer_top_k.min(n_comp); // :790
-        let bs = cfg.cand_block_size;
-        let n_vis = ((pos as usize) + 1) / r; // (pos+1)/ratio (:521)
-        let mut score = vec![0.0f32; n_comp];
-        match rows {
-            Some(rows) => {
-                indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score)
+            for h in 0..nih {
+                rope_apply(&mut iq[h * ieh..(h + 1) * ieh], ik_off, n_rot, &cache);
             }
-            None => {
-                indexer_score_row_packed(&iq, &iw, state, rd, ieh, n_rot, n_comp, n_vis, &mut score)
+            for v in iw.iter_mut() {
+                *v *= cfg.iw_scale; // 1/sqrtf(ieh*nih) (:715)
             }
-        }
 
-        if pick_blk {
-            let sel = select_cand_blocks(
-                &score,
-                n_comp,
-                bs,
-                n_vis,
-                cfg.cand_pin_value,
-                cfg.cand_topk_blocks,
-            );
-            state.push_cand_row(&sel);
-        } else if use_blk {
-            let row_ids = state.cand_row(pos as usize).unwrap();
-            apply_cand_mask(&mut score, bs, row_ids);
-        }
+            let pick_blk = cfg.cand_src == il as i32;
+            let use_blk = cfg.cand_src >= 0
+                && (cfg.cand_src as usize) < il
+                && state.cand_row(pos as usize).is_some();
 
-        let ids = top_k_indices(&score, k_sel);
-        state.push_topk_row(il, &ids);
-    }
+            let k_sel = cfg.indexer_top_k.min(n_comp); // :790
+            let bs = cfg.cand_block_size;
+            let n_vis = ((pos as usize) + 1) / r; // (pos+1)/ratio (:521)
+            let mut score = vec![0.0f32; n_comp];
+            match rows {
+                Some(rows) => {
+                    indexer_score_row(&iq, &iw, rows, comp_dim, neh, n_comp, n_vis, &mut score)
+                }
+                None => indexer_score_row_packed(
+                    &iq, &iw, state, rd, ieh, n_rot, n_comp, n_vis, &mut score,
+                ),
+            }
+
+            if pick_blk {
+                let sel = select_cand_blocks(
+                    &score,
+                    n_comp,
+                    bs,
+                    n_vis,
+                    cfg.cand_pin_value,
+                    cfg.cand_topk_blocks,
+                );
+                state.push_cand_row(&sel);
+            } else if use_blk {
+                let row_ids = state.cand_row(pos as usize).unwrap();
+                apply_cand_mask(&mut score, bs, row_ids);
+            }
+
+            let ids = top_k_indices(&score, k_sel);
+            state.push_topk_row(il, &ids);
+        }
+    });
 
     // ---- attention: window ∪ comp rows, ONE query (dense :1077-1166; host) ----
     // N3-3 Step 2: prefetch this query's top-k cold comp rows ahead of
@@ -3142,138 +3168,151 @@ pub fn build_attention41_step_fused(
     }
     let mut attn = vec![0.0f32; cfg.n_head * neh];
     let attn_t0 = std::time::Instant::now();
-    let (kr_hits, kr_misses);
-    {
-        let packed = state.kv_dtype() != KvDtype::Fp16;
-        let wk_rows = if packed {
-            None
-        } else {
-            let wk_rows = state.window_k(il).unwrap(); // includes the row pushed above
-            assert_eq!(
-                wk_rows.len(),
-                (pos as usize + 1) * neh,
-                "streaming window K row count at attention"
-            );
-            Some(wk_rows)
-        };
-        let use_comp = ratio != 0 && n_comp > 0;
-        let comp = if packed || !use_comp {
-            None
-        } else {
-            Some(state.comp_rows(rd).unwrap())
-        };
-        let top_ids: &[u32] = if use_comp {
-            state
-                .topk_row(topk_src as usize, pos as usize)
-                .ok_or_else(|| {
-                    AttentionError::State(format!(
+    crate::gpu::time_phase(
+        crate::gpu::PHASE_ATTN_GLUE,
+        || -> Result<(), AttentionError> {
+            let (kr_hits, kr_misses);
+            {
+                let packed = state.kv_dtype() != KvDtype::Fp16;
+                let wk_rows = if packed {
+                    None
+                } else {
+                    let wk_rows = state.window_k(il).unwrap(); // includes the row pushed above
+                    assert_eq!(
+                        wk_rows.len(),
+                        (pos as usize + 1) * neh,
+                        "streaming window K row count at attention"
+                    );
+                    Some(wk_rows)
+                };
+                let use_comp = ratio != 0 && n_comp > 0;
+                let comp = if packed || !use_comp {
+                    None
+                } else {
+                    Some(state.comp_rows(rd).unwrap())
+                };
+                let top_ids: &[u32] = if use_comp {
+                    state
+                        .topk_row(topk_src as usize, pos as usize)
+                        .ok_or_else(|| {
+                            AttentionError::State(format!(
                         "layer {il}: streaming top-k row {pos} missing at source {topk_src} \
                          (layer order violated)"
                     ))
-                })?
-        } else {
-            &[]
-        };
-
-        let n_win = pos as usize + 1;
-        let n_keys = n_win + if use_comp { n_comp } else { 0 };
-        let mut mask_row = vec![0.0f32; n_keys];
-        let posv: Vec<i32> = (0..=pos).collect();
-        window_mask_row(&posv, pos as usize, cfg.n_swa, &mut mask_row[..n_win]);
-        if use_comp {
-            let n_vis = ((pos as usize) + 1) / r;
-            let mut sel_flag = vec![false; n_comp];
-            for &id in top_ids {
-                let j = id as usize;
-                if j < n_comp {
-                    sel_flag[j] = true;
-                }
-            }
-            for (j, m) in mask_row[n_win..].iter_mut().enumerate() {
-                *m = if sel_flag[j] && j < n_vis {
-                    0.0
+                        })?
                 } else {
-                    f32::NEG_INFINITY
+                    &[]
                 };
-            }
-        }
-        // N3-3 Step 2: key-read hit/miss accounting (once per query;
-        // accumulated after the attention block, wk/comp borrow state).
-        (kr_hits, kr_misses) =
-            state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
-        if packed {
-            let key = |u: usize| -> &[u8] {
-                if u < n_win {
-                    state.window_packed_row(il, u)
-                } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
-                    seg
-                } else {
-                    state.comp_packed_segment(rd, u - n_win, 0)
+
+                let n_win = pos as usize + 1;
+                let n_keys = n_win + if use_comp { n_comp } else { 0 };
+                let mut mask_row = vec![0.0f32; n_keys];
+                let posv: Vec<i32> = (0..=pos).collect();
+                window_mask_row(&posv, pos as usize, cfg.n_swa, &mut mask_row[..n_win]);
+                if use_comp {
+                    let n_vis = ((pos as usize) + 1) / r;
+                    let mut sel_flag = vec![false; n_comp];
+                    for &id in top_ids {
+                        let j = id as usize;
+                        if j < n_comp {
+                            sel_flag[j] = true;
+                        }
+                    }
+                    for (j, m) in mask_row[n_win..].iter_mut().enumerate() {
+                        *m = if sel_flag[j] && j < n_vis {
+                            0.0
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                    }
                 }
-            };
-            let resident = |u: usize| state.resident_window_row(il, u);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            for h in 0..cfg.n_head {
-                attend_head_packed(
-                    &q[h * neh..(h + 1) * neh],
-                    n_keys,
-                    &key,
-                    &resident,
-                    neh,
-                    n_rot,
-                    state.kv_dtype(),
-                    cfg.kq_scale,
-                    &mask_row,
-                    w.sinks[h],
-                    &mut attn[h * neh..(h + 1) * neh],
-                );
-            }
-        } else {
-            let wk_rows = wk_rows.unwrap();
-            let comp = comp.unwrap_or(&[]);
-            let key = |u: usize| -> &[f32] {
-                if u < n_win {
-                    &wk_rows[u * neh..(u + 1) * neh]
+                // N3-3 Step 2: key-read hit/miss accounting (once per query;
+                // accumulated after the attention block, wk/comp borrow state).
+                (kr_hits, kr_misses) =
+                    state.key_read_counts(il, rd, n_win, if use_comp { n_comp } else { 0 });
+                if packed {
+                    let key = |u: usize| -> &[u8] {
+                        if u < n_win {
+                            state.window_packed_row(il, u)
+                        } else if let Some(seg) = state.comp_staged_segment(rd, u - n_win, 0) {
+                            seg
+                        } else {
+                            state.comp_packed_segment(rd, u - n_win, 0)
+                        }
+                    };
+                    let resident = |u: usize| state.resident_window_row(il, u);
+                    // Heads are independent (disjoint `attn` chunks,
+                    // shared read-only q/key/mask) — parallelize over
+                    // the 64 heads on the persistent rayon pool.
+                    use rayon::prelude::*;
+                    attn.par_chunks_mut(neh).enumerate().for_each(|(h, out)| {
+                        #[allow(clippy::needless_borrows_for_generic_args)]
+                        attend_head_packed(
+                            &q[h * neh..(h + 1) * neh],
+                            n_keys,
+                            &key,
+                            &resident,
+                            neh,
+                            n_rot,
+                            state.kv_dtype(),
+                            cfg.kq_scale,
+                            &mask_row,
+                            w.sinks[h],
+                            out,
+                        );
+                    });
                 } else {
-                    let j = u - n_win;
-                    &comp[j * comp_dim..j * comp_dim + neh]
+                    let wk_rows = wk_rows.unwrap();
+                    let comp = comp.unwrap_or(&[]);
+                    let key = |u: usize| -> &[f32] {
+                        if u < n_win {
+                            &wk_rows[u * neh..(u + 1) * neh]
+                        } else {
+                            let j = u - n_win;
+                            &comp[j * comp_dim..j * comp_dim + neh]
+                        }
+                    };
+                    use rayon::prelude::*;
+                    attn.par_chunks_mut(neh).enumerate().for_each(|(h, out)| {
+                        #[allow(clippy::needless_borrows_for_generic_args)]
+                        attend_head(
+                            &q[h * neh..(h + 1) * neh],
+                            n_keys,
+                            &key,
+                            cfg.kq_scale,
+                            &mask_row,
+                            w.sinks[h],
+                            out,
+                        );
+                    });
                 }
-            };
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            for h in 0..cfg.n_head {
-                attend_head(
-                    &q[h * neh..(h + 1) * neh],
-                    n_keys,
-                    &key,
-                    cfg.kq_scale,
-                    &mask_row,
-                    w.sinks[h],
-                    &mut attn[h * neh..(h + 1) * neh],
-                );
+                state.add_key_counts(kr_hits, kr_misses);
             }
-        }
-        state.add_key_counts(kr_hits, kr_misses);
-    }
+            Ok(())
+        },
+    )?;
     state.note_attn(attn_t0.elapsed().as_nanos() as u64, 1);
 
     // ---- inverse rope (:1168-1181; host) ----
-    {
+    crate::gpu::time_phase(crate::gpu::PHASE_ATTN_GLUE, || {
         for h in 0..cfg.n_head {
             rope_apply_back(&mut attn[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
         }
-    }
+    });
 
     // ---- Sub-block B: wo_a groups + wo_b, the wo_a outputs staying in the
     // device region (no host round-trip) (:1183-1210) ----
     let group_dim = hpg * neh;
     let mut x_all = vec![0.0f32; cfg.n_head * neh];
-    for g in 0..cfg.o_groups {
-        for hh in 0..hpg {
-            let src = (g * hpg + hh) * neh;
-            let dst = g * group_dim + hh * neh;
-            x_all[dst..dst + neh].copy_from_slice(&attn[src..src + neh]);
+    crate::gpu::time_phase(crate::gpu::PHASE_ATTN_GLUE, || {
+        for g in 0..cfg.o_groups {
+            for hh in 0..hpg {
+                let src = (g * hpg + hh) * neh;
+                let dst = g * group_dim + hh * neh;
+                x_all[dst..dst + neh].copy_from_slice(&attn[src..src + neh]);
+            }
         }
-    }
+    });
     {
         let wo_a = require_dev(&w.wo_a, il, "attn_output_a")?;
         let wo_b = require_dev(&w.wo_b, il, "attn_output_b")?;
@@ -3293,13 +3332,15 @@ pub fn build_attention41_step_fused(
         // wo_a outputs (discarded — they live only to feed wo_b) + out.
         let mut ys: Vec<&mut [f32]> = oa2d.chunks_mut(olr).collect();
         ys.push(out);
-        with_dense_stream(|s| {
-            for it in &items {
-                s.enqueue(it)?;
-            }
-            // wo_b reads the wo_a outputs still in the region (device span)
-            s.enqueue_dev(wo_b, 0, olr_total)?;
-            s.fetch(&mut ys)
+        crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+            with_dense_stream(|s| {
+                for it in &items {
+                    s.enqueue(it)?;
+                }
+                // wo_b reads the wo_a outputs still in the region (device span)
+                s.enqueue_dev(wo_b, 0, olr_total)?;
+                s.fetch(&mut ys)
+            })
         })?;
     }
 

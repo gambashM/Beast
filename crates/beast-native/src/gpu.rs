@@ -61,8 +61,22 @@ pub const SCRATCH_RESERVE: u64 = 64 << 20;
 /// Effective headroom for a `cudaMemGetInfo` free-VRAM query (N3-C): the
 /// fraction-of-free WDDM co-tenant reserve, never below MIN_HEADROOM. Pure.
 pub fn effective_headroom(free: u64) -> u64 {
-    let frac = free.saturating_mul(WDDM_HEADROOM_NUM) / WDDM_HEADROOM_DEN;
+    effective_headroom_den(free, WDDM_HEADROOM_DEN)
+}
+
+fn effective_headroom_den(free: u64, den: u64) -> u64 {
+    let frac = free.saturating_mul(WDDM_HEADROOM_NUM) / den.max(1);
     frac.max(MIN_HEADROOM)
+}
+
+/// Split-mode headroom: `free/8` (floor 1 GiB). Stage-1 only needs
+/// L0..32 (5.51 GiB, no output head); the unscoped `free/4` reserve
+/// pinned only 30/33 layers, leaving 3 on the slow per-op-sync legacy
+/// path. The post-upload free-VRAM verify in `attach` still releases
+/// trailing layers if actual free drops below the scratch reserve, so
+/// co-tenant over-reporting self-corrects. Pure.
+pub fn effective_headroom_split(free: u64) -> u64 {
+    effective_headroom_den(free, 8)
 }
 
 /// The dense-stack tensor suffixes considered for residency, per layer
@@ -334,7 +348,12 @@ pub fn attach_limited(
         beast_ffi::cuda::set_bit_exact(false);
     }
     let (free, total) = free_vram()?;
-    let headroom = effective_headroom(free).max(headroom.max(MIN_HEADROOM));
+    let headroom = if layer_limit.is_some() {
+        effective_headroom_split(free)
+    } else {
+        effective_headroom(free)
+    }
+    .max(headroom.max(MIN_HEADROOM));
 
     // census the dense candidates per layer (table-only: names, types, sizes).
     // TensorInfo is CLONED out of the table so the upload loop can take
@@ -628,7 +647,14 @@ const PH_ROUTER: usize = 8;
 const PH_SLAB_WAIT: usize = 9;
 const PH_MOE_COMPUTE: usize = 10;
 const PH_PREGATE: usize = 11;
-static PHASES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+// Sub-buckets of gpu_dense_residual (always-on; see
+// parity::print_gpu_dense_subbreakdown).
+const PH_CUDA_STREAM: usize = 12;
+const PH_ATTN_GLUE: usize = 13;
+const PH_HC_NORMS: usize = 14;
+const PH_SHEXP: usize = 15;
+const PH_ENGRAM: usize = 16;
+static PHASES: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 fn phases_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -690,6 +716,11 @@ pub const PHASE_ROUTER: usize = PH_ROUTER;
 pub const PHASE_SLAB_WAIT: usize = PH_SLAB_WAIT;
 pub const PHASE_MOE_COMPUTE: usize = PH_MOE_COMPUTE;
 pub const PHASE_PREGATE: usize = PH_PREGATE;
+pub const PHASE_CUDA_STREAM: usize = PH_CUDA_STREAM;
+pub const PHASE_ATTN_GLUE: usize = PH_ATTN_GLUE;
+pub const PHASE_HC_NORMS: usize = PH_HC_NORMS;
+pub const PHASE_SHEXP: usize = PH_SHEXP;
+pub const PHASE_ENGRAM: usize = PH_ENGRAM;
 
 /// N3-1 Step 3: point-in-time copy of the phase counters (ns + forward count).
 /// The parity bin snapshots around the decode-step loop to get the STEP-ONLY
@@ -708,6 +739,11 @@ pub struct PhaseSnapshot {
     pub slab_wait_ns: u64,
     pub moe_compute_ns: u64,
     pub pregate_ns: u64,
+    pub cuda_stream_ns: u64,
+    pub attn_glue_ns: u64,
+    pub hc_norms_ns: u64,
+    pub shexp_ns: u64,
+    pub engram_ns: u64,
 }
 
 /// Snapshot the phase counters (no reset; no-op gating does NOT apply — this
@@ -726,6 +762,11 @@ pub fn phase_snapshot() -> PhaseSnapshot {
         slab_wait_ns: PHASES[PH_SLAB_WAIT].load(Ordering::Relaxed),
         moe_compute_ns: PHASES[PH_MOE_COMPUTE].load(Ordering::Relaxed),
         pregate_ns: PHASES[PH_PREGATE].load(Ordering::Relaxed),
+        cuda_stream_ns: PHASES[PH_CUDA_STREAM].load(Ordering::Relaxed),
+        attn_glue_ns: PHASES[PH_ATTN_GLUE].load(Ordering::Relaxed),
+        hc_norms_ns: PHASES[PH_HC_NORMS].load(Ordering::Relaxed),
+        shexp_ns: PHASES[PH_SHEXP].load(Ordering::Relaxed),
+        engram_ns: PHASES[PH_ENGRAM].load(Ordering::Relaxed),
     }
 }
 
@@ -941,6 +982,24 @@ mod tests {
             assert!(effective_headroom(free) >= MIN_HEADROOM);
             assert!(effective_headroom(free) <= free || free < MIN_HEADROOM);
         }
+    }
+
+    #[test]
+    fn split_headroom_fits_l0_32_at_observed_free() {
+        // Observed split attach: cuda-free 7154 MiB. L0..32 dense =
+        // 5,918,887,936 B (5.51 GiB). free/4 headroom (1788 MiB) budgets
+        // 5.18 GiB -> 30/33 layers; split free/8 (1 GiB floor) budgets
+        // 6.04 GiB -> all 33, leaving ~500 MiB free post-upload.
+        let free = 7154u64 * 1048576;
+        let gib = 1u64 << 30;
+        assert_eq!(effective_headroom_split(free), gib, "free/8 < floor");
+        let budget = free - effective_headroom_split(free) - SCRATCH_RESERVE;
+        assert!(
+            budget >= 5918887936,
+            "split budget {budget} must fit L0..32 dense bytes"
+        );
+        assert!(free - effective_headroom(free) - SCRATCH_RESERVE < 5918887936);
+        assert_eq!(effective_headroom_split(0), MIN_HEADROOM);
     }
 
     #[test]
