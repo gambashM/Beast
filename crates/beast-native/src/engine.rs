@@ -97,13 +97,33 @@ pub struct Engine {
     pub slab: Option<SlabState>,
 }
 
+/// Pre-gate (next-layer router prediction) counters, main-thread only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PregateStats {
+    /// Predicted expert ids issued for a next layer (nt==1 layers).
+    pub predicted: u64,
+    /// Predicted ids that the next layer actually selected.
+    pub hit: u64,
+    /// Keys submitted to the async prefetch worker from predictions.
+    pub submitted: u64,
+    /// Keys consumed from the worker staging cache into the slab.
+    pub staged_used: u64,
+}
+
 /// N3-2 Step 3 slab state owned by `Engine`: the single-owner `Slab`, the
 /// per-shard Direct I/O handles its `DirectIoReader` borrows, and the model
 /// dir. Single-owner `&mut self` throughout (see `slab.rs` threading note).
+/// The async prefetch worker owns its own handles/thread and never
+/// touches the `Slab` directly; it only fills a staging cache.
 pub struct SlabState {
     pub slab: crate::slab::Slab,
     pub handles: std::collections::BTreeMap<String, beast_ffi::DirectIoFile>,
     pub dir: PathBuf,
+    pub prefetch: Option<crate::slab::PrefetchWorker>,
+    /// Layer the pending prediction targets + predicted expert ids.
+    pub pregate_target: Option<usize>,
+    pub pregate_predicted: Vec<usize>,
+    pub pregate_stats: PregateStats,
 }
 
 /// Lazy weight access for the forward, so the orchestration is testable with
@@ -184,6 +204,36 @@ pub trait WeightSource {
     }
 }
 
+/// Env-free slab-capacity resolution (pure; unit-tested). Precedence:
+/// CLI `--slab-gib` > CLI `--slab-gb` > `BEAST_SLAB_GIB` >
+/// `BEAST_NATIVE_SLAB_GB` > 32. Unparseable env strings are ignored.
+fn resolve_slab_gb_with(
+    slab_gib: Option<usize>,
+    slab_gb: Option<usize>,
+    env_gib: Option<String>,
+    env_gb: Option<String>,
+) -> usize {
+    if let Some(v) = slab_gib {
+        return v;
+    }
+    if let Some(v) = slab_gb {
+        return v;
+    }
+    if let Some(v) = env_gib
+        .as_deref()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        return v;
+    }
+    if let Some(v) = env_gb
+        .as_deref()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        return v;
+    }
+    32
+}
+
 impl Engine {
     /// Load the model handle (tensor table + shard-1 hparams). `validate`
     /// cross-checks the table against the live shard headers.
@@ -236,47 +286,81 @@ impl Engine {
         Ok(report)
     }
 
-    /// N3-2 Step 3: attach the routed-expert slab. `capacity_gb`: CLI
-    /// `--slab-gb` (takes precedence), else `BEAST_NATIVE_SLAB_GB`, else the
-    /// 32 GiB default. `BEAST_NATIVE_NO_SLAB=1` or capacity 0 disables it
-    /// (experts fetch through `read_experts_batch` — the "before" control).
+    /// Resolve slab capacity in GiB, highest precedence first:
+    /// `--slab-gib`, `--slab-gb`, `BEAST_SLAB_GIB`, `BEAST_NATIVE_SLAB_GB`,
+    /// else the 32 GiB default. Unparseable env values are ignored.
+    /// Pure apart from env reads (unit-tested via the CLI/env-free
+    /// `resolve_slab_gb_with` below).
+    pub fn resolve_slab_gb(slab_gib: Option<usize>, slab_gb: Option<usize>) -> usize {
+        resolve_slab_gb_with(
+            slab_gib,
+            slab_gb,
+            std::env::var("BEAST_SLAB_GIB").ok(),
+            std::env::var("BEAST_NATIVE_SLAB_GB").ok(),
+        )
+    }
+
+    /// N3-2 Step 3: attach the routed-expert slab. Capacity via
+    /// [`Self::resolve_slab_gb`] (default 32 GiB). `BEAST_NATIVE_NO_SLAB=1`
+    /// or capacity 0 disables it (experts fetch through
+    /// `read_experts_batch` — the "before" control). Spawns the async
+    /// prefetch worker unless `BEAST_NATIVE_NO_PREGATE` /
+    /// `BEAST_NATIVE_NO_ASYNC_PREFETCH` is set (worker spawn failure
+    /// degrades honestly to the synchronous path, never a failed run).
     /// Returns true when a slab was attached.
-    pub fn attach_slab(&mut self, capacity_gb: Option<usize>) -> std::io::Result<bool> {
+    pub fn attach_slab(
+        &mut self,
+        slab_gib: Option<usize>,
+        slab_gb: Option<usize>,
+    ) -> std::io::Result<bool> {
         if std::env::var_os("BEAST_NATIVE_NO_SLAB").is_some() {
             self.slab = None;
             eprintln!("slab: OFF (BEAST_NATIVE_NO_SLAB) — Direct I/O batch expert path");
             return Ok(false);
         }
-        let gb = capacity_gb
-            .or_else(|| {
-                std::env::var("BEAST_NATIVE_SLAB_GB")
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-            })
-            .unwrap_or(32);
+        let gb = Self::resolve_slab_gb(slab_gib, slab_gb);
         if gb == 0 {
             self.slab = None;
-            eprintln!("slab: OFF (--slab-gb 0)");
+            eprintln!("slab: OFF (--slab-gib 0 / --slab-gb 0)");
             return Ok(false);
         }
         let capacity_bytes = gb
             .checked_mul(1 << 30)
-            .ok_or_else(|| std::io::Error::other("slab: --slab-gb overflow"))?;
+            .ok_or_else(|| std::io::Error::other("slab: --slab-gib overflow"))?;
         let cfg = crate::slab::SlabConfig {
             capacity_bytes,
             ..crate::slab::SlabConfig::default()
         };
         let slab =
             crate::slab::Slab::new(cfg).map_err(|e| std::io::Error::other(format!("slab: {e}")))?;
+        let qd = slab.config().qd;
         eprintln!(
             "slab: {gb} GiB capacity, QD {}, block {} MiB",
-            slab.config().qd,
+            qd,
             slab.config().block_bytes >> 20
         );
+        let prefetch = if std::env::var_os("BEAST_NATIVE_NO_PREGATE").is_some()
+            || std::env::var_os("BEAST_NATIVE_NO_ASYNC_PREFETCH").is_some()
+        {
+            eprintln!("slab: async prefetch OFF (env switch)");
+            None
+        } else {
+            match crate::slab::PrefetchWorker::spawn(self.model_dir.clone(), qd) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    eprintln!("slab: async prefetch unavailable ({e}) — synchronous path");
+                    None
+                }
+            }
+        };
         self.slab = Some(SlabState {
             slab,
             handles: std::collections::BTreeMap::new(),
             dir: self.model_dir.clone(),
+            prefetch,
+            pregate_target: None,
+            pregate_predicted: Vec::new(),
+            pregate_stats: PregateStats::default(),
         });
         Ok(true)
     }
@@ -284,6 +368,16 @@ impl Engine {
     /// Slab telemetry snapshot, when attached (parity bin end-of-run dump).
     pub fn slab_stats(&self) -> Option<crate::slab::SlabStats> {
         self.slab.as_ref().map(|s| s.slab.stats())
+    }
+
+    /// Async prefetch worker stats, when a slab + worker are attached.
+    pub fn prefetch_stats(&self) -> Option<crate::slab::PrefetchStats> {
+        self.slab.as_ref()?.prefetch.as_ref().map(|w| w.stats())
+    }
+
+    /// Pre-gate prediction counters, when a slab is attached.
+    pub fn pregate_stats(&self) -> Option<PregateStats> {
+        self.slab.as_ref().map(|s| s.pregate_stats)
     }
 
     /// Look up a tensor by its GGUF name (e.g. "blk.0.attn_q_a.weight").
@@ -734,21 +828,90 @@ fn moe_cfg(hp: &Deepseek41Hparams, il: usize) -> Result<MoeConfig, EngineError> 
     })
 }
 
+/// Slab keys for `experts` across the gate/up/down tensor metas
+/// `(shard, tensor.offset, nbytes / n_experts)`. Pure (unit-tested).
+fn keys_for_experts(metas: &[(String, u64, u64)], experts: &[usize]) -> Vec<crate::slab::SlabKey> {
+    let mut keys = Vec::with_capacity(experts.len() * metas.len());
+    for &e in experts {
+        for (shard, offset, len) in metas {
+            keys.push(crate::slab::SlabKey::new(
+                shard.clone(),
+                *offset + e as u64 * *len,
+                *len,
+            ));
+        }
+    }
+    keys
+}
+
+/// Prefetch key filter: drop keys already resident (a hit needs no
+/// load). Pure (unit-tested); the caller passes `Slab::contains`.
+fn filter_prefetch_keys(
+    keys: &[crate::slab::SlabKey],
+    contains: impl Fn(&crate::slab::SlabKey) -> bool,
+) -> Vec<crate::slab::SlabKey> {
+    keys.iter().filter(|k| !contains(k)).cloned().collect()
+}
+
+/// Next-layer router pre-gate (nt == 1, decode only): run layer
+/// `next_il`'s router GEMV on THIS layer's post-ffn_norm input and
+/// return its predicted top-k expert ids. This is a HEURISTIC proxy
+/// for the next layer's true FFN input (which depends on this layer's
+/// FFN output + next layer's HC/norm) — predictions only ever enqueue
+/// prefetch loads; actual routing always re-runs on the real input.
+/// Any failure returns `None` (prefetch is best-effort, never fatal).
+fn pregate_predict_next(
+    w: &mut dyn WeightSource,
+    next_il: usize,
+    hp: &Deepseek41Hparams,
+    x: &[f32],
+) -> Option<Vec<usize>> {
+    let cfg_next = moe_cfg(hp, next_il).ok()?;
+    let router_dev = if crate::gpu::router_disabled() {
+        None
+    } else {
+        w.gpu_dense()
+            .and_then(|g| g.get(&lw(next_il, "ffn_gate_inp.weight")))
+            .cloned()
+    };
+    let sel = if let Some(dev) = &router_dev {
+        if dev.n_rows() != cfg_next.n_experts {
+            return None;
+        }
+        let mut logits = vec![0.0f32; cfg_next.n_experts];
+        dev.gemv(x, &mut logits).ok()?;
+        let bias = w.read_f32(&lw(next_il, "exp_probs_b.bias")).ok()?;
+        moe::route_from_logits(logits, &bias, &cfg_next).ok()?
+    } else {
+        let router_w = w.read_bytes(&lw(next_il, "ffn_gate_inp.weight")).ok()?;
+        let bias = w.read_f32(&lw(next_il, "exp_probs_b.bias")).ok()?;
+        moe::route_token_router(x, &router_w, &bias, &cfg_next).ok()?
+    };
+    Some(sel.experts.iter().map(|&e| e as usize).collect())
+}
+
 /// N3-2 E2E: routed-expert compute for one layer — expert-major (route
 /// already done by caller), returns per-(token, slot) outputs. Slab path
 /// (when `WeightSource::slab_state` is Some): keys
 /// `(shard, tensor.offset + expert * (nbytes / n_experts), nbytes / n_experts)`
-/// for gate/up/down, one-chunk-ahead prefetch (`queue_prefetch` +
-/// `drain_prefetch` before the next chunk's `fetch_batch_with`), kernels run
-/// INSIDE the `fetch_batch_with` callback while the slab borrow lives.
-/// Fallback (no slab / `BEAST_NATIVE_NO_SLAB`): the legacy
-/// `read_experts_batch` loop — identical bytes, identical `slot_output` (now
-/// kernel-dispatched via `moe::expert_ffn`'s `moe_gemv`, bit-exact).
-/// Aggregation stays with the caller (slot order is load-bearing).
+/// for gate/up/down, kernels run INSIDE the `fetch_batch_with` callback
+/// while the slab borrow lives. Misses are issued as ONE QD batch
+/// (`fetch_batch_with` / `read_superset_batch` QD chunks) before any
+/// expert compute waits on them. Next-layer pre-gate (nt == 1): predict
+/// layer `il + 1`'s experts from this layer's FFN input and submit
+/// non-resident keys to the async prefetch worker; staged entries are
+/// consumed (no-evict `insert_prefetched`) before the next layer's
+/// fetch. Without a worker, the legacy one-chunk-ahead
+/// `queue_prefetch` + `drain_prefetch` applies. Fallback (no slab /
+/// `BEAST_NATIVE_NO_SLAB`): the legacy `read_experts_batch` loop —
+/// identical bytes, identical `slot_output` (now kernel-dispatched via
+/// `moe::expert_ffn`'s `moe_gemv`, bit-exact). Aggregation stays with
+/// the caller (slot order is load-bearing).
 #[allow(clippy::too_many_arguments)]
 fn routed_expert_slots(
     w: &mut dyn WeightSource,
     il: usize,
+    hp: &Deepseek41Hparams,
     cfg: &MoeConfig,
     input: &[f32],
     sels: &[crate::ops::moe::MoeSelection],
@@ -777,9 +940,15 @@ fn routed_expert_slots(
             let mut g: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
             let mut u: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
             let mut d: Vec<Vec<u8>> = vec![Vec::new(); chunk.len()];
+            let t_io = std::time::Instant::now();
             w.read_experts_batch(&gate_name, &experts, cfg.n_experts, &mut g)?;
             w.read_experts_batch(&up_name, &experts, cfg.n_experts, &mut u)?;
             w.read_experts_batch(&down_name, &experts, cfg.n_experts, &mut d)?;
+            crate::gpu::phase_add(
+                crate::gpu::PHASE_SLAB_WAIT,
+                t_io.elapsed().as_nanos() as u64,
+            );
+            let t_compute = std::time::Instant::now();
             for (ci, &(_expert, list)) in chunk.iter().enumerate() {
                 for &(t, slot) in list {
                     slots[t][slot] = moe::slot_output(
@@ -795,53 +964,150 @@ fn routed_expert_slots(
                     )?;
                 }
             }
+            crate::gpu::phase_add(
+                crate::gpu::PHASE_MOE_COMPUTE,
+                t_compute.elapsed().as_nanos() as u64,
+            );
         }
         return Ok(slots);
     }
 
     // Slab path: tensor meta first (state borrow must not be held across it).
-    let meta = |name: &str| -> Result<(String, u64, u64), EngineError> {
+    fn meta(
+        w: &mut dyn WeightSource,
+        name: &str,
+        n_experts: usize,
+    ) -> Result<(String, u64, u64), EngineError> {
         let (shard, offset, nbytes) = w.tensor_meta(name)?;
-        if nbytes % cfg.n_experts as u64 != 0 {
+        if nbytes % n_experts as u64 != 0 {
             return Err(EngineError::Shape(format!(
-                "{name}: nbytes {nbytes} not divisible by n_experts {}",
-                cfg.n_experts
+                "{name}: nbytes {nbytes} not divisible by n_experts {n_experts}"
             )));
         }
-        Ok((shard, offset, nbytes / cfg.n_experts as u64))
-    };
-    let (g_meta, u_meta, d_meta) = (meta(&gate_name)?, meta(&up_name)?, meta(&down_name)?);
+        Ok((shard, offset, nbytes / n_experts as u64))
+    }
+    let metas = [
+        meta(w, &gate_name, cfg.n_experts)?,
+        meta(w, &up_name, cfg.n_experts)?,
+        meta(w, &down_name, cfg.n_experts)?,
+    ];
     let make_keys = |chunk: &[(usize, &Vec<(usize, usize)>)]| -> Vec<crate::slab::SlabKey> {
-        let mut keys = Vec::with_capacity(chunk.len() * 3);
-        for &(e, _) in chunk {
-            for (shard, offset, len) in [&g_meta, &u_meta, &d_meta] {
-                keys.push(crate::slab::SlabKey::new(
-                    shard.clone(),
-                    *offset + e as u64 * *len,
-                    *len,
-                ));
+        let experts: Vec<usize> = chunk.iter().map(|&(e, _)| e).collect();
+        keys_for_experts(&metas, &experts)
+    };
+
+    // Score the previous layer's pre-gate prediction against this
+    // layer's ACTUAL selection, then (nt == 1) predict `il + 1` from
+    // this layer's FFN input. Both need `w` before the slab-state
+    // borrow; prediction failures are non-fatal (prefetch only).
+    let mut pending_pregate: Option<(usize, Vec<usize>, Vec<crate::slab::SlabKey>)> = None;
+    if nt == 1 {
+        let worker_present = w.slab_state().is_some_and(|s| s.prefetch.is_some());
+        if let Some(state) = w.slab_state() {
+            if state.pregate_target == Some(il) {
+                let actual: std::collections::HashSet<usize> =
+                    groups.iter().map(|&(e, _)| e).collect();
+                for &p in &state.pregate_predicted {
+                    if actual.contains(&p) {
+                        state.pregate_stats.hit += 1;
+                    }
+                }
+                state.pregate_target = None;
+                state.pregate_predicted.clear();
             }
         }
-        keys
-    };
+        // Prediction is only useful when a worker can consume it;
+        // skip the router GEMV entirely without one (no-op cost).
+        let t_pregate = std::time::Instant::now();
+        if worker_present {
+            if let Some(next_il) = il.checked_add(1).filter(|&n| n < hp.n_layer) {
+                if let Some(predicted) = pregate_predict_next(w, next_il, hp, &input[..n_embd]) {
+                    if let Ok(next_metas) = (|| {
+                        Ok::<_, EngineError>([
+                            meta(w, &lw(next_il, "ffn_gate_exps.weight"), cfg.n_experts)?,
+                            meta(w, &lw(next_il, "ffn_up_exps.weight"), cfg.n_experts)?,
+                            meta(w, &lw(next_il, "ffn_down_exps.weight"), cfg.n_experts)?,
+                        ])
+                    })() {
+                        let keys = keys_for_experts(&next_metas, &predicted);
+                        pending_pregate = Some((next_il, predicted, keys));
+                    }
+                }
+            }
+        } // worker_present
+        crate::gpu::phase_add(
+            crate::gpu::PHASE_PREGATE,
+            t_pregate.elapsed().as_nanos() as u64,
+        );
+    }
+
     let state = w
         .slab_state()
         .ok_or_else(|| EngineError::Shape("slab state vanished".into()))?;
-    let crate::engine::SlabState { slab, handles, dir } = &mut *state;
+    // Submit the prediction (resident-filtered) non-blockingly; the
+    // worker fills staging while this layer's FFN + next layer's
+    // attention compute. Submission itself never blocks on I/O.
+    if let Some((target, predicted, keys)) = pending_pregate {
+        if let Some(worker) = state.prefetch.as_ref() {
+            let filtered = filter_prefetch_keys(&keys, |k| state.slab.contains(k));
+            if worker.submit(&filtered) == 1 {
+                state.pregate_stats.predicted += predicted.len() as u64;
+                state.pregate_stats.submitted += filtered.len() as u64;
+            }
+            // Record the prediction for scoring at the next layer even
+            // when the worker queue is full (hit-rate stays honest).
+            state.pregate_target = Some(target);
+            state.pregate_predicted = predicted;
+        }
+    }
+    let crate::engine::SlabState {
+        slab,
+        handles,
+        dir,
+        prefetch,
+        pregate_stats,
+        ..
+    } = &mut *state;
     let mut reader = crate::slab::DirectIoReader::new(dir.clone(), &mut *handles, slab.config().qd);
     for (ci, chunk) in pairs.chunks(EXPERT_BATCH_CHUNK).enumerate() {
-        // One chunk ahead: queue + drain the NEXT chunk's keys before this
-        // chunk's fetch (Slab prefetch is blocking; this exercises the
-        // queue/drain accounting and makes the next fetch all-hit).
-        if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
-            slab.queue_prefetch(&make_keys(next));
-            slab.drain_prefetch(&mut reader, 1024)
-                .map_err(|e| EngineError::Shape(format!("slab drain_prefetch: {e}")))?;
-        }
+        // Consume staged prefetch entries (no-evict insert; misses
+        // fall through to the QD batch fetch below).
         let keys = make_keys(chunk);
+        if let Some(worker) = prefetch.as_ref() {
+            for key in &keys {
+                if let Some(bytes) = worker.take(key) {
+                    if slab.insert_prefetched(key, &bytes) {
+                        pregate_stats.staged_used += 1;
+                    }
+                }
+            }
+        }
+        // Next chunk: async submit when a worker exists (loads overlap
+        // this chunk's compute), else the synchronous queue+drain.
+        if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
+            let next_keys = make_keys(next);
+            if let Some(worker) = prefetch.as_ref() {
+                let filtered = filter_prefetch_keys(&next_keys, |k| slab.contains(k));
+                let _ = worker.submit(&filtered);
+            } else {
+                let t_drain = std::time::Instant::now();
+                slab.queue_prefetch(&next_keys);
+                slab.drain_prefetch(&mut reader, 1024)
+                    .map_err(|e| EngineError::Shape(format!("slab drain_prefetch: {e}")))?;
+                crate::gpu::phase_add(
+                    crate::gpu::PHASE_SLAB_WAIT,
+                    t_drain.elapsed().as_nanos() as u64,
+                );
+            }
+        }
+        // All missed keys issue as ONE QD batch before any compute
+        // waits on an individual expert.
         let chunk_ref = chunk;
+        let t_fetch = std::time::Instant::now();
+        let callback_ns = std::cell::Cell::new(0u64);
         let r: Result<(), EngineError> = slab
             .fetch_batch_with(&keys, &mut reader, |_keys, slabs| {
+                let t_cb = std::time::Instant::now();
                 for (k, &(_expert, list)) in chunk_ref.iter().enumerate() {
                     let (gate, up, down) = (&slabs[k * 3], &slabs[k * 3 + 1], &slabs[k * 3 + 2]);
                     for &(t, slot) in list {
@@ -858,9 +1124,16 @@ fn routed_expert_slots(
                         )?;
                     }
                 }
+                callback_ns.set(t_cb.elapsed().as_nanos() as u64);
                 Ok(())
             })
             .map_err(|e| EngineError::Shape(format!("slab fetch_batch_with: {e}")))?;
+        let fetch_ns = t_fetch.elapsed().as_nanos() as u64;
+        crate::gpu::phase_add(crate::gpu::PHASE_MOE_COMPUTE, callback_ns.get());
+        crate::gpu::phase_add(
+            crate::gpu::PHASE_SLAB_WAIT,
+            fetch_ns.saturating_sub(callback_ns.get()),
+        );
         r?;
     }
     Ok(slots)
@@ -968,6 +1241,7 @@ fn layer_ffn(
     // route every token FIRST (router-only path; no expert tensors needed;
     // per-token independent; deepseek41.cpp:1190-1210)
     let mut sels = Vec::with_capacity(nt);
+    let t_router = std::time::Instant::now();
     if let Some(dev) = &router_dev {
         if dev.n_rows() != cfg.n_experts {
             return Err(EngineError::Shape(format!(
@@ -991,6 +1265,10 @@ fn layer_ffn(
             )?);
         }
     }
+    crate::gpu::phase_add(
+        crate::gpu::PHASE_ROUTER,
+        t_router.elapsed().as_nanos() as u64,
+    );
     if tr.enabled() {
         // diagnostics: per-token selected expert ids then weights (f32), so an
         // offline recompute can resolve selection ambiguity exactly
@@ -1025,7 +1303,7 @@ fn layer_ffn(
     // N3-2 E2E: slab fetch_batch_with (kernels inside callback) when attached,
     // else legacy Direct I/O batch; both via routed_expert_slots.
     let slots = crate::gpu::time_phase(crate::gpu::PHASE_FFN_ROUTED, || {
-        routed_expert_slots(w, il, &cfg, xs, &sels, gate_qt, up_qt, down_qt)
+        routed_expert_slots(w, il, hp, &cfg, xs, &sels, gate_qt, up_qt, down_qt)
     })?;
 
     // aggregate in SLOT order + shared expert + y = moe + shexp (:1220)
@@ -1352,7 +1630,9 @@ fn layer_body_fused(
     }
 
     // route (host — the identical router-only path of `layer_ffn`)
-    let sel = moe::route_from_logits(logits, &router_bias, &cfg_moe)?;
+    let sel = crate::gpu::time_phase(crate::gpu::PHASE_ROUTER, || {
+        moe::route_from_logits(logits, &router_bias, &cfg_moe)
+    })?;
     let sels = vec![sel];
     if tr.enabled() {
         let mut flat = Vec::with_capacity(2 * cfg_moe.n_expert_used);
@@ -1386,7 +1666,7 @@ fn layer_body_fused(
     // routed experts (host — IDENTICAL to `layer_ffn`'s expert-major section;
     // N3-2 E2E: same slab/kernel helper, C2 GPU down runs under this time).
     let slots = crate::gpu::time_phase(crate::gpu::PHASE_FFN_ROUTED, || {
-        routed_expert_slots(w, il, &cfg_moe, &cur2, &sels, gate_qt, up_qt, down_qt)
+        routed_expert_slots(w, il, hp, &cfg_moe, &cur2, &sels, gate_qt, up_qt, down_qt)
     })?;
 
     // fetch C2 (the down GEMV completed under the expert time)
@@ -2345,6 +2625,72 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::quant::{f32_to_fp16, QuantType};
+
+    #[test]
+    fn slab_gib_resolution_precedence_and_default() {
+        // default stays 32 when nothing overrides it
+        assert_eq!(resolve_slab_gb_with(None, None, None, None), 32);
+        // CLI --slab-gib beats everything
+        assert_eq!(
+            resolve_slab_gb_with(Some(48), Some(40), Some("44".into()), Some("36".into())),
+            48
+        );
+        // CLI --slab-gb beats env
+        assert_eq!(
+            resolve_slab_gb_with(None, Some(44), Some("48".into()), Some("36".into())),
+            44
+        );
+        // BEAST_SLAB_GIB beats BEAST_NATIVE_SLAB_GB
+        assert_eq!(
+            resolve_slab_gb_with(None, None, Some("48".into()), Some("36".into())),
+            48
+        );
+        assert_eq!(
+            resolve_slab_gb_with(None, None, None, Some("36".into())),
+            36
+        );
+        // unparseable env ignored, whitespace tolerated
+        assert_eq!(
+            resolve_slab_gb_with(None, None, Some("lots".into()), Some(" 44 ".into())),
+            44
+        );
+        assert_eq!(resolve_slab_gb_with(None, None, Some("x".into()), None), 32);
+        // explicit 0 disables
+        assert_eq!(resolve_slab_gb_with(Some(0), None, None, None), 0);
+    }
+
+    #[test]
+    fn pregate_key_filter_drops_resident_only() {
+        let keys: Vec<crate::slab::SlabKey> = (0..5u64)
+            .map(|i| crate::slab::SlabKey::new("shard.gguf", i * 4096, 4096))
+            .collect();
+        let resident: std::collections::HashSet<u64> = [0, 8192, 16384].into_iter().collect();
+        let kept = filter_prefetch_keys(&keys, |k| resident.contains(&k.offset));
+        assert_eq!(
+            kept.iter().map(|k| k.offset).collect::<Vec<_>>(),
+            vec![4096, 12288]
+        );
+        // all resident -> no-op (no load issued)
+        assert!(filter_prefetch_keys(&keys, |_| true).is_empty());
+        // none resident -> all kept, order preserved
+        assert_eq!(filter_prefetch_keys(&keys, |_| false).len(), 5);
+    }
+
+    #[test]
+    fn keys_for_experts_gate_up_down_order() {
+        let metas = [
+            ("s.gguf".to_string(), 1000u64, 4096u64),
+            ("s.gguf".to_string(), 5000u64, 4096u64),
+            ("s.gguf".to_string(), 9000u64, 4096u64),
+        ];
+        let keys = keys_for_experts(&metas, &[1, 3]);
+        assert_eq!(keys.len(), 6);
+        assert_eq!(keys[0].offset, 1000 + 4096);
+        assert_eq!(keys[1].offset, 5000 + 4096);
+        assert_eq!(keys[2].offset, 9000 + 4096);
+        assert_eq!(keys[3].offset, 1000 + 3 * 4096);
+        assert!(keys.iter().all(|k| k.len == 4096 && k.shard == "s.gguf"));
+    }
 
     // ------------------------------------------------------------- helpers
 

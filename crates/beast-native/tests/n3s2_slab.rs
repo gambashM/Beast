@@ -372,6 +372,48 @@ fn queue_prefetch_is_io_free_then_drains() {
 }
 
 #[test]
+fn insert_prefetched_never_evicts_and_serves_exact_bytes() {
+    let data = pattern(65536, 31337);
+    let mut reader = MemReader::new("shard.gguf", data.clone());
+    // one 16 KiB block == exactly four 4096-B slots; fill it, then a
+    // prefetch insert must REFUSE rather than evict (lossless rule).
+    let mut slab = small_slab(16 * 1024, 16 * 1024);
+    let ks: Vec<SlabKey> = (0..4u64).map(|i| key(i * 4096 + 37, 4000)).collect();
+    for k in &ks {
+        slab.fetch(k, &mut reader).unwrap();
+    }
+    let evictions_before = slab.stats().evictions;
+    let extra = key(16384 + 37, 4000);
+    assert!(!slab.insert_prefetched(
+        &extra,
+        &data[extra.offset as usize..extra.offset as usize + extra.len as usize]
+    ));
+    assert_eq!(slab.stats().evictions, evictions_before);
+    assert!(!slab.contains(&extra));
+    assert!(ks.iter().all(|k| slab.contains(k)), "residents untouched");
+    // wrong-length bytes rejected; resident key is a no-op
+    assert!(!slab.insert_prefetched(&extra, &data[..100]));
+    assert!(!slab.insert_prefetched(
+        &ks[0],
+        &data[ks[0].offset as usize..ks[0].offset as usize + 4000]
+    ));
+    // room available: insert lands, counts as prefetch_load (not a miss)
+    let mut slab2 = small_slab(64 * 1024, 16 * 1024);
+    let k = key(192, 5000);
+    assert!(slab2.insert_prefetched(
+        &k,
+        &data[k.offset as usize..k.offset as usize + k.len as usize]
+    ));
+    assert_eq!(
+        slab2.get(&k).unwrap(),
+        &data[k.offset as usize..k.offset as usize + k.len as usize]
+    );
+    assert_eq!(slab2.stats().prefetch_loads, 1);
+    assert_eq!(slab2.misses(), 0);
+    assert_eq!(slab2.hits(), 0);
+}
+
+#[test]
 fn invalid_configs_rejected() {
     assert!(Slab::new(SlabConfig {
         capacity_bytes: 1024,

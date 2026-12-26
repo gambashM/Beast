@@ -72,6 +72,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
@@ -685,6 +687,65 @@ impl Slab {
         Ok(f(keys, &mut out))
     }
 
+    /// Allocate a slot WITHOUT evicting anything: free-list first fit,
+    /// then carve from a block top, then a new lazy block under the cap.
+    /// `None` when no such room exists (prefetch inserts must never
+    /// evict resident/pinned entries — see `insert_prefetched`).
+    fn allocate_no_evict(&mut self, needed: usize) -> Option<(usize, usize)> {
+        if needed > self.cfg.block_bytes {
+            return None;
+        }
+        loop {
+            for (bi, b) in self.blocks.iter_mut().enumerate() {
+                if let Some(pos) = b.free.iter().position(|&(_, cap)| cap >= needed) {
+                    let (off, cap) = b.free.remove(pos);
+                    if cap - needed >= ALIGNMENT {
+                        b.free.push((off + needed, cap - needed));
+                    }
+                    return Some((bi, off));
+                }
+            }
+            for (bi, b) in self.blocks.iter_mut().enumerate() {
+                let pad =
+                    (ALIGNMENT - ((b.data.as_ptr() as usize + b.used) % ALIGNMENT)) % ALIGNMENT;
+                let off = b.used + pad;
+                if off + needed <= b.usable_end {
+                    b.used = off + needed;
+                    return Some((bi, off));
+                }
+            }
+            if self.allocated + self.cfg.block_bytes <= self.cfg.capacity_bytes {
+                self.blocks.push(Block::new(self.cfg.block_bytes));
+                self.allocated += self.cfg.block_bytes;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    /// Insert bytes already loaded out-of-band (async prefetch worker)
+    /// into a fresh slot. Lossless by construction: resident keys are a
+    /// no-op, wrong-length bytes are rejected, and allocation NEVER
+    /// evicts — when no free/carve/new-block room exists it returns
+    /// `false` and the caller falls through to a normal (evicting)
+    /// `fetch_batch_with`, which re-reads the same bytes. Success
+    /// counts as `prefetch_loads` (not a fetch miss).
+    pub fn insert_prefetched(&mut self, key: &SlabKey, bytes: &[u8]) -> bool {
+        if key.len == 0 || bytes.len() as u64 != key.len || self.entries.contains_key(key) {
+            return false;
+        }
+        let (_, head, aligned_len) = superset(key.offset, key.len);
+        let Some((block, offset)) = self.allocate_no_evict(aligned_len as usize) else {
+            return false;
+        };
+        self.blocks[block].data[offset + head as usize..offset + head as usize + bytes.len()]
+            .copy_from_slice(bytes);
+        self.insert_entry(key, block, offset, aligned_len as usize, head as usize);
+        self.stats.prefetch_loads += 1;
+        self.stats.bytes_loaded += key.len;
+        true
+    }
+
     fn allocate(
         &mut self,
         needed: usize,
@@ -697,33 +758,9 @@ impl Slab {
             });
         }
         loop {
-            // 1. free-list slot (first fit)
-            for (bi, b) in self.blocks.iter_mut().enumerate() {
-                if let Some(pos) = b.free.iter().position(|&(_, cap)| cap >= needed) {
-                    let (off, cap) = b.free.remove(pos);
-                    if cap - needed >= ALIGNMENT {
-                        b.free.push((off + needed, cap - needed));
-                    }
-                    return Ok((bi, off));
-                }
+            if let Some(slot) = self.allocate_no_evict(needed) {
+                return Ok(slot);
             }
-            // 2. carve from the top of a block
-            for (bi, b) in self.blocks.iter_mut().enumerate() {
-                let pad =
-                    (ALIGNMENT - ((b.data.as_ptr() as usize + b.used) % ALIGNMENT)) % ALIGNMENT;
-                let off = b.used + pad;
-                if off + needed <= b.usable_end {
-                    b.used = off + needed;
-                    return Ok((bi, off));
-                }
-            }
-            // 3. new lazy block (never past the cap)
-            if self.allocated + self.cfg.block_bytes <= self.cfg.capacity_bytes {
-                self.blocks.push(Block::new(self.cfg.block_bytes));
-                self.allocated += self.cfg.block_bytes;
-                continue;
-            }
-            // 4. evict a victim, then retry
             if let Some(victim) = self.evict_one(protected) {
                 let (block, offset, cap) = {
                     let e = self.entries.remove(&victim).expect("victim present");
@@ -907,5 +944,191 @@ impl<'a> SlabReader for DirectIoReader<'a> {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------
+// Async prefetch worker (N3-4): background NVMe loads into staging
+// ---------------------------------------------------------------------
+
+/// Staging cap for the async prefetch worker: ~8 experts (3 tensors
+/// each). Mispredicted loads age out FIFO here, never in the slab.
+pub const PREFETCH_STAGING_CAP_BYTES: usize = 256 << 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchStats {
+    pub submitted: u64,
+    pub completed: u64,
+    pub dropped: u64,
+    pub taken: u64,
+    pub staging_entries: usize,
+    pub staging_bytes: usize,
+}
+
+struct Staging {
+    map: HashMap<SlabKey, Vec<u8>>,
+    order: VecDeque<SlabKey>,
+    bytes: usize,
+    stats: PrefetchStats,
+}
+
+impl Staging {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            stats: PrefetchStats::default(),
+        }
+    }
+    fn insert(&mut self, key: SlabKey, data: Vec<u8>) -> bool {
+        if self.map.contains_key(&key) || data.len() as u64 != key.len {
+            return false;
+        }
+        // FIFO eviction inside the staging cache only.
+        while self.bytes + data.len() > PREFETCH_STAGING_CAP_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(v) = self.map.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(v.len());
+            }
+        }
+        if self.bytes + data.len() > PREFETCH_STAGING_CAP_BYTES
+            && data.len() > PREFETCH_STAGING_CAP_BYTES
+        {
+            return false;
+        }
+        self.bytes += data.len();
+        self.order.push_back(key.clone());
+        self.map.insert(key, data);
+        true
+    }
+    fn take(&mut self, key: &SlabKey) -> Option<Vec<u8>> {
+        let v = self.map.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(v.len());
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.stats.taken += 1;
+        Some(v)
+    }
+}
+
+/// Background prefetch thread: `submit` enqueues keys non-blockingly;
+/// the thread reads them (its own `DirectIoFile` handles, QD-chunked
+/// via `DirectIoReader`) into a bounded staging cache. The main thread
+/// pulls finished entries with `take` and inserts them via
+/// `Slab::insert_prefetched` (no-evict). Read failures drop the key —
+/// the synchronous `fetch_batch_with` path re-reads it, so prefetch
+/// can never change bytes or routing. Dropping the worker drops the
+/// sender; the thread exits after draining the channel.
+pub struct PrefetchWorker {
+    tx: Option<SyncSender<Vec<SlabKey>>>,
+    staging: Arc<Mutex<Staging>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrefetchWorker {
+    pub fn spawn(dir: PathBuf, qd: usize) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(64);
+        let staging = Arc::new(Mutex::new(Staging::new()));
+        let staging_thread = staging.clone();
+        let handle = std::thread::Builder::new()
+            .name("beast-prefetch".into())
+            .spawn(move || prefetch_thread(dir, qd, rx, staging_thread))
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            tx: Some(tx),
+            staging,
+            handle: Some(handle),
+        })
+    }
+
+    /// Non-blocking enqueue. Returns accepted batches (0 when the
+    /// queue is full — prefetch is best-effort, never a stall).
+    pub fn submit(&self, keys: &[SlabKey]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        match self.tx.as_ref() {
+            Some(tx) if tx.try_send(keys.to_vec()).is_ok() => 1,
+            _ => 0,
+        }
+    }
+
+    /// Pull a finished entry out of staging (main thread only).
+    pub fn take(&self, key: &SlabKey) -> Option<Vec<u8>> {
+        self.staging.lock().ok()?.take(key)
+    }
+
+    pub fn stats(&self) -> PrefetchStats {
+        let Ok(g) = self.staging.lock() else {
+            return PrefetchStats::default();
+        };
+        let mut s = g.stats;
+        s.staging_entries = g.map.len();
+        s.staging_bytes = g.bytes;
+        s
+    }
+}
+
+impl Drop for PrefetchWorker {
+    fn drop(&mut self) {
+        // Dropping the last sender closes the channel; the thread exits
+        // after draining queued batches, then join it.
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn prefetch_thread(
+    dir: PathBuf,
+    qd: usize,
+    rx: Receiver<Vec<SlabKey>>,
+    staging: Arc<Mutex<Staging>>,
+) {
+    let mut handles: BTreeMap<String, beast_ffi::DirectIoFile> = BTreeMap::new();
+    while let Ok(batch) = rx.recv() {
+        let mut reader = DirectIoReader::new(&dir, &mut handles, qd);
+        let mut inflight: HashSet<SlabKey> = HashSet::new();
+        let mut jobs: Vec<(SlabKey, Vec<u8>)> = Vec::new();
+        {
+            let Ok(mut g) = staging.lock() else { return };
+            g.stats.submitted += batch.len() as u64;
+            for k in batch {
+                if g.map.contains_key(&k) || !inflight.insert(k.clone()) {
+                    continue;
+                }
+                let (_, _, aligned_len) = superset(k.offset, k.len);
+                jobs.push((k, vec![0u8; aligned_len as usize]));
+            }
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        let mut refs: Vec<(&SlabKey, &mut [u8])> = jobs
+            .iter_mut()
+            .map(|(k, b)| (&*k, b.as_mut_slice()))
+            .collect();
+        if reader.read_superset_batch(&mut refs).is_err() {
+            if let Ok(mut g) = staging.lock() {
+                g.stats.dropped += jobs.len() as u64;
+            }
+            continue;
+        }
+        if let Ok(mut g) = staging.lock() {
+            for (k, buf) in jobs {
+                let (_, head, _) = superset(k.offset, k.len);
+                let served = buf[head as usize..head as usize + k.len as usize].to_vec();
+                if g.insert(k, served) {
+                    g.stats.completed += 1;
+                } else {
+                    g.stats.dropped += 1;
+                }
+            }
+        }
     }
 }

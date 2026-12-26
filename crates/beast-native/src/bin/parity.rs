@@ -103,6 +103,10 @@ enum Cmd {
         /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
         #[arg(long)]
         slab_gb: Option<usize>,
+        /// Slab capacity in GiB (alias, higher precedence than --slab-gb;
+        /// env mirror: BEAST_SLAB_GIB; default 32 GiB unchanged).
+        #[arg(long)]
+        slab_gib: Option<usize>,
         /// N3-3 Step 1: KV storage dtype — fp16 (default, bit-exact) |
         /// fp8 (E4M3) | fp4 (E2M1, RoPE-protected). Env mirror:
         /// BEAST_NATIVE_KV_DTYPE.
@@ -170,6 +174,10 @@ enum Cmd {
         /// env mirror: BEAST_NATIVE_SLAB_GB; BEAST_NATIVE_NO_SLAB=1 disables).
         #[arg(long)]
         slab_gb: Option<usize>,
+        /// Slab capacity in GiB (alias, higher precedence than --slab-gb;
+        /// env mirror: BEAST_SLAB_GIB; default 32 GiB unchanged).
+        #[arg(long)]
+        slab_gib: Option<usize>,
         /// N3-3 Step 1: KV storage dtype — fp16 (default, bit-exact) |
         /// fp8 (E4M3) | fp4 (E2M1, RoPE-protected). Env mirror:
         /// BEAST_NATIVE_KV_DTYPE.
@@ -217,6 +225,7 @@ fn main() {
             gpu_dense_layers,
             fast_kernels,
             slab_gb,
+            slab_gib,
             kv_dtype,
             kv_snapshot_dir,
             no_kv_snapshot,
@@ -234,6 +243,7 @@ fn main() {
                 max_tokens,
                 gpu_dense_layers,
                 slab_gb,
+                slab_gib,
                 kv_dtype,
                 validate,
                 kv_snapshot_dir,
@@ -254,6 +264,7 @@ fn main() {
             gpu_dense_layers,
             fast_kernels,
             slab_gb,
+            slab_gib,
             kv_dtype,
             kv_snapshot_dir,
             no_kv_snapshot,
@@ -278,6 +289,7 @@ fn main() {
                 node,
                 gpu_dense_layers,
                 slab_gb,
+                slab_gib,
                 kv_dtype,
                 validate,
                 kv_snapshot_dir,
@@ -476,8 +488,8 @@ fn attach_gpu(eng: &mut Engine, force_layers: Option<usize>, layer_limit: Option
 
 /// N3-2 Step 3: attach the routed-expert slab (failure degrades to the
 /// Direct I/O batch path — never fail a run on slab construction).
-fn attach_slab(eng: &mut Engine, slab_gb: Option<usize>) {
-    if let Err(e) = eng.attach_slab(slab_gb) {
+fn attach_slab(eng: &mut Engine, slab_gib: Option<usize>, slab_gb: Option<usize>) {
+    if let Err(e) = eng.attach_slab(slab_gib, slab_gb) {
         eprintln!("slab: attach failed ({e}) — Direct I/O batch expert path");
     }
 }
@@ -502,6 +514,52 @@ fn dump_slab_stats(eng: &Engine) {
             eng.slab.as_ref().map(|st| st.slab.capacity_bytes()).unwrap_or(0),
         );
     }
+    if let Some(p) = eng.prefetch_stats() {
+        eprintln!(
+            "prefetch-stats: submitted={} completed={} dropped={} taken={} staging_entries={} staging_bytes={}",
+            p.submitted, p.completed, p.dropped, p.taken, p.staging_entries, p.staging_bytes
+        );
+    }
+    if let Some(g) = eng.pregate_stats() {
+        let rate = if g.predicted == 0 {
+            0.0
+        } else {
+            g.hit as f64 / g.predicted as f64
+        };
+        eprintln!(
+            "pregate-stats: predicted={} hit={} hit_rate={:.4} submitted_keys={} staged_used={}",
+            g.predicted, g.hit, rate, g.submitted, g.staged_used
+        );
+    }
+}
+
+/// Stage-1 per-bucket breakdown (default summary, always on): phase
+/// deltas per forward between two snapshots. `gpu_dense_ms` is the
+/// residual `total - ffn_routed - cpu_spilled_dense` (same definition
+/// as the dense-split line); `cpu_spilled_dense_ms` is PHASE_DENSE_CPU;
+/// `slab_wait_ms` + `cpu_moe_compute_ms` decompose PHASE_FFN_ROUTED
+/// (fill vs. callback compute). Buckets overlap (ffn_routed contains
+/// slab_wait + moe_compute) — read as a decomposition, not a sum.
+fn print_stage1_breakdown(
+    ph0: &beast_native::gpu::PhaseSnapshot,
+    ph1: &beast_native::gpu::PhaseSnapshot,
+) {
+    let forwards = ph1.forwards.saturating_sub(ph0.forwards).max(1) as f64;
+    let d = |a: u64, b: u64| (b.saturating_sub(a)) as f64 / forwards / 1e6;
+    let total = d(ph0.total_ns, ph1.total_ns);
+    let routed = d(ph0.ffn_routed_ns, ph1.ffn_routed_ns);
+    let cpu_dense = d(ph0.dense_cpu_ns, ph1.dense_cpu_ns);
+    eprintln!(
+        "stage1-breakdown ms/tok: total {:.1} | gpu_dense_residual {:.1} | cpu_spilled_dense {:.1} | router {:.1} | slab_wait {:.1} | cpu_moe_compute {:.1} | pregate {:.1} | routed {:.1}",
+        total,
+        total - routed - cpu_dense,
+        cpu_dense,
+        d(ph0.router_ns, ph1.router_ns),
+        d(ph0.slab_wait_ns, ph1.slab_wait_ns),
+        d(ph0.moe_compute_ns, ph1.moe_compute_ns),
+        d(ph0.pregate_ns, ph1.pregate_ns),
+        routed,
+    );
 }
 
 /// End-of-run N3-3 Step 2 slot-keeping telemetry. `kv_bytes_vram` is the
@@ -834,6 +892,7 @@ fn replay2_stage2(
         }
     };
     backend.set_streaming(true);
+    let ph0 = beast_native::gpu::phase_snapshot();
     let step = |eng: &mut Engine,
                 backend: &mut WiredBackend,
                 client: &mut Stage2Client,
@@ -920,6 +979,8 @@ fn replay2_stage2(
         eprintln!("beast-native-parity: text write failed: {e}");
         return 2;
     }
+    let ph1 = beast_native::gpu::phase_snapshot();
+    print_stage1_breakdown(&ph0, &ph1);
     dump_gpu_stats();
     dump_slab_stats(eng);
     dump_kv_stats(backend);
@@ -977,6 +1038,7 @@ fn replay1(
     max_tokens: Option<usize>,
     gpu_dense_layers: Option<usize>,
     slab_gb: Option<usize>,
+    slab_gib: Option<usize>,
     kv_dtype: Option<String>,
     validate: bool,
     _kv_snapshot_dir: Option<PathBuf>,
@@ -1047,7 +1109,7 @@ fn replay1(
         Err(e) => return report_err(&e),
     };
     attach_gpu(&mut eng, gpu_dense_layers, None);
-    attach_slab(&mut eng, slab_gb);
+    attach_slab(&mut eng, slab_gib, slab_gb);
     let mut backend = match build_backend(md, table) {
         Ok(b) => b,
         Err(e) => return report_err(&e),
@@ -1096,6 +1158,7 @@ fn replay2(
     node: Option<String>,
     gpu_dense_layers: Option<usize>,
     slab_gb: Option<usize>,
+    slab_gib: Option<usize>,
     kv_dtype: Option<String>,
     validate: bool,
     kv_snapshot_dir: Option<PathBuf>,
@@ -1146,7 +1209,7 @@ fn replay2(
     } else {
         attach_gpu(&mut eng, gpu_dense_layers, None);
     }
-    attach_slab(&mut eng, slab_gb);
+    attach_slab(&mut eng, slab_gib, slab_gb);
     let tok = match eng.tokenizer() {
         Ok(t) => t,
         Err(e) => return report_err(&e),
@@ -1371,6 +1434,7 @@ fn replay2(
                 - d(ph0.ffn_routed_ns, ph1.ffn_routed_ns)
                 - d(ph0.dense_cpu_ns, ph1.dense_cpu_ns),
         );
+        print_stage1_breakdown(&ph0, &ph1);
         // S3-c: per-step CUDA-side counters (the sync-elimination evidence).
         let c = |a: u64, b: u64| b.saturating_sub(a);
         eprintln!(

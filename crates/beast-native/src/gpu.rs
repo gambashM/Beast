@@ -622,23 +622,36 @@ const PH_HEAD: usize = 4;
 const PH_TOTAL: usize = 5;
 const PH_FORWARDS: usize = 6;
 const PH_DENSE_CPU: usize = 7;
-static PHASES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// Always-on Stage-1 breakdown buckets: recorded regardless of
+// BEAST_NATIVE_GPU_STATS so `replay2` can print the default summary.
+const PH_ROUTER: usize = 8;
+const PH_SLAB_WAIT: usize = 9;
+const PH_MOE_COMPUTE: usize = 10;
+const PH_PREGATE: usize = 11;
+static PHASES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 fn phases_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BEAST_NATIVE_GPU_STATS").is_some())
 }
 
-/// Accumulate one phase's nanoseconds (no-op unless BEAST_NATIVE_GPU_STATS).
+/// Always-on buckets (>= PH_ROUTER) record even without
+/// BEAST_NATIVE_GPU_STATS; legacy buckets keep the env gate.
+fn bucket_on(which: usize) -> bool {
+    which >= PH_ROUTER || phases_on()
+}
+
+/// Accumulate one phase's nanoseconds (legacy buckets: no-op unless
+/// BEAST_NATIVE_GPU_STATS; always-on buckets: always recorded).
 pub fn phase_add(which: usize, ns: u64) {
-    if phases_on() {
+    if bucket_on(which) {
         PHASES[which].fetch_add(ns, Ordering::Relaxed);
     }
 }
 
 /// Time `f` and accumulate it into phase `which` (helper for call sites).
 pub fn time_phase<T>(which: usize, f: impl FnOnce() -> T) -> T {
-    if !phases_on() {
+    if !bucket_on(which) {
         return f();
     }
     let t0 = std::time::Instant::now();
@@ -665,6 +678,11 @@ pub const PHASE_TOTAL: usize = PH_TOTAL;
 /// in the parity bin report. Not counted in dump_phases names array (kept
 /// stable); read via PhaseSnapshot::dense_cpu_ns.
 pub const PHASE_DENSE_CPU: usize = PH_DENSE_CPU;
+/// Always-on Stage-1 breakdown buckets (see `bucket_on`).
+pub const PHASE_ROUTER: usize = PH_ROUTER;
+pub const PHASE_SLAB_WAIT: usize = PH_SLAB_WAIT;
+pub const PHASE_MOE_COMPUTE: usize = PH_MOE_COMPUTE;
+pub const PHASE_PREGATE: usize = PH_PREGATE;
 
 /// N3-1 Step 3: point-in-time copy of the phase counters (ns + forward count).
 /// The parity bin snapshots around the decode-step loop to get the STEP-ONLY
@@ -679,6 +697,10 @@ pub struct PhaseSnapshot {
     pub total_ns: u64,
     pub forwards: u64,
     pub dense_cpu_ns: u64,
+    pub router_ns: u64,
+    pub slab_wait_ns: u64,
+    pub moe_compute_ns: u64,
+    pub pregate_ns: u64,
 }
 
 /// Snapshot the phase counters (no reset; no-op gating does NOT apply — this
@@ -693,6 +715,10 @@ pub fn phase_snapshot() -> PhaseSnapshot {
         total_ns: PHASES[PH_TOTAL].load(Ordering::Relaxed),
         forwards: PHASES[PH_FORWARDS].load(Ordering::Relaxed),
         dense_cpu_ns: PHASES[PH_DENSE_CPU].load(Ordering::Relaxed),
+        router_ns: PHASES[PH_ROUTER].load(Ordering::Relaxed),
+        slab_wait_ns: PHASES[PH_SLAB_WAIT].load(Ordering::Relaxed),
+        moe_compute_ns: PHASES[PH_MOE_COMPUTE].load(Ordering::Relaxed),
+        pregate_ns: PHASES[PH_PREGATE].load(Ordering::Relaxed),
     }
 }
 
