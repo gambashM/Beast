@@ -166,7 +166,6 @@ pub fn gemm(
 ) -> Result<Vec<f32>, MetalError> {
     check_gemm_shape(wt, w, n_rows, n_cols, x, m)?;
     let y = alloc_out(ctx, m * n_rows)?;
-    let grid = round_up(m * n_rows, 128);
     match wt {
         QuantType::F32 => {
             let wb = upload(ctx, w)?;
@@ -185,14 +184,14 @@ pub fn gemm(
                 )?;
             } else {
                 ctx.dispatch_sync(
-                    "gemm_f32",
+                    "gemm_f32_batch",
                     &[
                         BufferBinding::new(wb, 0),
                         BufferBinding::new(xb, 1),
                         BufferBinding::new(y.clone(), 2),
                     ],
-                    &[m as u32, n_rows as u32, n_cols as u32],
-                    grid,
+                    &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(m * n_rows, 4) * 128,
                     128,
                 )?;
             }
@@ -218,14 +217,14 @@ pub fn gemm(
                 )?;
             } else {
                 ctx.dispatch_sync(
-                    "gemm_bf16",
+                    "gemm_bf16_batch",
                     &[
                         BufferBinding::new(wb, 0),
                         BufferBinding::new(xb, 1),
                         BufferBinding::new(y.clone(), 2),
                     ],
-                    &[m as u32, n_rows as u32, n_cols as u32],
-                    grid,
+                    &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(m * n_rows, 4) * 128,
                     128,
                 )?;
             }
@@ -254,14 +253,18 @@ pub fn gemm(
                 )
             } else {
                 let n = match wt {
-                    QuantType::Q8_0 => "gemm_q8_0",
-                    QuantType::Q5_K => "gemm_q5_k",
-                    QuantType::Q6_K => "gemm_q6_k",
-                    QuantType::IQ2_XXS => "gemm_iq2_xxs",
-                    QuantType::IQ3_XXS => "gemm_iq3_xxs",
-                    _ => "gemm_iq2_s",
+                    QuantType::Q8_0 => "gemm_q8_0_batch",
+                    QuantType::Q5_K => "gemm_q5_k_batch",
+                    QuantType::Q6_K => "gemm_q6_k_batch",
+                    QuantType::IQ2_XXS => "gemm_iq2_xxs_batch",
+                    QuantType::IQ3_XXS => "gemm_iq3_xxs_batch",
+                    _ => "gemm_iq2_s_batch",
                 };
-                (n, vec![m as u32, n_rows as u32, n_cols as u32, 0, 0], grid)
+                (
+                    n,
+                    vec![m as u32, n_rows as u32, n_cols as u32, 0, 0],
+                    round_up(m * n_rows, 4) * 128,
+                )
             };
             ctx.dispatch_sync(
                 name,
@@ -777,12 +780,15 @@ pub fn gemm_resident_q8k<D: Dispatch>(
             128,
         )?;
     } else {
+        // Multi-row *_m1 form: bit-identical per row to the m == 1
+        // dispatch (the scalar kernels accumulate whole blocks in
+        // ascending order, unlike the *_m1 sub-block lane reduction).
         let name = match w.wt {
-            QuantType::Q5_K => "gemm_q5_k",
-            QuantType::Q6_K => "gemm_q6_k",
-            QuantType::IQ2_XXS => "gemm_iq2_xxs",
-            QuantType::IQ3_XXS => "gemm_iq3_xxs",
-            _ => "gemm_iq2_s",
+            QuantType::Q5_K => "gemm_q5_k_batch",
+            QuantType::Q6_K => "gemm_q6_k_batch",
+            QuantType::IQ2_XXS => "gemm_iq2_xxs_batch",
+            QuantType::IQ3_XXS => "gemm_iq3_xxs_batch",
+            _ => "gemm_iq2_s_batch",
         };
         dispatch.dispatch(
             name,
@@ -799,7 +805,7 @@ pub fn gemm_resident_q8k<D: Dispatch>(
                 w.byte_offset as u32,
                 (w.byte_offset >> 32) as u32,
             ],
-            round_up(m * n_rows, 128),
+            round_up(m * n_rows, 4) * 128,
             128,
         )?;
     }
@@ -837,13 +843,9 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
     if m == 0 {
         return Err(MetalError::invalid("gemm_resident: m == 0"));
     }
-    // Quantized scalar kernels take [lo, hi] offsets for any m; the
-    // F32/BF16 *_m1 kernels do too, but their scalar paths do not.
-    if w.byte_offset != 0 && m != 1 && matches!(w.wt, QuantType::F32 | QuantType::BF16) {
-        return Err(MetalError::invalid(
-            "gemm_resident: byte_offset for F32/BF16 only supported for m == 1",
-        ));
-    }
+    // Quantized scalar kernels take [lo, hi] offsets for any m; for
+    // F32/BF16 the *_m1 kernels handle m == 1 with an offset and the
+    // *_off kernels handle m > 1 (chunked-prefill wo_a groups).
     let (n_rows, n_cols) = (w.n_rows, w.n_cols);
     let grid = round_up(m * n_rows, 128);
     let params = &[m as u32, n_rows as u32, n_cols as u32];
@@ -856,26 +858,22 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
     ];
     match w.wt {
         QuantType::F32 => {
-            // *_m1 for wide rows, and whenever byte_offset != 0 (the
-            // scalar F32/BF16 kernels take no weight offset; the *_m1
-            // kernels do). Narrow offset-free GEMMs keep the scalar
-            // kernel (the m=1 reduction was not bit-stable against the
-            // scalar path in the Stage-2 arena layout).
-            if m == 1 && (n_cols >= 1024 || w.byte_offset != 0) {
+            // *_batch (the multi-row form of *_m1) for wide rows, and
+            // whenever byte_offset != 0 (the scalar F32/BF16 kernels
+            // take no weight offset). Narrow offset-free GEMMs keep
+            // the scalar kernel. *_batch replicates the *_m1 lane
+            // reduction per row, so chunked-prefill rows are
+            // bit-identical to the m == 1 dispatch.
+            if n_cols >= 1024 || w.byte_offset != 0 {
                 dispatch.dispatch(
-                    "gemm_f32_m1",
+                    "gemm_f32_batch",
                     &[
                         BufferBinding::new(w.buffer.clone(), 0),
                         BufferBinding::at(x.clone(), x_off, 1),
                         BufferBinding::at(y.clone(), y_off, 2),
                     ],
-                    &[
-                        n_rows as u32,
-                        n_cols as u32,
-                        w.byte_offset as u32,
-                        (w.byte_offset >> 32) as u32,
-                    ],
-                    round_up(n_rows, 4) * 128,
+                    quant_params,
+                    round_up(m * n_rows, 4) * 128,
                     128,
                 )?;
             } else {
@@ -896,21 +894,16 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
             // Activation must be bf16 bits; caller stores bf16-converted
             // bytes in the arena slice. (Used by the GGUF indexer path;
             // the synthetic runner uses F32 weights.)
-            if m == 1 && (n_cols >= 1024 || w.byte_offset != 0) {
+            if n_cols >= 1024 || w.byte_offset != 0 {
                 dispatch.dispatch(
-                    "gemm_bf16_m1",
+                    "gemm_bf16_batch",
                     &[
                         BufferBinding::new(w.buffer.clone(), 0),
                         BufferBinding::at(x.clone(), x_off, 1),
                         BufferBinding::at(y.clone(), y_off, 2),
                     ],
-                    &[
-                        n_rows as u32,
-                        n_cols as u32,
-                        w.byte_offset as u32,
-                        (w.byte_offset >> 32) as u32,
-                    ],
-                    round_up(n_rows, 4) * 128,
+                    quant_params,
+                    round_up(m * n_rows, 4) * 128,
                     128,
                 )?;
             } else {
@@ -976,8 +969,11 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
                     128,
                 )?;
             } else {
+                // Multi-row *_m1 form: bit-identical per row to the
+                // m == 1 dispatch (the scalar kernel's block order
+                // differs from the *_m1 lane reduction).
                 dispatch.dispatch(
-                    "gemm_q8_0",
+                    "gemm_q8_0_batch",
                     &[
                         BufferBinding::new(w.buffer.clone(), 0),
                         BufferBinding::at(arena.buffer().clone(), qs_s.offset, 1),
@@ -985,7 +981,7 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
                         BufferBinding::at(y.clone(), y_off, 3),
                     ],
                     quant_params,
-                    grid,
+                    round_up(m * n_rows, 4) * 128,
                     128,
                 )?;
             }
@@ -1508,6 +1504,307 @@ pub fn attn_decode_hca_dispatch<D: Dispatch>(
             kq_scale.to_bits(),
         ],
         n_head * 128,
+        128,
+    )
+}
+
+/// Chunked prefill: causal window attention for `nt` tokens starting at
+/// `base_pos` (token `b` attends over `0..=base_pos + b`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_batch_dispatch<D: Dispatch>(
+    dispatch: &D,
+    q: &crate::ffi::Buffer,
+    q_off: usize,
+    kv: &crate::ffi::Buffer,
+    kv_off: usize,
+    sinks: &crate::ffi::Buffer,
+    sinks_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_head: usize,
+    head_dim: usize,
+    nt: usize,
+    base_pos: usize,
+    n_swa: usize,
+    kq_scale: f32,
+) -> Result<(), MetalError> {
+    if nt == 0 || head_dim == 0 || head_dim > 1024 || base_pos + nt > 1024 {
+        return Err(MetalError::invalid(
+            "attn_decode_batch: nt/head_dim/pos out of range",
+        ));
+    }
+    dispatch.dispatch(
+        "attn_decode_batch",
+        &[
+            BufferBinding::at(q.clone(), q_off, 0),
+            BufferBinding::at(kv.clone(), kv_off, 1),
+            BufferBinding::at(sinks.clone(), sinks_off, 2),
+            BufferBinding::at(out.clone(), out_off, 3),
+        ],
+        &[
+            n_head as u32,
+            head_dim as u32,
+            nt as u32,
+            base_pos as u32,
+            n_swa as u32,
+            kq_scale.to_bits(),
+        ],
+        nt * n_head * 128,
+        128,
+    )
+}
+
+/// Chunked prefill HCA attention. `sel` is `[nt, n_comp_total]` u32;
+/// token `b` sees window keys and comp rows `0..=base_pos + b`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_hca_batch_dispatch<D: Dispatch>(
+    dispatch: &D,
+    q: &crate::ffi::Buffer,
+    q_off: usize,
+    kv: &crate::ffi::Buffer,
+    kv_off: usize,
+    comp: &crate::ffi::Buffer,
+    comp_off: usize,
+    sel: &crate::ffi::Buffer,
+    sel_off: usize,
+    sinks: &crate::ffi::Buffer,
+    sinks_off: usize,
+    out: &crate::ffi::Buffer,
+    out_off: usize,
+    n_head: usize,
+    head_dim: usize,
+    nt: usize,
+    base_pos: usize,
+    n_swa: usize,
+    kq_scale: f32,
+    n_comp_total: usize,
+) -> Result<(), MetalError> {
+    if nt == 0
+        || head_dim == 0
+        || head_dim > 1024
+        || base_pos + nt > 1024
+        || n_comp_total < base_pos + nt
+    {
+        return Err(MetalError::invalid(
+            "attn_decode_hca_batch: nt/head_dim/pos/n_comp out of range",
+        ));
+    }
+    dispatch.dispatch(
+        "attn_decode_hca_batch",
+        &[
+            BufferBinding::at(q.clone(), q_off, 0),
+            BufferBinding::at(kv.clone(), kv_off, 1),
+            BufferBinding::at(comp.clone(), comp_off, 2),
+            BufferBinding::at(sel.clone(), sel_off, 3),
+            BufferBinding::at(sinks.clone(), sinks_off, 4),
+            BufferBinding::at(out.clone(), out_off, 5),
+        ],
+        &[
+            n_head as u32,
+            head_dim as u32,
+            nt as u32,
+            base_pos as u32,
+            n_swa as u32,
+            kq_scale.to_bits(),
+            n_comp_total as u32,
+        ],
+        nt * n_head * 128,
+        128,
+    )
+}
+
+/// RoPE over `[nt, n_rows, row_len]` with a concatenated per-token
+/// cache of length `nt * n_dims` (token order).
+#[allow(clippy::too_many_arguments)]
+pub fn rope_batch_dispatch<D: Dispatch>(
+    ctx: &MetalContext,
+    dispatch: &D,
+    rows: &crate::ffi::Buffer,
+    rows_off: usize,
+    row_len: usize,
+    n_rows: usize,
+    offset: usize,
+    n_dims: usize,
+    caches: &[f32],
+    invert: bool,
+    arena: &mut Arena,
+) -> Result<(), MetalError> {
+    if n_dims == 0 || !n_dims.is_multiple_of(2) || offset + n_dims > row_len {
+        return Err(MetalError::invalid("rope_batch: bad dims"));
+    }
+    if n_rows == 0 || caches.is_empty() || !caches.len().is_multiple_of(n_dims) {
+        return Err(MetalError::invalid("rope_batch: bad caches"));
+    }
+    let nt = caches.len() / n_dims;
+    let cache_s = arena.alloc(caches.len() * 4, 16)?;
+    arena_write_f32(ctx, arena, cache_s, caches)?;
+    dispatch.dispatch(
+        "rope_batch",
+        &[
+            BufferBinding::at(rows.clone(), rows_off, 0),
+            BufferBinding::at(arena.buffer().clone(), cache_s.offset, 1),
+        ],
+        &[
+            n_rows as u32,
+            row_len as u32,
+            offset as u32,
+            n_dims as u32,
+            invert as u32,
+            nt as u32,
+        ],
+        round_up(nt * n_rows * (n_dims / 2), 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gather_rows_dispatch<D: Dispatch>(
+    dispatch: &D,
+    src: &crate::ffi::Buffer,
+    src_off: usize,
+    idx: &crate::ffi::Buffer,
+    idx_off: usize,
+    dst: &crate::ffi::Buffer,
+    dst_off: usize,
+    row_len: usize,
+    m: usize,
+) -> Result<(), MetalError> {
+    if row_len == 0 || m == 0 {
+        return Err(MetalError::invalid("gather_rows: zero dimension"));
+    }
+    dispatch.dispatch(
+        "gather_rows",
+        &[
+            BufferBinding::at(src.clone(), src_off, 0),
+            BufferBinding::at(idx.clone(), idx_off, 1),
+            BufferBinding::at(dst.clone(), dst_off, 2),
+        ],
+        &[row_len as u32, m as u32],
+        round_up(m * row_len, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scatter_block_dispatch<D: Dispatch>(
+    dispatch: &D,
+    src: &crate::ffi::Buffer,
+    src_off: usize,
+    dst: &crate::ffi::Buffer,
+    dst_off: usize,
+    row_len: usize,
+    nt: usize,
+    dst_stride: usize,
+    col_offset: usize,
+) -> Result<(), MetalError> {
+    if row_len == 0 || nt == 0 {
+        return Err(MetalError::invalid("scatter_block: zero dimension"));
+    }
+    dispatch.dispatch(
+        "scatter_block",
+        &[
+            BufferBinding::at(src.clone(), src_off, 0),
+            BufferBinding::at(dst.clone(), dst_off, 1),
+        ],
+        &[
+            row_len as u32,
+            nt as u32,
+            dst_stride as u32,
+            col_offset as u32,
+        ],
+        round_up(nt * row_len, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wo_gather_dispatch<D: Dispatch>(
+    dispatch: &D,
+    src: &crate::ffi::Buffer,
+    src_off: usize,
+    dst: &crate::ffi::Buffer,
+    dst_off: usize,
+    n_head: usize,
+    head_dim: usize,
+    nt: usize,
+    hpg: usize,
+    g: usize,
+) -> Result<(), MetalError> {
+    if n_head == 0 || head_dim == 0 || nt == 0 || hpg == 0 || g >= n_head.div_ceil(hpg) {
+        return Err(MetalError::invalid("wo_gather: bad geometry"));
+    }
+    dispatch.dispatch(
+        "wo_gather",
+        &[
+            BufferBinding::at(src.clone(), src_off, 0),
+            BufferBinding::at(dst.clone(), dst_off, 1),
+        ],
+        &[
+            n_head as u32,
+            head_dim as u32,
+            nt as u32,
+            hpg as u32,
+            g as u32,
+        ],
+        round_up(nt * hpg * head_dim, 128),
+        128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transpose_residual_dispatch<D: Dispatch>(
+    dispatch: &D,
+    src: &crate::ffi::Buffer,
+    src_off: usize,
+    dst: &crate::ffi::Buffer,
+    dst_off: usize,
+    n_embd: usize,
+    hc: usize,
+    nt: usize,
+) -> Result<(), MetalError> {
+    if n_embd == 0 || hc == 0 || nt == 0 {
+        return Err(MetalError::invalid("transpose_residual: zero dimension"));
+    }
+    dispatch.dispatch(
+        "transpose_residual",
+        &[
+            BufferBinding::at(src.clone(), src_off, 0),
+            BufferBinding::at(dst.clone(), dst_off, 1),
+        ],
+        &[n_embd as u32, hc as u32, nt as u32],
+        round_up(n_embd * hc * nt, 128),
+        128,
+    )
+}
+
+/// `y[dst_idx[row] * n + col] += alpha[row] * x[row * n + col]`.
+#[allow(clippy::too_many_arguments)]
+pub fn axpy_rows_dispatch<D: Dispatch>(
+    dispatch: &D,
+    x: &crate::ffi::Buffer,
+    x_off: usize,
+    y: &crate::ffi::Buffer,
+    y_off: usize,
+    alpha: &crate::ffi::Buffer,
+    alpha_off: usize,
+    dst_idx: &crate::ffi::Buffer,
+    dst_idx_off: usize,
+    n: usize,
+    m: usize,
+) -> Result<(), MetalError> {
+    if n == 0 || m == 0 {
+        return Err(MetalError::invalid("axpy_rows: zero dimension"));
+    }
+    dispatch.dispatch(
+        "axpy_rows",
+        &[
+            BufferBinding::at(x.clone(), x_off, 0),
+            BufferBinding::at(y.clone(), y_off, 1),
+            BufferBinding::at(alpha.clone(), alpha_off, 2),
+            BufferBinding::at(dst_idx.clone(), dst_idx_off, 3),
+        ],
+        &[n as u32, m as u32],
+        round_up(m * n, 128),
         128,
     )
 }

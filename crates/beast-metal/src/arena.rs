@@ -79,6 +79,15 @@ impl Arena {
     pub fn rewind(&mut self) {
         self.offset = 0;
     }
+
+    /// Reset the bump pointer to a previously recorded offset
+    /// (`used()`), invalidating slices allocated after it. Used by the
+    /// chunked-prefill path to reuse per-layer transient scratch while
+    /// keeping the persistent batch slices allocated before the mark.
+    pub fn rewind_to(&mut self, offset: usize) {
+        debug_assert!(offset <= self.offset);
+        self.offset = offset;
+    }
 }
 
 #[cfg(test)]

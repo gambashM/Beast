@@ -27,11 +27,13 @@ use crate::fp16::f32_to_fp16;
 use crate::gguf_stage2::LoadedStage2;
 use crate::hc::{build_hc_mixes, hc_mix_dim, hc_mixes_from_row, hc_post, hc_pre};
 use crate::kernels::{
-    attn_decode_dispatch, attn_decode_hca_dispatch, axpy_into_dispatch, gemm_resident,
-    gemm_resident_dispatch, gemm_resident_q8k, hc_post_into, hc_post_into_dispatch, hc_pre_into,
-    hc_pre_into_dispatch, kv_append_dispatch, quantize_act_q8k, rmsnorm_into_dispatch,
-    rmsnorm_weighted_into, rmsnorm_weighted_into_dispatch, rope_into, rope_into_dispatch,
-    swiglu_into_dispatch, QuantizedAct, ResidentWeight,
+    attn_decode_batch_dispatch, attn_decode_dispatch, attn_decode_hca_batch_dispatch,
+    attn_decode_hca_dispatch, axpy_into_dispatch, axpy_rows_dispatch, gather_rows_dispatch,
+    gemm_resident, gemm_resident_dispatch, gemm_resident_q8k, hc_post_into, hc_post_into_dispatch,
+    hc_pre_into, hc_pre_into_dispatch, kv_append_dispatch, quantize_act_q8k, rmsnorm_into_dispatch,
+    rmsnorm_weighted_into, rmsnorm_weighted_into_dispatch, rope_batch_dispatch, rope_into,
+    rope_into_dispatch, scatter_block_dispatch, swiglu_into_dispatch, transpose_residual_dispatch,
+    wo_gather_dispatch, QuantizedAct, ResidentWeight,
 };
 use crate::ops::{argmax, rms_norm_weighted, swiglu_clamp, top_k_indices};
 use crate::quant::{dequantize_row, gemm_cpu, QuantType};
@@ -1160,6 +1162,33 @@ pub struct Stage2Runner {
     comp_latent_cache: Option<(usize, usize)>,
 }
 
+/// Maximum chunk size for `step_batch`.
+pub const MAX_BATCH_NT: usize = 256;
+
+/// Arena capacity sized for a full `MAX_BATCH_NT` chunk: persistent
+/// per-token scratch for all `nt` tokens, a full `[nt, vocab]` logits
+/// block, the staged `comp_latent`, and one layer's transient
+/// quantized/gathered activations. The arena buffer itself is pinned
+/// in the residency set, so this also bounds batch scratch memory.
+fn batch_arena_capacity(cfg: &Stage2Config) -> usize {
+    const NT: usize = MAX_BATCH_NT;
+    let per_token = 2 * cfg.hc * cfg.n_embd
+        + 3 * cfg.n_embd
+        + cfg.n_head * cfg.head_dim
+        + cfg.o_groups * cfg.o_lora_rank
+        + cfg.q_lora_rank
+        + cfg.head_dim
+        + 3 * cfg.n_ff
+        + cfg.n_embd
+        + cfg.n_experts
+        + cfg.hc * (cfg.hc + 2);
+    per_token * NT * 4
+        + NT * cfg.vocab * 4
+        + cfg.max_seq * cfg.head_dim * 4
+        + NT * (cfg.n_embd * 8 + cfg.n_ff * 8)
+        + 16 * 1024 * 1024
+}
+
 /// Best-effort residency pin over every resident weight + KV buffer
 /// (expert-stack views deduplicated inside `pin_resident_buffers`).
 /// A device without `MTLResidencySet` support falls back to the previous
@@ -1337,11 +1366,7 @@ impl Stage2Runner {
         let kv_caches = (0..cfg.n_layers)
             .map(|_| ctx.make_buffer_len(cfg.max_seq * cfg.head_dim * 4))
             .collect::<Result<Vec<_>, _>>()?;
-        let arena_capacity = if cfg.n_embd > 512 {
-            64 * 1024 * 1024
-        } else {
-            4 * 1024 * 1024
-        };
+        let arena_capacity = batch_arena_capacity(&cfg);
         let arena = Arena::new(&ctx, arena_capacity)?;
         let output_norm_buf = f32buf(&weights.output_norm)?;
         let output_w = upload(
@@ -1565,11 +1590,7 @@ impl Stage2Runner {
         let kv_caches = (0..cfg.n_layers)
             .map(|_| ctx.make_buffer_len(cfg.max_seq * cfg.head_dim * 4))
             .collect::<Result<Vec<_>, _>>()?;
-        let arena_capacity = if cfg.n_embd > 512 {
-            64 * 1024 * 1024
-        } else {
-            4 * 1024 * 1024
-        };
+        let arena_capacity = batch_arena_capacity(&cfg);
         let arena = Arena::new(&ctx, arena_capacity)?;
         let output_norm_buf = f32buf("output_norm.weight", cfg.n_embd)?;
         let output_w = upload("output.weight", cfg.vocab, cfg.n_embd)?;
@@ -1734,14 +1755,16 @@ impl Stage2Runner {
         y_off: usize,
         cur_q: Option<&QuantizedAct>,
         arena: &mut Arena,
+        m: usize,
     ) -> Result<(), MetalError> {
         if let Some(act) = cur_q {
             if Self::needs_q8k(w) {
+                debug_assert_eq!(act.m, m);
                 return gemm_resident_q8k(batch, w, act, arena, arena_buf, y_off);
             }
         }
         gemm_resident_dispatch(
-            ctx, batch, w, arena_buf, cur_off, 1, arena_buf, y_off, arena,
+            ctx, batch, w, arena_buf, cur_off, m, arena_buf, y_off, arena,
         )
     }
 
@@ -1868,6 +1891,211 @@ impl Stage2Runner {
         )
     }
 
+    /// Batch HC mixes: `rmsnorm(inp) -> hc_fn GEMM` over all `nt`
+    /// tokens in one batch, then affine/sinkhorn per token on the host.
+    /// `inp_slice` holds `[n_embd, hc, nt]`; its rows are contiguous
+    /// `[nt * hc, n_embd]` segments, so the rmsnorm `rows` form applies
+    /// directly and the normed buffer is already `[nt, hc * n_embd]`
+    /// for the `m = nt` GEMM. Returns `(pre, post, comb)` in the
+    /// `[hc, nt]` / `[(dst * hc + src), nt]` kernel layouts.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mixes_batch_tail(
+        ctx: &MetalContext,
+        arena: &mut Arena,
+        cfg: Stage2Config,
+        batch: Batch,
+        inp_slice: crate::arena::ArenaSlice,
+        fn_w: &ResidentWeight,
+        scale: &[f32],
+        base: &[f32],
+        nt: usize,
+    ) -> Result<Mixes3, MetalError> {
+        let (hc, n_embd, eps, hc_eps, sinkhorn_iters) =
+            (cfg.hc, cfg.n_embd, cfg.eps, cfg.hc_eps, cfg.sinkhorn_iters);
+        let arena_buf = arena.buffer().clone();
+        let normed = arena.alloc(nt * hc * n_embd * 4, 16)?;
+        let row = arena.alloc(nt * hc_mix_dim(hc) * 4, 16)?;
+        // One RMS over the whole `[hc, n_embd]` vector per token: the
+        // arena layout `[n_embd, hc, nt]` keeps each token's vector
+        // contiguous (length `hc * n_embd`), so rows = nt.
+        rmsnorm_into_dispatch(
+            &batch,
+            &arena_buf,
+            inp_slice.offset,
+            &arena_buf,
+            normed.offset,
+            hc * n_embd,
+            nt,
+            eps,
+        )?;
+        gemm_resident_dispatch(
+            ctx,
+            &batch,
+            fn_w,
+            &arena_buf,
+            normed.offset,
+            nt,
+            &arena_buf,
+            row.offset,
+            arena,
+        )?;
+        batch.commit()?;
+        let mut bytes = vec![0u8; nt * hc_mix_dim(hc) * 4];
+        ctx.buffer_read(&arena_buf, &mut bytes, row.offset)?;
+        let rows_host: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from_le_bytes(*c)))
+            .collect();
+        let mut pre = vec![0.0f32; hc * nt];
+        let mut post = vec![0.0f32; hc * nt];
+        let mut comb = vec![0.0f32; hc * hc * nt];
+        for t in 0..nt {
+            let mixes = hc_mixes_from_row(
+                &rows_host[t * hc_mix_dim(hc)..(t + 1) * hc_mix_dim(hc)],
+                hc,
+                scale,
+                base,
+                hc_eps,
+                sinkhorn_iters,
+            )?;
+            for h in 0..hc {
+                pre[h * nt + t] = mixes.pre[h];
+                post[h * nt + t] = mixes.post[h];
+            }
+            for dst in 0..hc {
+                for src in 0..hc {
+                    comb[(dst * hc + src) * nt + t] = mixes.comb[dst * hc + src];
+                }
+            }
+        }
+        Ok((pre, post, comb))
+    }
+
+    /// Batch `hc_post` fused with the following FFN mixes (see
+    /// `hc_post_then_mixes`); `nt`-token form.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_post_then_mixes_batch(
+        &mut self,
+        x_slice: crate::arena::ArenaSlice,
+        residual: crate::arena::ArenaSlice,
+        post: crate::arena::ArenaSlice,
+        comb: crate::arena::ArenaSlice,
+        out: crate::arena::ArenaSlice,
+        fn_w: &ResidentWeight,
+        scale: &[f32],
+        base: &[f32],
+        nt: usize,
+    ) -> Result<Mixes3, MetalError> {
+        let arena_buf = self.arena.buffer().clone();
+        let (n_embd, hc) = (self.cfg.n_embd, self.cfg.hc);
+        let batch = Batch::begin(&self.ctx)?;
+        hc_post_into_dispatch(
+            &batch,
+            &arena_buf,
+            x_slice.offset,
+            &arena_buf,
+            residual.offset,
+            &arena_buf,
+            post.offset,
+            &arena_buf,
+            comb.offset,
+            &arena_buf,
+            out.offset,
+            n_embd,
+            hc,
+            nt,
+        )?;
+        Self::hc_mixes_batch_tail(
+            &self.ctx,
+            &mut self.arena,
+            self.cfg,
+            batch,
+            out,
+            fn_w,
+            scale,
+            base,
+            nt,
+        )
+    }
+
+    /// `gemm_resident` from an arena f32 slice for `nt` rows, converting
+    /// to BF16 bytes when the weight is BF16 (real indexer path).
+    fn gemm_resident_from_f32_batch(
+        &mut self,
+        w: &ResidentWeight,
+        x_off: usize,
+        y_off: usize,
+        n_cols: usize,
+        nt: usize,
+    ) -> Result<(), MetalError> {
+        if w.wt == QuantType::BF16 {
+            let arena_buf = self.arena.buffer().clone();
+            let xv = self.read_f32(&arena_buf, x_off, nt * n_cols)?;
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|&v| crate::fp16::f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            let scratch = self.arena.alloc(xb.len(), 16)?;
+            self.ctx.buffer_write(&arena_buf, &xb, scratch.offset)?;
+            gemm_resident(
+                &self.ctx,
+                w,
+                &arena_buf,
+                scratch.offset,
+                nt,
+                &arena_buf,
+                y_off,
+                &mut self.arena,
+            )
+        } else {
+            gemm_resident(
+                &self.ctx,
+                w,
+                &self.arena.buffer().clone(),
+                x_off,
+                nt,
+                &self.arena.buffer().clone(),
+                y_off,
+                &mut self.arena,
+            )
+        }
+    }
+
+    /// Build a `StepOutput` from one token's full logits via the GPU
+    /// top-k (same construction as the tail of `step_impl`).
+    fn step_output_from_logits(
+        &self,
+        logits: &[f32],
+        k: usize,
+        compute_us: u64,
+        topk_us: u64,
+        timing: StepTiming,
+    ) -> Result<StepOutput, MetalError> {
+        let t_topk = Instant::now();
+        let (ids, values) = crate::kernels::topk(&self.ctx, logits, k)?;
+        let topk_us = topk_us.max(t_topk.elapsed().as_micros() as u64);
+        let selected_token = ids
+            .first()
+            .copied()
+            .unwrap_or_else(|| argmax(logits).unwrap_or(0));
+        let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = logits.iter().map(|&v| (v - m).exp()).sum();
+        let lse = m + sum.ln();
+        let logprobs: Vec<f32> = ids.iter().map(|&i| logits[i as usize] - lse).collect();
+        Ok(StepOutput {
+            selected_token,
+            ids,
+            logits: values,
+            logprobs,
+            full_logits: Some(logits.to_vec()),
+            compute_us,
+            topk_us,
+            timing,
+        })
+    }
+
     /// One decode step. `pos` must equal `kv_len()` (or 0 to reset first).
     /// HCA configs require `hca` (one Layer-20 comp row per token at
     /// ratio 1); window configs require `hca == None`.
@@ -1955,6 +2183,1030 @@ impl Stage2Runner {
             pre_prev_in,
         )?;
         Ok((out, trace))
+    }
+
+    /// Chunked prefill: `nt` consecutive tokens starting at
+    /// `pos == kv_len()`, in one batched forward.
+    ///
+    /// Layouts: `hidden` is token-major `[nt, n_embd]`;
+    /// `hc_residual` (when supplied) is token-major
+    /// `[nt, hc, n_embd]`; `pre_prev_in` is `[hc, nt]`
+    /// (`weights[h * nt + t]`, the `hc_pre` kernel layout) holding
+    /// one first-layer pre-mix per token; `hca.rows` is `[nt,
+    /// comp_dim]` and `hca.topk32` is the *union* over the batch
+    /// (per-token visibility `j < pos + 1` is enforced by the
+    /// attention kernel / indexer scoring).
+    ///
+    /// `return_all_logits == true` computes the LM head for every
+    /// token (`outputs[b].full_logits` is `Some`); `false` runs the
+    /// head only for token `nt - 1` (earlier outputs have empty
+    /// `ids`/`logits`/`logprobs` and `full_logits == None`).
+    ///
+    /// `nt == 1` delegates to `step_with_pre_prev` untouched.
+    /// `nt > 1` without `pre_prev_in` falls back to `nt` sequential
+    /// `step_impl` calls: layer 0's pre for token `b` is token
+    /// `b - 1`'s last-layer FFN pre-mix, which only exists after
+    /// token `b - 1` has run, so a layer-batched forward cannot
+    /// know it ahead of time. With `pre_prev_in` covering all `nt`
+    /// tokens the batched path runs: dense projections as `m = nt`
+    /// GEMMs, causal attention in one command buffer per phase,
+    /// routed experts grouped by `expert_id`, and `nt`-token
+    /// `hc_pre`/`hc_post`/mixes. `self.pre_prev` ends as the last
+    /// token's last-layer FFN pre-mix and `kv_len` advances by `nt`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        nt: usize,
+        k: usize,
+        return_all_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+        pre_prev_in: Option<&[f32]>,
+    ) -> Result<Vec<StepOutput>, MetalError> {
+        let cfg = self.cfg;
+        if nt == 0 || nt > MAX_BATCH_NT {
+            return Err(MetalError::invalid(format!(
+                "step_batch: nt {nt} out of range 1..={MAX_BATCH_NT}"
+            )));
+        }
+        if nt == 1 {
+            return Ok(vec![self.step_with_pre_prev(
+                hidden,
+                hc_residual,
+                pos,
+                k,
+                return_all_logits,
+                hca,
+                pre_prev_in,
+            )?]);
+        }
+        if pre_prev_in.is_none() {
+            // Sequential fallback (see the doc comment): each token
+            // chains its layer-0 pre from the previous token through
+            // `self.pre_prev`, exactly as `step` does.
+            let comp_dim = if cfg.hca {
+                hca.ok_or_else(|| MetalError::invalid("step_batch: HCA config needs HcaStep"))?
+                    .comp_dim
+            } else {
+                0
+            };
+            let mut outputs = Vec::with_capacity(nt);
+            for b in 0..nt {
+                let hidden_b = &hidden[b * cfg.n_embd..(b + 1) * cfg.n_embd];
+                let resid_b =
+                    hc_residual.map(|r| &r[b * cfg.hc * cfg.n_embd..(b + 1) * cfg.hc * cfg.n_embd]);
+                let hca_b = hca.map(|step| HcaStep {
+                    rows: &step.rows[b * comp_dim..(b + 1) * comp_dim],
+                    comp_dim: step.comp_dim,
+                    topk32: step.topk32,
+                    cand: step.cand,
+                });
+                let mut out = self.step_impl(
+                    hidden_b,
+                    resid_b,
+                    pos + b,
+                    k,
+                    return_all_logits || b + 1 == nt,
+                    hca_b.as_ref(),
+                    None,
+                    None,
+                )?;
+                if !return_all_logits && b + 1 < nt {
+                    out.ids.clear();
+                    out.logits.clear();
+                    out.logprobs.clear();
+                    out.full_logits = None;
+                }
+                outputs.push(out);
+            }
+            return Ok(outputs);
+        }
+        self.step_batch_impl(
+            hidden,
+            hc_residual,
+            pos,
+            nt,
+            k,
+            return_all_logits,
+            hca,
+            pre_prev_in,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_impl(
+        &mut self,
+        hidden: &[f32],
+        hc_residual: Option<&[f32]>,
+        pos: usize,
+        nt: usize,
+        k: usize,
+        return_all_logits: bool,
+        hca: Option<&HcaStep<'_>>,
+        pre_prev_in: Option<&[f32]>,
+    ) -> Result<Vec<StepOutput>, MetalError> {
+        let t0 = Instant::now();
+        let mut timing = StepTiming::default();
+        macro_rules! add_us {
+            ($field:ident, $start:ident) => {
+                timing.$field += $start.elapsed().as_micros() as u64;
+            };
+        }
+        let cfg = self.cfg;
+        let pre_prev_in = pre_prev_in.ok_or_else(|| {
+            MetalError::invalid("step_batch_impl: pre_prev_in required for nt > 1")
+        })?;
+        if pre_prev_in.len() != nt * cfg.hc {
+            return Err(MetalError::bad_shape(
+                "step_batch pre_prev_in",
+                pre_prev_in.len(),
+                nt * cfg.hc,
+            ));
+        }
+        if hidden.len() != nt * cfg.n_embd {
+            return Err(MetalError::bad_shape(
+                "step_batch hidden",
+                hidden.len(),
+                nt * cfg.n_embd,
+            ));
+        }
+        if let Some(r) = hc_residual {
+            if r.len() != nt * cfg.hc * cfg.n_embd {
+                return Err(MetalError::bad_shape(
+                    "step_batch hc_residual",
+                    r.len(),
+                    nt * cfg.hc * cfg.n_embd,
+                ));
+            }
+        }
+        if k == 0 || k > 16 {
+            return Err(MetalError::invalid("step_batch: k must be 1..=16"));
+        }
+        if pos == 0 && self.next_pos != 0 {
+            self.reset();
+        }
+        if pos != self.next_pos {
+            return Err(MetalError::invalid(format!(
+                "step_batch: pos {pos} != kv_len {}",
+                self.next_pos
+            )));
+        }
+        if pos + nt > cfg.max_seq {
+            return Err(MetalError::invalid("step_batch: pos + nt > max_seq"));
+        }
+        self.arena.rewind();
+        let arena_buf = self.arena.buffer().clone();
+        // HCA comp rows: append the whole chunk first; per-token
+        // visibility is enforced by the batch attention kernel.
+        let mut comp_latent = None;
+        let mut comp_dim = 0usize;
+        let mut n_comp_total = 0usize;
+        if cfg.hca {
+            let step =
+                hca.ok_or_else(|| MetalError::invalid("step_batch: HCA config needs HcaStep"))?;
+            if step.comp_dim != cfg.head_dim + cfg.indexer_head_dim
+                || step.rows.len() != nt * step.comp_dim
+            {
+                return Err(MetalError::invalid(
+                    "step_batch: HCA step comp_dim/rows mismatch",
+                ));
+            }
+            comp_dim = step.comp_dim;
+            self.hca_comp.extend_from_slice(step.rows);
+            n_comp_total = self.hca_comp.len() / comp_dim;
+            let slice = self.arena.alloc(n_comp_total * cfg.head_dim * 4, 16)?;
+            let latent: Vec<f32> = (0..n_comp_total)
+                .flat_map(|j| self.hca_comp[j * comp_dim..j * comp_dim + cfg.head_dim].to_vec())
+                .collect();
+            self.write_f32(&arena_buf, slice.offset, &latent)?;
+            self.comp_latent_cache = Some((slice.offset, n_comp_total));
+            comp_latent = Some(slice);
+        }
+        // Residual source (token-major) for the transpose below,
+        // allocated before the persistent batch slices.
+        let resid_src = match hc_residual {
+            Some(r) => {
+                let s = self.arena_alloc(nt * cfg.hc * cfg.n_embd)?;
+                self.write_f32(&arena_buf, s.offset, r)?;
+                Some(s)
+            }
+            None => None,
+        };
+        // Persistent batch scratch (all `nt`-row forms). `comp_latent`
+        // and `resid_src` were allocated above, before these slices.
+        let inp = self.arena_alloc(nt * cfg.hc * cfg.n_embd)?;
+        let inp2 = self.arena_alloc(nt * cfg.hc * cfg.n_embd)?;
+        let cur = self.arena_alloc(nt * cfg.n_embd)?;
+        let attn_out = self.arena_alloc(nt * cfg.n_embd)?;
+        let gate = self.arena_alloc(nt * cfg.n_ff)?;
+        let up = self.arena_alloc(nt * cfg.n_ff)?;
+        let act = self.arena_alloc(nt * cfg.n_ff)?;
+        // `down` doubles as the moe_out accumulator (shared down,
+        // then routed `axpy_rows` additions).
+        let down = self.arena_alloc(nt * cfg.n_embd)?;
+        let attn_raw = self.arena_alloc(nt * cfg.n_head * cfg.head_dim)?;
+        let oa2d = self.arena_alloc(nt * cfg.o_groups * cfg.o_lora_rank)?;
+        let qr = self.arena_alloc(nt * cfg.q_lora_rank)?;
+        let kv_row = self.arena_alloc(nt * cfg.head_dim)?;
+        let router_logits = self.arena_alloc(nt * cfg.n_experts)?;
+        let pre_s = self.arena_alloc(cfg.hc * nt)?;
+        let post_s = self.arena_alloc(cfg.hc * nt)?;
+        let comb_s = self.arena_alloc(cfg.hc * cfg.hc * nt)?;
+        if let Some(s) = resid_src {
+            transpose_residual_dispatch(
+                &self.ctx, &arena_buf, s.offset, &arena_buf, inp.offset, cfg.n_embd, cfg.hc, nt,
+            )?;
+        } else {
+            // [n_embd, hc, nt] directly from token-major hidden:
+            // element (e, h, t) lives at e + h * n_embd + t * hc * n_embd.
+            let residual: Vec<f32> = (0..nt)
+                .flat_map(|t| {
+                    (0..cfg.hc).flat_map(move |_| {
+                        hidden[t * cfg.n_embd..(t + 1) * cfg.n_embd].iter().copied()
+                    })
+                })
+                .collect();
+            self.write_f32(&arena_buf, inp.offset, &residual)?;
+        }
+        let base = self.arena.used();
+        let router_biases: Vec<Vec<f32>> = self
+            .resident
+            .iter()
+            .map(|l| l.router_bias.clone())
+            .collect();
+        let kq_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let mut caches_all: Vec<f32> = Vec::with_capacity(nt * cfg.n_rot);
+        for b in 0..nt {
+            caches_all.extend_from_slice(&rope_cache_cfg(&cfg, pos + b));
+        }
+        let mut pre_prev_all: Vec<f32> = pre_prev_in.to_vec();
+        let mut last_ffn_pre_all: Vec<f32> = Vec::new();
+        let mut indexer_topk: Option<Vec<Vec<u32>>> = None;
+
+        for li in 0..self.resident.len() {
+            if li > 0 {
+                self.arena.rewind_to(base);
+            }
+            let layer = self.resident[li].clone();
+            let kv_cache = self.kv_caches[li].clone();
+            let hc_phase = Instant::now();
+            let (attn_pre, attn_post, attn_comb) = Self::hc_mixes_batch_tail(
+                &self.ctx,
+                &mut self.arena,
+                cfg,
+                Batch::begin(&self.ctx)?,
+                inp,
+                &layer.hc_attn_fn,
+                &layer.hc_attn_scale,
+                &layer.hc_attn_base,
+                nt,
+            )?;
+            self.write_f32(&arena_buf, post_s.offset, &attn_post)?;
+            self.write_f32(&arena_buf, comb_s.offset, &attn_comb)?;
+            self.write_f32(&arena_buf, pre_s.offset, &pre_prev_all)?;
+            add_us!(hc_us, hc_phase);
+            let attn_phase = Instant::now();
+            let attn_batch = Batch::begin(&self.ctx)?;
+            hc_pre_into_dispatch(
+                &attn_batch,
+                &arena_buf,
+                inp.offset,
+                &arena_buf,
+                pre_s.offset,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                cfg.hc,
+                nt,
+            )?;
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
+                &arena_buf,
+                cur.offset,
+                &layer.attn_norm,
+                0,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                nt,
+                cfg.eps,
+            )?;
+            gemm_resident_dispatch(
+                &self.ctx,
+                &attn_batch,
+                &layer.q_a,
+                &arena_buf,
+                cur.offset,
+                nt,
+                &arena_buf,
+                qr.offset,
+                &mut self.arena,
+            )?;
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
+                &arena_buf,
+                qr.offset,
+                &layer.q_a_norm,
+                0,
+                &arena_buf,
+                qr.offset,
+                cfg.q_lora_rank,
+                nt,
+                cfg.eps,
+            )?;
+            gemm_resident_dispatch(
+                &self.ctx,
+                &attn_batch,
+                &layer.q_b,
+                &arena_buf,
+                qr.offset,
+                nt,
+                &arena_buf,
+                attn_raw.offset,
+                &mut self.arena,
+            )?;
+            rope_batch_dispatch(
+                &self.ctx,
+                &attn_batch,
+                &arena_buf,
+                attn_raw.offset,
+                cfg.head_dim,
+                cfg.n_head,
+                cfg.head_dim - cfg.n_rot,
+                cfg.n_rot,
+                &caches_all,
+                false,
+                &mut self.arena,
+            )?;
+            gemm_resident_dispatch(
+                &self.ctx,
+                &attn_batch,
+                &layer.attn_kv,
+                &arena_buf,
+                cur.offset,
+                nt,
+                &arena_buf,
+                kv_row.offset,
+                &mut self.arena,
+            )?;
+            rmsnorm_weighted_into_dispatch(
+                &attn_batch,
+                &arena_buf,
+                kv_row.offset,
+                &layer.kv_a_norm,
+                0,
+                &arena_buf,
+                kv_row.offset,
+                cfg.head_dim,
+                nt,
+                cfg.eps,
+            )?;
+            rope_batch_dispatch(
+                &self.ctx,
+                &attn_batch,
+                &arena_buf,
+                kv_row.offset,
+                cfg.head_dim,
+                1,
+                cfg.head_dim - cfg.n_rot,
+                cfg.n_rot,
+                &caches_all,
+                false,
+                &mut self.arena,
+            )?;
+            for b in 0..nt {
+                kv_append_dispatch(
+                    &attn_batch,
+                    &arena_buf,
+                    kv_row.offset + b * cfg.head_dim * 4,
+                    &kv_cache,
+                    0,
+                    pos + b,
+                    cfg.head_dim,
+                    true,
+                )?;
+            }
+            attn_batch.commit()?;
+            if cfg.hca {
+                let comp_slice = comp_latent.expect("HCA comp staged");
+                let step = hca.expect("validated above");
+                if li == cfg.indexer_layer {
+                    let (idx_qb, idx_proj) = match (&layer.idx_qb, &layer.idx_proj) {
+                        (Some(a), Some(b)) => (a, b),
+                        _ => {
+                            return Err(MetalError::invalid(
+                                "step_batch: indexer layer missing resident idx weights",
+                            ))
+                        }
+                    };
+                    let iq = self.arena_alloc(nt * cfg.indexer_n_head * cfg.indexer_head_dim)?;
+                    self.gemm_resident_from_f32_batch(
+                        idx_qb,
+                        qr.offset,
+                        iq.offset,
+                        cfg.q_lora_rank,
+                        nt,
+                    )?;
+                    rope_batch_dispatch(
+                        &self.ctx,
+                        &self.ctx,
+                        &arena_buf,
+                        iq.offset,
+                        cfg.indexer_head_dim,
+                        cfg.indexer_n_head,
+                        cfg.indexer_head_dim - cfg.n_rot,
+                        cfg.n_rot,
+                        &caches_all,
+                        false,
+                        &mut self.arena,
+                    )?;
+                    let iw = self.arena_alloc(nt * cfg.indexer_n_head)?;
+                    self.gemm_resident_from_f32_batch(
+                        idx_proj, cur.offset, iw.offset, cfg.n_embd, nt,
+                    )?;
+                    let mut iw_host =
+                        self.read_f32(&arena_buf, iw.offset, nt * cfg.indexer_n_head)?;
+                    let scale = 1.0 / ((cfg.indexer_n_head * cfg.indexer_head_dim) as f32).sqrt();
+                    for v in iw_host.iter_mut() {
+                        *v *= scale;
+                    }
+                    let iq_host = self.read_f32(
+                        &arena_buf,
+                        iq.offset,
+                        nt * cfg.indexer_n_head * cfg.indexer_head_dim,
+                    )?;
+                    let mut per_token: Vec<Vec<u32>> = Vec::with_capacity(nt);
+                    for b in 0..nt {
+                        let visible = (pos + b + 1).min(n_comp_total);
+                        let mut scores = vec![f32::NEG_INFINITY; n_comp_total];
+                        let iq_b = &iq_host[b * cfg.indexer_n_head * cfg.indexer_head_dim
+                            ..(b + 1) * cfg.indexer_n_head * cfg.indexer_head_dim];
+                        for j in 0..visible {
+                            let krow =
+                                &self.hca_comp[j * comp_dim + cfg.head_dim..(j + 1) * comp_dim];
+                            let mut s = 0.0f32;
+                            for h in 0..cfg.indexer_n_head {
+                                let mut d = 0.0f32;
+                                for (a, bb) in krow.iter().zip(
+                                    &iq_b[h * cfg.indexer_head_dim..(h + 1) * cfg.indexer_head_dim],
+                                ) {
+                                    d += a * bb;
+                                }
+                                s += d.max(0.0) * iw_host[b * cfg.indexer_n_head + h];
+                            }
+                            scores[j] = s;
+                        }
+                        if !step.cand.is_empty() {
+                            for (j, s) in scores.iter_mut().enumerate().take(n_comp_total) {
+                                if !step.cand.contains(
+                                    &(j as u32 / crate::transport::HCA_CAND_BLOCK_SIZE as u32),
+                                ) {
+                                    *s = f32::NEG_INFINITY;
+                                }
+                            }
+                        }
+                        let tk = top_k_indices(&scores, cfg.indexer_top_k.min(n_comp_total));
+                        per_token.push(tk);
+                    }
+                    indexer_topk = Some(per_token);
+                }
+                let sel_ids_union: &[u32] = if li < cfg.indexer_layer {
+                    step.topk32
+                } else {
+                    &[]
+                };
+                let mut sel = vec![0u32; nt * n_comp_total];
+                for b in 0..nt {
+                    if li < cfg.indexer_layer {
+                        for &id in sel_ids_union {
+                            if (id as usize) < n_comp_total {
+                                sel[b * n_comp_total + id as usize] = 1;
+                            }
+                        }
+                    } else {
+                        let topk_b = &indexer_topk
+                            .as_ref()
+                            .expect("indexer layer precedes this layer")[b];
+                        for &id in topk_b {
+                            if (id as usize) < n_comp_total {
+                                sel[b * n_comp_total + id as usize] = 1;
+                            }
+                        }
+                    }
+                }
+                let sel_slice = self.arena.alloc(nt * n_comp_total * 4, 16)?;
+                self.ctx.buffer_write(
+                    &arena_buf,
+                    &crate::context::u32_bytes(&sel),
+                    sel_slice.offset,
+                )?;
+                let dec_batch = Batch::begin(&self.ctx)?;
+                attn_decode_hca_batch_dispatch(
+                    &dec_batch,
+                    &arena_buf,
+                    attn_raw.offset,
+                    &kv_cache,
+                    0,
+                    &arena_buf,
+                    comp_slice.offset,
+                    &arena_buf,
+                    sel_slice.offset,
+                    &layer.sinks,
+                    0,
+                    &arena_buf,
+                    attn_raw.offset,
+                    cfg.n_head,
+                    cfg.head_dim,
+                    nt,
+                    pos,
+                    cfg.n_swa,
+                    kq_scale,
+                    n_comp_total,
+                )?;
+                dec_batch.commit()?;
+            } else {
+                let dec_batch = Batch::begin(&self.ctx)?;
+                attn_decode_batch_dispatch(
+                    &dec_batch,
+                    &arena_buf,
+                    attn_raw.offset,
+                    &kv_cache,
+                    0,
+                    &layer.sinks,
+                    0,
+                    &arena_buf,
+                    attn_raw.offset,
+                    cfg.n_head,
+                    cfg.head_dim,
+                    nt,
+                    pos,
+                    cfg.n_swa,
+                    kq_scale,
+                )?;
+                dec_batch.commit()?;
+            }
+            let hpg = cfg.n_head / cfg.o_groups;
+            let oa_g = self.arena_alloc(nt * hpg * cfg.head_dim)?;
+            let oa_g_out = self.arena_alloc(nt * cfg.o_lora_rank)?;
+            let wo_batch = Batch::begin(&self.ctx)?;
+            rope_batch_dispatch(
+                &self.ctx,
+                &wo_batch,
+                &arena_buf,
+                attn_raw.offset,
+                cfg.head_dim,
+                cfg.n_head,
+                cfg.head_dim - cfg.n_rot,
+                cfg.n_rot,
+                &caches_all,
+                true,
+                &mut self.arena,
+            )?;
+            for g in 0..cfg.o_groups {
+                wo_gather_dispatch(
+                    &wo_batch,
+                    &arena_buf,
+                    attn_raw.offset,
+                    &arena_buf,
+                    oa_g.offset,
+                    cfg.n_head,
+                    cfg.head_dim,
+                    nt,
+                    hpg,
+                    g,
+                )?;
+                let mut wo_a_g = layer.wo_a.clone();
+                wo_a_g.n_rows = cfg.o_lora_rank;
+                wo_a_g.byte_offset +=
+                    g as u64 * cfg.o_lora_rank as u64 * layer.wo_a.row_bytes() as u64;
+                gemm_resident_dispatch(
+                    &self.ctx,
+                    &wo_batch,
+                    &wo_a_g,
+                    &arena_buf,
+                    oa_g.offset,
+                    nt,
+                    &arena_buf,
+                    oa_g_out.offset,
+                    &mut self.arena,
+                )?;
+                scatter_block_dispatch(
+                    &wo_batch,
+                    &arena_buf,
+                    oa_g_out.offset,
+                    &arena_buf,
+                    oa2d.offset,
+                    cfg.o_lora_rank,
+                    nt,
+                    cfg.o_groups * cfg.o_lora_rank,
+                    g * cfg.o_lora_rank,
+                )?;
+            }
+            gemm_resident_dispatch(
+                &self.ctx,
+                &wo_batch,
+                &layer.wo_b,
+                &arena_buf,
+                oa2d.offset,
+                nt,
+                &arena_buf,
+                attn_out.offset,
+                &mut self.arena,
+            )?;
+            wo_batch.commit()?;
+            add_us!(attn_us, attn_phase);
+            let hc_phase = Instant::now();
+            let (ffn_pre, ffn_post, ffn_comb) = self.hc_post_then_mixes_batch(
+                attn_out,
+                inp,
+                post_s,
+                comb_s,
+                inp2,
+                &layer.hc_ffn_fn,
+                &layer.hc_ffn_scale,
+                &layer.hc_ffn_base,
+                nt,
+            )?;
+            self.write_f32(&arena_buf, pre_s.offset, &attn_pre)?;
+            let ffn_batch = Batch::begin(&self.ctx)?;
+            hc_pre_into_dispatch(
+                &ffn_batch,
+                &arena_buf,
+                inp2.offset,
+                &arena_buf,
+                pre_s.offset,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                cfg.hc,
+                nt,
+            )?;
+            rmsnorm_weighted_into_dispatch(
+                &ffn_batch,
+                &arena_buf,
+                cur.offset,
+                &layer.ffn_norm,
+                0,
+                &arena_buf,
+                cur.offset,
+                cfg.n_embd,
+                nt,
+                cfg.eps,
+            )?;
+            ffn_batch.commit()?;
+            add_us!(hc_us, hc_phase);
+            let router_phase = Instant::now();
+            let router_batch = Batch::begin(&self.ctx)?;
+            gemm_resident_dispatch(
+                &self.ctx,
+                &router_batch,
+                &layer.router,
+                &arena_buf,
+                cur.offset,
+                nt,
+                &arena_buf,
+                router_logits.offset,
+                &mut self.arena,
+            )?;
+            router_batch.commit()?;
+            let logits_host =
+                self.read_f32(&arena_buf, router_logits.offset, nt * cfg.n_experts)?;
+            let mut routed_sel: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(nt);
+            for b in 0..nt {
+                let sel = route_from_logits(
+                    &logits_host[b * cfg.n_experts..(b + 1) * cfg.n_experts],
+                    &router_biases[li],
+                    cfg.n_expert_used,
+                    cfg.expert_weights_scale,
+                );
+                routed_sel.push(sel);
+            }
+            add_us!(router_us, router_phase);
+            let shared_phase = Instant::now();
+            let any_q8k = Self::needs_q8k(&layer.gate_shexp)
+                || Self::needs_q8k(&layer.up_shexp)
+                || routed_sel.iter().any(|(experts, _)| {
+                    experts.iter().any(|&e| {
+                        let (g, u, _) = &layer.experts[e as usize];
+                        Self::needs_q8k(g) || Self::needs_q8k(u)
+                    })
+                });
+            let shared_batch = Batch::begin(&self.ctx)?;
+            let cur_q = if any_q8k {
+                Some(quantize_act_q8k(
+                    &shared_batch,
+                    &arena_buf,
+                    cur.offset,
+                    cfg.n_embd,
+                    nt,
+                    &mut self.arena,
+                )?)
+            } else {
+                None
+            };
+            Self::gemm_from_cur_batch(
+                &self.ctx,
+                &shared_batch,
+                &layer.gate_shexp,
+                &arena_buf,
+                cur.offset,
+                gate.offset,
+                cur_q.as_ref(),
+                &mut self.arena,
+                nt,
+            )?;
+            Self::gemm_from_cur_batch(
+                &self.ctx,
+                &shared_batch,
+                &layer.up_shexp,
+                &arena_buf,
+                cur.offset,
+                up.offset,
+                cur_q.as_ref(),
+                &mut self.arena,
+                nt,
+            )?;
+            swiglu_into_dispatch(
+                &shared_batch,
+                &arena_buf,
+                gate.offset,
+                &arena_buf,
+                up.offset,
+                &arena_buf,
+                act.offset,
+                nt * cfg.n_ff,
+                cfg.swiglu_limit,
+            )?;
+            gemm_resident_dispatch(
+                &self.ctx,
+                &shared_batch,
+                &layer.down_shexp,
+                &arena_buf,
+                act.offset,
+                nt,
+                &arena_buf,
+                down.offset,
+                &mut self.arena,
+            )?;
+            shared_batch.commit()?;
+            add_us!(shared_us, shared_phase);
+            let routed_phase = Instant::now();
+            // Routed experts grouped by expert_id: each unique
+            // expert runs one `m = subgroup` gate/up/down over its
+            // tokens' gathered `cur` rows, then `axpy_rows` adds
+            // each token's weighted contribution back into `down`.
+            let mut groups: std::collections::BTreeMap<u32, Vec<(usize, f32)>> =
+                std::collections::BTreeMap::new();
+            for (b, (experts, ew)) in routed_sel.iter().enumerate() {
+                for (&e, &w) in experts.iter().zip(ew.iter()) {
+                    groups.entry(e).or_default().push((b, w));
+                }
+            }
+            let cur_sub = self.arena_alloc(nt * cfg.n_embd)?;
+            let gate_sub = self.arena_alloc(nt * cfg.n_ff)?;
+            let up_sub = self.arena_alloc(nt * cfg.n_ff)?;
+            let act_sub = self.arena_alloc(nt * cfg.n_ff)?;
+            let down_sub = self.arena_alloc(nt * cfg.n_embd)?;
+            // One idx/alpha staging slice per group: kernels run only
+            // at commit, so reusing one slice across groups would let
+            // host writes race earlier encoded kernels.
+            let group_slices: Vec<(crate::arena::ArenaSlice, crate::arena::ArenaSlice)> = (0
+                ..groups.len())
+                .map(|_| Ok((self.arena.alloc(nt * 4, 16)?, self.arena.alloc(nt * 4, 16)?)))
+                .collect::<Result<_, MetalError>>()?;
+            let routed_batch = Batch::begin(&self.ctx)?;
+            for ((&e, members), (dst_slice, alpha_slice)) in groups.iter().zip(group_slices.iter())
+            {
+                let m = members.len();
+                let idx_bytes: Vec<u8> = members
+                    .iter()
+                    .flat_map(|&(b, _)| (b as u32).to_le_bytes().into_iter())
+                    .collect();
+                self.ctx
+                    .buffer_write(&arena_buf, &idx_bytes, dst_slice.offset)?;
+                gather_rows_dispatch(
+                    &routed_batch,
+                    &arena_buf,
+                    cur.offset,
+                    &arena_buf,
+                    dst_slice.offset,
+                    &arena_buf,
+                    cur_sub.offset,
+                    cfg.n_embd,
+                    m,
+                )?;
+                let sub_q = if Self::needs_q8k(&layer.experts[e as usize].0)
+                    || Self::needs_q8k(&layer.experts[e as usize].1)
+                {
+                    Some(quantize_act_q8k(
+                        &routed_batch,
+                        &arena_buf,
+                        cur_sub.offset,
+                        cfg.n_embd,
+                        m,
+                        &mut self.arena,
+                    )?)
+                } else {
+                    None
+                };
+                let (g_w, u_w, d_w) = &layer.experts[e as usize];
+                Self::gemm_from_cur_batch(
+                    &self.ctx,
+                    &routed_batch,
+                    g_w,
+                    &arena_buf,
+                    cur_sub.offset,
+                    gate_sub.offset,
+                    sub_q.as_ref(),
+                    &mut self.arena,
+                    m,
+                )?;
+                Self::gemm_from_cur_batch(
+                    &self.ctx,
+                    &routed_batch,
+                    u_w,
+                    &arena_buf,
+                    cur_sub.offset,
+                    up_sub.offset,
+                    sub_q.as_ref(),
+                    &mut self.arena,
+                    m,
+                )?;
+                swiglu_into_dispatch(
+                    &routed_batch,
+                    &arena_buf,
+                    gate_sub.offset,
+                    &arena_buf,
+                    up_sub.offset,
+                    &arena_buf,
+                    act_sub.offset,
+                    m * cfg.n_ff,
+                    cfg.swiglu_limit,
+                )?;
+                gemm_resident_dispatch(
+                    &self.ctx,
+                    &routed_batch,
+                    d_w,
+                    &arena_buf,
+                    act_sub.offset,
+                    m,
+                    &arena_buf,
+                    down_sub.offset,
+                    &mut self.arena,
+                )?;
+                let alpha_bytes: Vec<u8> =
+                    members.iter().flat_map(|&(_, w)| w.to_le_bytes()).collect();
+                self.ctx
+                    .buffer_write(&arena_buf, &alpha_bytes, alpha_slice.offset)?;
+                axpy_rows_dispatch(
+                    &routed_batch,
+                    &arena_buf,
+                    down_sub.offset,
+                    &arena_buf,
+                    down.offset,
+                    &arena_buf,
+                    alpha_slice.offset,
+                    &arena_buf,
+                    dst_slice.offset,
+                    cfg.n_embd,
+                    m,
+                )?;
+            }
+            routed_batch.commit()?;
+            add_us!(routed_us, routed_phase);
+            let hc_phase = Instant::now();
+            self.write_f32(&arena_buf, post_s.offset, &ffn_post)?;
+            self.write_f32(&arena_buf, comb_s.offset, &ffn_comb)?;
+            if li + 1 != self.resident.len() {
+                hc_post_into_dispatch(
+                    &self.ctx,
+                    &arena_buf,
+                    down.offset,
+                    &arena_buf,
+                    inp2.offset,
+                    &arena_buf,
+                    post_s.offset,
+                    &arena_buf,
+                    comb_s.offset,
+                    &arena_buf,
+                    inp.offset,
+                    cfg.n_embd,
+                    cfg.hc,
+                    nt,
+                )?;
+            }
+            add_us!(hc_us, hc_phase);
+            pre_prev_all = ffn_pre.clone();
+            last_ffn_pre_all = ffn_pre;
+        }
+        let hc_phase = Instant::now();
+        self.write_f32(&arena_buf, pre_s.offset, &last_ffn_pre_all)?;
+        let head_batch = Batch::begin(&self.ctx)?;
+        hc_post_into_dispatch(
+            &head_batch,
+            &arena_buf,
+            down.offset,
+            &arena_buf,
+            inp2.offset,
+            &arena_buf,
+            post_s.offset,
+            &arena_buf,
+            comb_s.offset,
+            &arena_buf,
+            inp.offset,
+            cfg.n_embd,
+            cfg.hc,
+            nt,
+        )?;
+        hc_pre_into_dispatch(
+            &head_batch,
+            &arena_buf,
+            inp.offset,
+            &arena_buf,
+            pre_s.offset,
+            &arena_buf,
+            cur.offset,
+            cfg.n_embd,
+            cfg.hc,
+            nt,
+        )?;
+        rmsnorm_weighted_into_dispatch(
+            &head_batch,
+            &arena_buf,
+            cur.offset,
+            &self.output_norm,
+            0,
+            &arena_buf,
+            cur.offset,
+            cfg.n_embd,
+            nt,
+            cfg.eps,
+        )?;
+        head_batch.commit()?;
+        add_us!(hc_us, hc_phase);
+        let head_phase = Instant::now();
+        let compute_us = t0.elapsed().as_micros() as u64;
+        let mut outputs: Vec<StepOutput> = Vec::with_capacity(nt);
+        if return_all_logits {
+            let logits_slice = self.arena_alloc(nt * cfg.vocab)?;
+            gemm_resident(
+                &self.ctx,
+                &self.output,
+                &arena_buf,
+                cur.offset,
+                nt,
+                &arena_buf,
+                logits_slice.offset,
+                &mut self.arena,
+            )?;
+            let all_logits = self.read_f32(&arena_buf, logits_slice.offset, nt * cfg.vocab)?;
+            add_us!(head_us, head_phase);
+            for b in 0..nt {
+                outputs.push(self.step_output_from_logits(
+                    &all_logits[b * cfg.vocab..(b + 1) * cfg.vocab],
+                    k,
+                    compute_us,
+                    0,
+                    timing,
+                )?);
+            }
+        } else {
+            let logits_slice = self.arena_alloc(cfg.vocab)?;
+            gemm_resident(
+                &self.ctx,
+                &self.output,
+                &arena_buf,
+                cur.offset + (nt - 1) * cfg.n_embd * 4,
+                1,
+                &arena_buf,
+                logits_slice.offset,
+                &mut self.arena,
+            )?;
+            let last_logits = self.read_f32(&arena_buf, logits_slice.offset, cfg.vocab)?;
+            add_us!(head_us, head_phase);
+            for _ in 0..nt - 1 {
+                outputs.push(StepOutput {
+                    selected_token: 0,
+                    ids: Vec::new(),
+                    logits: Vec::new(),
+                    logprobs: Vec::new(),
+                    full_logits: None,
+                    compute_us: 0,
+                    topk_us: 0,
+                    timing: StepTiming::default(),
+                });
+            }
+            outputs.push(self.step_output_from_logits(&last_logits, k, compute_us, 0, timing)?);
+        }
+        self.pre_prev = Some(
+            (0..cfg.hc)
+                .map(|h| last_ffn_pre_all[h * nt + nt - 1])
+                .collect(),
+        );
+        self.next_pos += nt;
+        Ok(outputs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2555,6 +3807,7 @@ impl Stage2Runner {
                 gate.offset,
                 cur_q.as_ref(),
                 &mut self.arena,
+                1,
             )?;
             Self::gemm_from_cur_batch(
                 &self.ctx,
@@ -2565,6 +3818,7 @@ impl Stage2Runner {
                 up.offset,
                 cur_q.as_ref(),
                 &mut self.arena,
+                1,
             )?;
             swiglu_into_dispatch(
                 &shared_batch,
@@ -2609,6 +3863,7 @@ impl Stage2Runner {
                     gate.offset,
                     cur_q.as_ref(),
                     &mut self.arena,
+                    1,
                 )?;
                 Self::gemm_from_cur_batch(
                     &self.ctx,
@@ -2619,6 +3874,7 @@ impl Stage2Runner {
                     up.offset,
                     cur_q.as_ref(),
                     &mut self.arena,
+                    1,
                 )?;
                 swiglu_into_dispatch(
                     &routed_batch,

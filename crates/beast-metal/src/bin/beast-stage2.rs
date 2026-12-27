@@ -51,6 +51,7 @@ fn main() -> std::process::ExitCode {
     let mut end_layer: u32 = 40;
     let mut max_seq: usize = 1024;
     let mut full_logits = false;
+    let mut bench_batch = false;
     let mut k: usize = 8;
     let mut seed: u64 = 42;
     let mut bisect: Option<PathBuf> = None;
@@ -88,6 +89,7 @@ fn main() -> std::process::ExitCode {
                 })
             }
             "--full-logits" => full_logits = true,
+            "--bench-batch" => bench_batch = true,
             "--k" => {
                 k = next().parse().unwrap_or_else(|_| {
                     eprintln!("bad --k");
@@ -198,6 +200,9 @@ fn main() -> std::process::ExitCode {
     };
     eprintln!("beast-stage2: runner ready: n_layers={} vocab={} weight_bytes={} kv_len={} listening on {listen}",
         runner.config().n_layers, runner.config().vocab, runner.weight_bytes(), runner.kv_len());
+    if bench_batch {
+        return run_bench_batch(&mut runner, k);
+    }
     if let Some(path) = bisect {
         return run_bisect(&mut runner, &path, k);
     }
@@ -224,6 +229,120 @@ fn main() -> std::process::ExitCode {
         // there); anything reaching the arm above is a real error.
     }
     return std::process::ExitCode::SUCCESS;
+
+    /// `--bench-batch`: memory-safe chunked-prefill benchmark on a
+    /// single real layer (`--start-layer 33 --end-layer 34` only).
+    /// Times `step_batch` at nt = 1, 33, 128 with `return_all_logits
+    /// == false` (LM head on the last token only), printing total
+    /// ms, ms/tok, tok/s and the per-bucket `StepTiming` breakdown
+    /// (attn/router/routed/shared/hc/head). One warmup chunk per nt,
+    /// then the median of 8 (nt=1) / 4 (nt=33) / 3 (nt=128) reps.
+    fn run_bench_batch(runner: &mut Stage2Runner, k: usize) -> std::process::ExitCode {
+        use beast_metal::stage2::synthetic_hidden;
+        let cfg = *runner.config();
+        if cfg.n_layers != 1 {
+            eprintln!(
+                "beast-stage2 --bench-batch: requires exactly 1 layer (--start-layer 33 --end-layer 34); got n_layers={}",
+                cfg.n_layers
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+        let comp_dim = cfg.head_dim + cfg.indexer_head_dim;
+        for (nt, reps) in [(1usize, 8usize), (33, 4), (128, 3)] {
+            if nt > cfg.max_seq {
+                eprintln!(
+                    "beast-stage2 --bench-batch: nt {nt} > max_seq {}",
+                    cfg.max_seq
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+            let mut hidden = Vec::with_capacity(nt * cfg.n_embd);
+            let mut rows_all = Vec::with_capacity(nt * comp_dim);
+            for pos in 0..nt {
+                hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+                rows_all.extend_from_slice(
+                    &(0..comp_dim)
+                        .map(|i| (((pos * 31 + i * 17) % 23) as f32 - 11.0) * 0.05)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            const BASE: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+            let pre_prev_in: Vec<f32> = (0..cfg.hc * nt)
+                .map(|i| {
+                    let (h, t) = (i / nt, i % nt);
+                    BASE[h % 4] * (1.0 + 0.05 * t as f32) + 0.01 * t as f32 + 0.003 * h as f32
+                })
+                .collect();
+            let topk32: Vec<u32> = (0..nt as u32).collect();
+            let cand: Vec<u32> = (0..=nt as u32 / 8).collect();
+            let hca = HcaStep {
+                rows: &rows_all,
+                comp_dim,
+                topk32: &topk32,
+                cand: &cand,
+            };
+            // Warmup.
+            runner.reset();
+            if let Err(e) = runner.step_batch(
+                &hidden,
+                None,
+                0,
+                nt,
+                k,
+                false,
+                Some(&hca),
+                Some(&pre_prev_in),
+            ) {
+                eprintln!("beast-stage2 --bench-batch: warmup nt={nt}: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+            let mut wall_ms: Vec<f64> = Vec::with_capacity(reps);
+            let mut buckets = [0u64; 6];
+            for _ in 0..reps {
+                runner.reset();
+                let t0 = Instant::now();
+                let outputs = match runner.step_batch(
+                    &hidden,
+                    None,
+                    0,
+                    nt,
+                    k,
+                    false,
+                    Some(&hca),
+                    Some(&pre_prev_in),
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("beast-stage2 --bench-batch: nt={nt}: {e}");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                };
+                wall_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let tm = outputs.last().expect("bench: empty outputs").timing;
+                buckets[0] += tm.attn_us;
+                buckets[1] += tm.router_us;
+                buckets[2] += tm.routed_us;
+                buckets[3] += tm.shared_us;
+                buckets[4] += tm.hc_us;
+                buckets[5] += tm.head_us;
+            }
+            wall_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = wall_ms[wall_ms.len() / 2];
+            let per = |i: usize| buckets[i] as f64 / reps as f64 / 1000.0;
+            eprintln!(
+                "bench nt={nt}: total {med:.3} ms  {:.3} ms/tok  {:.1} tok/s  attn={:.3} router={:.3} routed={:.3} shared={:.3} hc={:.3} head={:.3} (bucket ms, mean of {reps})",
+                med / nt as f64,
+                1000.0 * nt as f64 / med,
+                per(0),
+                per(1),
+                per(2),
+                per(3),
+                per(4),
+                per(5)
+            );
+        }
+        std::process::ExitCode::SUCCESS
+    }
 
     /// `--bisect <PATH>`: replay the dump's pos=0 payload through a traced
     /// step, diff every checkpoint in execution order, then run 2 further

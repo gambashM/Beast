@@ -1174,6 +1174,251 @@ kernel void gemm_iq3_xxs_m1(const device uchar *w [[buffer(0)]], const device uc
   }
 }
 
+// Multi-row forms of the *_m1 kernels: identical lane-strided
+// reduction per (m, row), one simdgroup per output row, so batched
+// rows are bit-identical to the m == 1 dispatch. Params:
+// [m, n_rows, n_cols, w_off_lo, w_off_hi]. Grid: round_up(m*n_rows, 4)*128.
+kernel void gemm_f32_batch(const device float *w [[buffer(0)]], const device float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
+                           const uint3 tg [[threadgroup_position_in_grid]],
+                           const uint3 tid [[thread_position_in_threadgroup]],
+                           const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device float *wrow = w + w_off / 4u + uint(r) * n_cols;
+    for (uint k = lane; k < n_cols; k += 32u) {
+      partial += wrow[k] * x[uint(mi) * n_cols + k];
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = s;
+  }
+}
+
+kernel void gemm_bf16_batch(const device ushort *w [[buffer(0)]], const device ushort *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
+                            const uint3 tg [[threadgroup_position_in_grid]],
+                            const uint3 tid [[thread_position_in_threadgroup]],
+                            const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    for (uint k = lane; k < n_cols; k += 32u) {
+      partial += bf16_bits_to_float(w[w_off / 2u + uint(r) * n_cols + k])
+                 * bf16_bits_to_float(x[uint(mi) * n_cols + k]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = s;
+  }
+}
+
+kernel void gemm_q8_0_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                            const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                            const device uint *params [[buffer(4)]],
+                            const uint3 tg [[threadgroup_position_in_grid]],
+                            const uint3 tid [[thread_position_in_threadgroup]],
+                            const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 32u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 34u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint b = lane; b < n_blocks; b += 32u) {
+      partial += q8_0_block(wrow + b * 34u, arow + b * 32u, act_d[uint(mi) * n_blocks + b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = s;
+  }
+}
+
+kernel void gemm_q6_k_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                            const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                            const device uint *params [[buffer(4)]],
+                            const uint3 tg [[threadgroup_position_in_grid]],
+                            const uint3 tid [[thread_position_in_threadgroup]],
+                            const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 256u;
+  const uint n_units = n_blocks * 8u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 210u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u >> 3u;
+      partial += q6_k_sub(wrow + b * 210u, u & 7u, arow + b * 256u + (u & 7u) * 32u,
+                          act_d[uint(mi) * n_blocks + b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = s;
+  }
+}
+
+kernel void gemm_q5_k_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                            const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                            const device uint *params [[buffer(4)]],
+                            const uint3 tg [[threadgroup_position_in_grid]],
+                            const uint3 tid [[thread_position_in_threadgroup]],
+                            const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 256u;
+  const uint n_units = n_blocks * 8u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 176u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u >> 3u;
+      partial += q5_k_sub(wrow + b * 176u, u & 7u, arow + b * 256u + (u & 7u) * 32u,
+                          act_d[uint(mi) * n_blocks + b]);
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = s;
+  }
+}
+
+kernel void gemm_iq2_xxs_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                               const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                               const device uint *params [[buffer(4)]],
+                               const uint3 tg [[threadgroup_position_in_grid]],
+                               const uint3 tid [[thread_position_in_threadgroup]],
+                               const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 256u;
+  const uint n_units = n_blocks * 8u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 66u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 66u)) * act_d[uint(mi) * n_blocks + b]
+                 * float(iq2_xxs_sub(wrow + b * 66u, u % 8u, arow + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = 0.125f * s;
+  }
+}
+
+kernel void gemm_iq2_s_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                             const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                             const device uint *params [[buffer(4)]],
+                             const uint3 tg [[threadgroup_position_in_grid]],
+                             const uint3 tid [[thread_position_in_threadgroup]],
+                             const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 256u;
+  const uint n_units = n_blocks * 8u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 82u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 82u)) * act_d[uint(mi) * n_blocks + b]
+                 * float(iq2_s_sub(wrow + b * 82u, u % 8u, arow + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = 0.125f * s;
+  }
+}
+
+kernel void gemm_iq3_xxs_batch(const device uchar *w [[buffer(0)]], const device uchar *act_qs [[buffer(1)]],
+                               const device float *act_d [[buffer(2)]], device float *y [[buffer(3)]],
+                               const device uint *params [[buffer(4)]],
+                               const uint3 tg [[threadgroup_position_in_grid]],
+                               const uint3 tid [[thread_position_in_threadgroup]],
+                               const uint lane [[thread_index_in_simdgroup]]) {
+  const uint m = params[0], n_rows = params[1], n_cols = params[2];
+  const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
+  const uint n_blocks = n_cols / 256u;
+  const uint n_units = n_blocks * 8u;
+  const uint idx = tg.x * 4u + tid.x / 32u;
+  threadgroup float tg_partial[128];
+  float partial = 0.0f;
+  if (idx < m * n_rows) {
+    const uint mi = idx / n_rows, r = idx % n_rows;
+    const device uchar *wrow = w + w_off + uint(r) * n_blocks * 98u;
+    const device uchar *arow = act_qs + uint(mi) * n_cols;
+    for (uint u = lane; u < n_units; u += 32u) {
+      const uint b = u / 8u;
+      partial += half_bits_to_float(load_u16_le(wrow + b * 98u)) * act_d[uint(mi) * n_blocks + b]
+                 * float(iq3_xxs_sub(wrow + b * 98u, u % 8u, arow + b * 256u));
+    }
+  }
+  tg_partial[tid.x] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && idx < m * n_rows) {
+    float s = 0.0f;
+    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
+    y[idx] = 0.25f * s;
+  }
+}
+
 // One threadgroup (128 threads) per head. Lanes parallelize over
 // keys; each key's dot uses the same sequential `hd` loop as the
 // scalar kernel (bit-identical reduction), so scores match the
@@ -1596,4 +1841,240 @@ kernel void attn_decode(const device float *q [[buffer(0)]], const device float 
     if (d < hd) orow[d] = acc[i];
   }
 }
+
+// Chunked-prefill batch variants. Same per-head threadgroup structure,
+// per-key dot order and softmax as the single-token kernels; one
+// threadgroup per (token, head). Token b attends over keys
+// 0..=(base_pos + b) (causal). params: [n_head, hd, nt, base_pos,
+// n_swa, kq_scale_bits].
+kernel void attn_decode_batch(const device float *q [[buffer(0)]], const device float *kv [[buffer(1)]],
+                              const device float *sinks [[buffer(2)]], device float *out [[buffer(3)]],
+                              const device uint *params [[buffer(4)]],
+                              const uint3 tg [[threadgroup_position_in_grid]],
+                              const uint3 tid [[thread_position_in_threadgroup]]) {
+  const uint n_head = params[0];
+  const uint hd = params[1];
+  const uint nt = params[2];
+  const uint base_pos = params[3];
+  const uint n_swa = params[4];
+  const float scale = uint_bits_to_float(params[5]);
+  const uint b = tg.x / n_head;
+  const uint h = tg.x % n_head;
+  if (b >= nt || h >= n_head || hd > 1024u) return;
+  const uint pos = base_pos + b;
+  const uint n_keys = pos + 1u;
+  if (n_keys == 0 || n_keys > 1024) return;
+  const uint lane = tid.x;
+  threadgroup float tg_scores[1024];
+  const device float *qrow = q + (uint(b) * n_head + uint(h)) * hd;
+  for (uint u = lane; u < n_keys; u += 128u) {
+    const device float *krow = kv + uint(u) * hd;
+    float d = 0.0f;
+    for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+    tg_scores[u] = (pos - u >= n_swa) ? -INFINITY : d * scale;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) {
+    float m = tg_scores[0];
+    for (uint u = 1; u < n_keys; ++u) m = max(m, tg_scores[u]);
+    const float sink = sinks[h];
+    m = max(m, sink);
+    float sum = 0.0f;
+    for (uint u = 0; u < n_keys; ++u) {
+      tg_scores[u] = exp(tg_scores[u] - m);
+      sum += tg_scores[u];
+    }
+    sum += exp(sink - m);
+    const float inv = 1.0f / sum;
+    for (uint u = 0; u < n_keys; ++u) tg_scores[u] *= inv;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float acc[8];
+  const uint ndims = (hd + 127u) / 128u;
+  for (uint i = 0; i < ndims; ++i) acc[i] = 0.0f;
+  for (uint u = 0; u < n_keys; ++u) {
+    const float p = tg_scores[u];
+    const device float *vrow = kv + uint(u) * hd;
+    for (uint i = 0; i < ndims; ++i) {
+      const uint d = lane + i * 128u;
+      if (d < hd) acc[i] += p * vrow[d];
+    }
+  }
+  device float *orow = out + (uint(b) * n_head + uint(h)) * hd;
+  for (uint i = 0; i < ndims; ++i) {
+    const uint d = lane + i * 128u;
+    if (d < hd) orow[d] = acc[i];
+  }
+}
+
+// HCA batch variant: like attn_decode_hca but one threadgroup per
+// (token, head); token b attends over window keys 0..=base_pos+b and
+// comp rows 0..=base_pos+b, gated by sel[b * n_comp_total + j].
+// params: [n_head, hd, nt, base_pos, n_swa, kq_scale_bits, n_comp_total].
+kernel void attn_decode_hca_batch(const device float *q [[buffer(0)]], const device float *kv [[buffer(1)]],
+                                  const device float *comp [[buffer(2)]], const device uint *sel [[buffer(3)]],
+                                  const device float *sinks [[buffer(4)]], device float *out [[buffer(5)]],
+                                  const device uint *params [[buffer(6)]],
+                                  const uint3 tg [[threadgroup_position_in_grid]],
+                                  const uint3 tid [[thread_position_in_threadgroup]]) {
+  const uint n_head = params[0];
+  const uint hd = params[1];
+  const uint nt = params[2];
+  const uint base_pos = params[3];
+  const uint n_swa = params[4];
+  const float scale = uint_bits_to_float(params[5]);
+  const uint n_comp_total = params[6];
+  const uint b = tg.x / n_head;
+  const uint h = tg.x % n_head;
+  if (b >= nt || h >= n_head || hd > 1024u) return;
+  const uint pos = base_pos + b;
+  const uint n_win = pos + 1u;
+  const uint n_comp = pos + 1u;
+  const uint n_keys = n_win + n_comp;
+  if (n_keys == 0 || n_keys > 2048) return;
+  const uint lane = tid.x;
+  threadgroup float tg_scores[2048];
+  const device float *qrow = q + (uint(b) * n_head + uint(h)) * hd;
+  for (uint u = lane; u < n_keys; u += 128u) {
+    float d = 0.0f;
+    if (u < n_win) {
+      const device float *krow = kv + uint(u) * hd;
+      for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+      tg_scores[u] = (pos - u >= n_swa) ? -INFINITY : d * scale;
+    } else {
+      const uint j = u - n_win;
+      const device float *krow = comp + uint(j) * hd;
+      for (uint a = 0; a < hd; ++a) d += krow[a] * qrow[a];
+      tg_scores[u] = (sel[uint(b) * n_comp_total + j] != 0 && j < pos + 1u) ? d * scale : -INFINITY;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) {
+    float m = tg_scores[0];
+    for (uint u = 1; u < n_keys; ++u) m = max(m, tg_scores[u]);
+    const float sink = sinks[h];
+    m = max(m, sink);
+    float sum = 0.0f;
+    for (uint u = 0; u < n_keys; ++u) {
+      tg_scores[u] = exp(tg_scores[u] - m);
+      sum += tg_scores[u];
+    }
+    sum += exp(sink - m);
+    const float inv = 1.0f / sum;
+    for (uint u = 0; u < n_keys; ++u) tg_scores[u] *= inv;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float acc[8];
+  const uint ndims = (hd + 127u) / 128u;
+  for (uint i = 0; i < ndims; ++i) acc[i] = 0.0f;
+  for (uint u = 0; u < n_keys; ++u) {
+    const float p = tg_scores[u];
+    const device float *vrow = (u < n_win) ? (kv + uint(u) * hd) : (comp + uint(u - n_win) * hd);
+    for (uint i = 0; i < ndims; ++i) {
+      const uint d = lane + i * 128u;
+      if (d < hd) acc[i] += p * vrow[d];
+    }
+  }
+  device float *orow = out + (uint(b) * n_head + uint(h)) * hd;
+  for (uint i = 0; i < ndims; ++i) {
+    const uint d = lane + i * 128u;
+    if (d < hd) orow[d] = acc[i];
+  }
+}
+
+// RoPE over [nt, n_rows, row_len] with a per-token cache
+// [nt, n_pairs*2]. params: [n_rows, row_len, offset, n_dims, invert, nt].
+kernel void rope_batch(device float *row [[buffer(0)]], const device float *cache [[buffer(1)]],
+                       const device uint *params [[buffer(2)]],
+                       const uint tid [[thread_position_in_grid]]) {
+  const uint n_rows = params[0];
+  const uint row_len = params[1];
+  const uint n_pairs = params[3] / 2;
+  const uint nt = params[5];
+  if (tid >= nt * n_rows * n_pairs) return;
+  const uint t = tid / (n_rows * n_pairs);
+  const uint rem = tid % (n_rows * n_pairs);
+  const uint r = rem / n_pairs;
+  const uint j = rem % n_pairs;
+  const uint i0 = params[2] + 2 * j;
+  const float c = cache[t * n_pairs * 2u + 2 * j];
+  float s = cache[t * n_pairs * 2u + 2 * j + 1u];
+  if (params[4] != 0) s = -s;
+  const uint base = (t * n_rows + r) * row_len + i0;
+  const float x0 = row[base];
+  const float x1 = row[base + 1u];
+  row[base] = x0 * c - x1 * s;
+  row[base + 1u] = x0 * s + x1 * c;
+}
+
+// dst[m * row_len] = src[idx[row] * row_len ..]. params: [row_len, m].
+kernel void gather_rows(const device float *src [[buffer(0)]], const device uint *idx [[buffer(1)]],
+                        device float *dst [[buffer(2)]], const device uint *params [[buffer(3)]],
+                        const uint tid [[thread_position_in_grid]]) {
+  const uint row_len = params[0];
+  if (tid >= params[1] * row_len) return;
+  const uint row = tid / row_len;
+  const uint col = tid % row_len;
+  dst[tid] = src[idx[row] * row_len + col];
+}
+
+// dst[b * dst_stride + col_offset + col] = src[b * row_len + col].
+// params: [row_len, nt, dst_stride, col_offset].
+kernel void scatter_block(const device float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                          const device uint *params [[buffer(2)]],
+                          const uint tid [[thread_position_in_grid]]) {
+  const uint row_len = params[0];
+  if (tid >= params[1] * row_len) return;
+  const uint b = tid / row_len;
+  const uint col = tid % row_len;
+  dst[b * params[2] + params[3] + col] = src[tid];
+}
+
+// dst[b * hpg * hd + (h_in * hd + col)] =
+// src[(b * n_head + g * hpg + h_in) * hd + col].
+// params: [n_head, hd, nt, hpg, g].
+kernel void wo_gather(const device float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                      const device uint *params [[buffer(2)]],
+                      const uint tid [[thread_position_in_grid]]) {
+  const uint n_head = params[0];
+  const uint hd = params[1];
+  const uint hpg = params[3];
+  const uint g = params[4];
+  if (tid >= params[2] * hpg * hd) return;
+  const uint b = tid / (hpg * hd);
+  const uint rem = tid % (hpg * hd);
+  const uint h_in = rem / hd;
+  const uint col = rem % hd;
+  dst[tid] = src[(b * n_head + g * hpg + h_in) * hd + col];
+}
+
+// src token-major [nt, hc, n_embd] -> dst [n_embd, hc, nt]
+// (hc_pre/hc_post residual layout). params: [n_embd, hc, nt].
+kernel void transpose_residual(const device float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                               const device uint *params [[buffer(2)]],
+                               const uint tid [[thread_position_in_grid]]) {
+  const uint n = params[0];
+  const uint hc = params[1];
+  if (tid >= n * hc * params[2]) return;
+  const uint e = tid % n;
+  const uint rem = tid / n;
+  const uint h = rem % hc;
+  const uint t = rem / hc;
+  dst[tid] = src[(t * hc + h) * n + e];
+}
+
+// y[dst_idx[row] * n + col] += alpha[row] * x[row * n + col].
+// params: [n, m]. FP_CONTRACT off (see axpy).
+#pragma STDC FP_CONTRACT OFF
+kernel void axpy_rows(const device float *x [[buffer(0)]], device float *y [[buffer(1)]],
+                      const device float *alpha [[buffer(2)]], const device uint *dst_idx [[buffer(3)]],
+                      const device uint *params [[buffer(4)]],
+                      const uint tid [[thread_position_in_grid]]) {
+  const uint n = params[0];
+  if (tid >= params[1] * n) return;
+  const uint row = tid / n;
+  const uint col = tid % n;
+  y[dst_idx[row] * n + col] += alpha[row] * x[row * n + col];
+}
+#pragma STDC FP_CONTRACT ON
 

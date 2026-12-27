@@ -399,6 +399,393 @@ fn window_iq2_xxs_parity() -> Result<(), MetalError> {
     Ok(())
 }
 
+/// Per-token first-layer pre-mixes in the batch layout `[hc, nt]`
+/// (`weights[h * nt + t]`), distinct per token and channel.
+fn batch_pre_prev_in(hc: usize, nt: usize) -> Vec<f32> {
+    const BASE: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+    (0..hc * nt)
+        .map(|i| {
+            let (h, t) = (i / nt, i % nt);
+            BASE[h % 4] * (1.0 + 0.05 * t as f32) + 0.01 * t as f32 + 0.003 * h as f32
+        })
+        .collect()
+}
+
+fn compare_batch_vs_sequential(
+    cfg: &Stage2Config,
+    label: &str,
+    batch: &[beast_metal::stage2::StepOutput],
+    seq: &[beast_metal::stage2::StepOutput],
+    return_all_logits: bool,
+) {
+    assert_eq!(batch.len(), seq.len(), "{label}: output count");
+    for (b, (bo, so)) in batch.iter().zip(seq.iter()).enumerate() {
+        if !return_all_logits && b + 1 < batch.len() {
+            assert!(bo.ids.is_empty() && bo.logits.is_empty() && bo.logprobs.is_empty());
+            assert!(bo.full_logits.is_none());
+            continue;
+        }
+        let bl = bo.full_logits.as_ref().expect("{label}: batch full_logits");
+        let sl = so.full_logits.as_ref().expect("{label}: seq full_logits");
+        let p = parity(bl, sl);
+        eprintln!(
+            "{label} tok {b}: max_rel={:.3e} max_abs={:.3e} cosine={:.9} batch_top={} seq_top={}",
+            p.max_rel, p.max_abs, p.cosine, bo.selected_token, so.selected_token
+        );
+        assert!(
+            p.max_rel <= 1e-4,
+            "{label} tok {b}: max_rel {} > 1e-4 (max_abs {})",
+            p.max_rel,
+            p.max_abs
+        );
+        assert!(
+            p.cosine >= 0.99999,
+            "{label} tok {b}: cosine {} < 0.99999",
+            p.cosine
+        );
+        assert_eq!(
+            bo.selected_token, so.selected_token,
+            "{label} tok {b}: selected_token"
+        );
+        assert_eq!(bo.ids, so.ids, "{label} tok {b}: top-k ids");
+        eprintln!(
+            "{label} tok {b}: max_rel={:.3e} max_abs={:.3e} cosine={:.9}",
+            p.max_rel, p.max_abs, p.cosine
+        );
+    }
+    let _ = cfg;
+}
+
+/// Window (non-HCA) chunked prefill: `step_batch` vs `nt` sequential
+/// `step_with_pre_prev` calls with the matching per-token pre-mixes,
+/// plus a follow-up `nt = 1` decode step proving KV/HC state match.
+fn window_batch_vs_sequential(
+    cfg: Stage2Config,
+    weights: Stage2Weights,
+    nt: usize,
+    return_all_logits: bool,
+) -> Result<(), MetalError> {
+    let Ok(ctx) = require_gpu() else {
+        return Ok(());
+    };
+    let label = format!(
+        "window nt={nt} all_logits={return_all_logits} n_embd={}",
+        cfg.n_embd
+    );
+    let mut hidden = Vec::with_capacity(nt * cfg.n_embd);
+    for pos in 0..nt {
+        hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+    }
+    let pre_prev_in = batch_pre_prev_in(cfg.hc, nt);
+    let mut batch_runner = Stage2Runner::new(ctx, cfg, weights.clone())?;
+    let batch = batch_runner.step_batch(
+        &hidden,
+        None,
+        0,
+        nt,
+        8,
+        return_all_logits,
+        None,
+        Some(&pre_prev_in),
+    )?;
+    assert_eq!(batch_runner.kv_len(), nt);
+    let mut seq_runner = Stage2Runner::new(MetalContext::new()?, cfg, weights)?;
+    let mut seq = Vec::with_capacity(nt);
+    for b in 0..nt {
+        let pre_b: Vec<f32> = (0..cfg.hc).map(|h| pre_prev_in[h * nt + b]).collect();
+        seq.push(seq_runner.step_with_pre_prev(
+            &hidden[b * cfg.n_embd..(b + 1) * cfg.n_embd],
+            None,
+            b,
+            8,
+            return_all_logits || b + 1 == nt,
+            None,
+            Some(&pre_b),
+        )?);
+    }
+    assert_eq!(seq_runner.kv_len(), nt);
+    compare_batch_vs_sequential(&cfg, &label, &batch, &seq, return_all_logits);
+    // Follow-up decode step after the chunk.
+    let follow = synthetic_hidden(&cfg, nt);
+    let fb = batch_runner.step(&follow, None, nt, 8, true, None)?;
+    let fs = seq_runner.step(&follow, None, nt, 8, true, None)?;
+    let p = parity(
+        fb.full_logits.as_ref().unwrap(),
+        fs.full_logits.as_ref().unwrap(),
+    );
+    assert!(p.cosine >= 0.99999, "follow-up cosine {}", p.cosine);
+    assert!(p.max_rel <= 1e-4, "follow-up max_rel {}", p.max_rel);
+    assert_eq!(fb.selected_token, fs.selected_token);
+    assert_eq!(fb.ids, fs.ids);
+    eprintln!(
+        "window nt={nt} all_logits={return_all_logits}: follow-up cosine={:.9} max_abs={:.3e}",
+        p.cosine, p.max_abs
+    );
+    Ok(())
+}
+
+#[test]
+fn batch_window_f32_nt16_and_33() -> Result<(), MetalError> {
+    let mut cfg = Stage2Config::synthetic();
+    cfg.max_seq = 1024;
+    let weights = Stage2Weights::synthetic(&cfg, 0xBEE5_1234_5678_9ABC);
+    for return_all_logits in [true, false] {
+        window_batch_vs_sequential(cfg, weights.clone(), 16, return_all_logits)?;
+        window_batch_vs_sequential(cfg, weights.clone(), 33, return_all_logits)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_window_iq2_xxs_nt16_and_33() -> Result<(), MetalError> {
+    let mut cfg = Stage2Config::synthetic();
+    cfg.n_embd = 256;
+    cfg.n_ff = 256;
+    cfg.max_seq = 1024;
+    let weights =
+        Stage2Weights::synthetic_with_expert_quant(&cfg, 0xBEE5_1234_5678_9ABC, QuantType::IQ2_XXS);
+    for return_all_logits in [true, false] {
+        window_batch_vs_sequential(cfg, weights.clone(), 16, return_all_logits)?;
+        window_batch_vs_sequential(cfg, weights.clone(), 33, return_all_logits)?;
+    }
+    Ok(())
+}
+
+/// HCA chunked prefill vs sequential `step_with_pre_prev` calls.
+/// Batch `topk32`/`cand` are unions over the chunk; per-token
+/// visibility is enforced inside the batch path.
+fn hca_batch_vs_sequential(
+    cfg: Stage2Config,
+    weights: Stage2Weights,
+    nt: usize,
+    return_all_logits: bool,
+) -> Result<(), MetalError> {
+    let Ok(ctx) = require_gpu() else {
+        return Ok(());
+    };
+    let label = format!("hca nt={nt} all_logits={return_all_logits}");
+    let comp_dim = cfg.head_dim + cfg.indexer_head_dim;
+    let mut hidden = Vec::with_capacity(nt * cfg.n_embd);
+    let mut rows_all = Vec::with_capacity(nt * comp_dim);
+    for pos in 0..nt {
+        hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+        rows_all.extend_from_slice(&synthetic_comp_row(pos, comp_dim));
+    }
+    let pre_prev_in = batch_pre_prev_in(cfg.hc, nt);
+    let topk32_union: Vec<u32> = (0..nt as u32).collect();
+    let cand_union: Vec<u32> = (0..=nt as u32 / 8).collect();
+    let hca_batch = HcaStep {
+        rows: &rows_all,
+        comp_dim,
+        topk32: &topk32_union,
+        cand: &cand_union,
+    };
+    let mut batch_runner = Stage2Runner::new(ctx, cfg, weights.clone())?;
+    let batch = batch_runner.step_batch(
+        &hidden,
+        None,
+        0,
+        nt,
+        8,
+        return_all_logits,
+        Some(&hca_batch),
+        Some(&pre_prev_in),
+    )?;
+    assert_eq!(batch_runner.kv_len(), nt);
+    let mut seq_runner = Stage2Runner::new(MetalContext::new()?, cfg, weights)?;
+    let mut seq = Vec::with_capacity(nt);
+    for b in 0..nt {
+        let pre_b: Vec<f32> = (0..cfg.hc).map(|h| pre_prev_in[h * nt + b]).collect();
+        let topk32: Vec<u32> = (0..=b as u32).collect();
+        let cand: Vec<u32> = (0..=b as u32 / 8).collect();
+        let rows = &rows_all[b * comp_dim..(b + 1) * comp_dim];
+        let hca = HcaStep {
+            rows,
+            comp_dim,
+            topk32: &topk32,
+            cand: &cand,
+        };
+        seq.push(seq_runner.step_with_pre_prev(
+            &hidden[b * cfg.n_embd..(b + 1) * cfg.n_embd],
+            None,
+            b,
+            8,
+            return_all_logits || b + 1 == nt,
+            Some(&hca),
+            Some(&pre_b),
+        )?);
+    }
+    assert_eq!(seq_runner.kv_len(), nt);
+    compare_batch_vs_sequential(&cfg, &label, &batch, &seq, return_all_logits);
+    // Follow-up decode step after the chunk.
+    let follow = synthetic_hidden(&cfg, nt);
+    let rows = synthetic_comp_row(nt, comp_dim);
+    let topk32: Vec<u32> = (0..=nt as u32).collect();
+    let cand: Vec<u32> = (0..=nt as u32 / 8).collect();
+    let hca_fb = HcaStep {
+        rows: &rows,
+        comp_dim,
+        topk32: &topk32,
+        cand: &cand,
+    };
+    let fb = batch_runner.step(&follow, None, nt, 8, true, Some(&hca_fb))?;
+    let fs = seq_runner.step(&follow, None, nt, 8, true, Some(&hca_fb))?;
+    let p = parity(
+        fb.full_logits.as_ref().unwrap(),
+        fs.full_logits.as_ref().unwrap(),
+    );
+    assert!(p.cosine >= 0.99999, "follow-up cosine {}", p.cosine);
+    assert!(p.max_rel <= 1e-4, "follow-up max_rel {}", p.max_rel);
+    assert_eq!(fb.selected_token, fs.selected_token);
+    assert_eq!(fb.ids, fs.ids);
+    eprintln!(
+        "hca nt={nt} all_logits={return_all_logits}: follow-up cosine={:.9} max_abs={:.3e}",
+        p.cosine, p.max_abs
+    );
+    Ok(())
+}
+
+#[test]
+fn batch_hca_iq2_s_nt16_and_33() -> Result<(), MetalError> {
+    let mut cfg = Stage2Config::synthetic_hca();
+    cfg.n_embd = 256;
+    cfg.n_ff = 256;
+    cfg.max_seq = 1024;
+    let weights =
+        Stage2Weights::synthetic_with_expert_quant(&cfg, 0xC0FF_EE00_0000_0001, QuantType::IQ2_S);
+    for return_all_logits in [true, false] {
+        hca_batch_vs_sequential(cfg, weights.clone(), 16, return_all_logits)?;
+        hca_batch_vs_sequential(cfg, weights.clone(), 33, return_all_logits)?;
+    }
+    Ok(())
+}
+
+/// `nt > 1` without `pre_prev_in` must fall back to sequential steps
+/// chained through the runner state, matching plain `step` calls.
+#[test]
+fn batch_without_pre_prev_falls_back_to_sequential() -> Result<(), MetalError> {
+    let Ok(ctx) = require_gpu() else {
+        return Ok(());
+    };
+    let mut cfg = Stage2Config::synthetic();
+    cfg.max_seq = 1024;
+    let weights = Stage2Weights::synthetic(&cfg, 0xBEE5_1234_5678_9ABC);
+    let nt = 4;
+    let mut hidden = Vec::with_capacity(nt * cfg.n_embd);
+    for pos in 0..nt {
+        hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+    }
+    let mut batch_runner = Stage2Runner::new(ctx, cfg, weights.clone())?;
+    let batch = batch_runner.step_batch(&hidden, None, 0, nt, 8, true, None, None)?;
+    let mut seq_runner = Stage2Runner::new(MetalContext::new()?, cfg, weights)?;
+    let mut seq = Vec::with_capacity(nt);
+    for b in 0..nt {
+        seq.push(seq_runner.step(
+            &hidden[b * cfg.n_embd..(b + 1) * cfg.n_embd],
+            None,
+            b,
+            8,
+            true,
+            None,
+        )?);
+    }
+    compare_batch_vs_sequential(
+        &Stage2Config::synthetic(),
+        "fallback nt=4",
+        &batch,
+        &seq,
+        true,
+    );
+    Ok(())
+}
+
+/// Real single layer (L33..34, Q6_K attention) chunked prefill vs
+/// sequential `step_with_pre_prev`, model-gated.
+#[test]
+fn batch_real_l33_nt16_and_33() -> Result<(), MetalError> {
+    let Ok(dir) = std::env::var("BEAST_MODEL_DIR") else {
+        eprintln!("BEAST_MODEL_DIR unset, skipping real L33 batch test");
+        return Ok(());
+    };
+    let mut cfg = Stage2Config::real();
+    cfg.n_layers = 1;
+    let comp_dim = cfg.head_dim + cfg.indexer_head_dim;
+    for (nt, return_all_logits) in [(16, true), (16, false), (33, true)] {
+        let mut hidden = Vec::with_capacity(nt * cfg.n_embd);
+        let mut rows_all = Vec::with_capacity(nt * comp_dim);
+        for pos in 0..nt {
+            hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+            rows_all.extend_from_slice(&synthetic_comp_row(pos, comp_dim));
+        }
+        let pre_prev_in = batch_pre_prev_in(cfg.hc, nt);
+        let topk32_union: Vec<u32> = (0..nt as u32).collect();
+        let cand_union: Vec<u32> = (0..=nt as u32 / 8).collect();
+        let hca_batch = HcaStep {
+            rows: &rows_all,
+            comp_dim,
+            topk32: &topk32_union,
+            cand: &cand_union,
+        };
+        let loaded = beast_metal::gguf_stage2::load_stage2(
+            std::path::Path::new(&dir),
+            33,
+            34,
+            u64::MAX / 2,
+        )?;
+        let mut batch_runner = Stage2Runner::new_from_loaded(MetalContext::new()?, loaded, cfg)?;
+        let batch = batch_runner.step_batch(
+            &hidden,
+            None,
+            0,
+            nt,
+            8,
+            return_all_logits,
+            Some(&hca_batch),
+            Some(&pre_prev_in),
+        )?;
+        assert_eq!(batch_runner.kv_len(), nt);
+        drop(batch_runner);
+        let loaded = beast_metal::gguf_stage2::load_stage2(
+            std::path::Path::new(&dir),
+            33,
+            34,
+            u64::MAX / 2,
+        )?;
+        let mut seq_runner = Stage2Runner::new_from_loaded(MetalContext::new()?, loaded, cfg)?;
+        let mut seq = Vec::with_capacity(nt);
+        for b in 0..nt {
+            let pre_b: Vec<f32> = (0..cfg.hc).map(|h| pre_prev_in[h * nt + b]).collect();
+            let topk32: Vec<u32> = (0..=b as u32).collect();
+            let cand: Vec<u32> = (0..=b as u32 / 8).collect();
+            let rows = &rows_all[b * comp_dim..(b + 1) * comp_dim];
+            let hca = HcaStep {
+                rows,
+                comp_dim,
+                topk32: &topk32,
+                cand: &cand,
+            };
+            seq.push(seq_runner.step_with_pre_prev(
+                &hidden[b * cfg.n_embd..(b + 1) * cfg.n_embd],
+                None,
+                b,
+                8,
+                return_all_logits || b + 1 == nt,
+                Some(&hca),
+                Some(&pre_b),
+            )?);
+        }
+        assert_eq!(seq_runner.kv_len(), nt);
+        compare_batch_vs_sequential(
+            &cfg,
+            &format!("real L33 nt={nt} all_logits={return_all_logits}"),
+            &batch,
+            &seq,
+            return_all_logits,
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn out_of_order_pos_rejected() -> Result<(), MetalError> {
     let Ok(ctx) = require_gpu() else {
