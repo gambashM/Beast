@@ -307,30 +307,69 @@ pub fn build_hc_mixes_dev(
     // mixes stored column-major like the oracle's [HC_MIX_DIM, nt] tensor:
     // mixes[o + t*HC_MIX_DIM] (deepseek4.cpp:426/432/447 view rows by o).
     let mut mixes = vec![0.0f32; HC_MIX_DIM * nt];
+    // Norm every token column first, then batch the hc_fn GEMVs: one
+    // DenseStream sub-block for all nt tokens (resident) instead of
+    // nt per-token syncs; per-token CPU fallback unchanged.
+    let mut normeds = vec![0.0f32; nt * hc_dim];
     let mut col = vec![0.0f32; hc_dim];
-    let mut normed = vec![0.0f32; hc_dim];
-    let mut row = [0.0f32; HC_MIX_DIM];
     for t in 0..nt {
-        // reshape [n_embd, HC, nt] -> [hc_dim, nt] is the same memory (:415);
-        // gather one token column (contiguous in the flat layout).
         for k in 0..hc_dim {
             col[k] = x[k + t * hc_dim];
         }
-        rms_norm_row(&col, norm_rms_eps, &mut normed); // :416
-        match fn_dev {
-            // Step-2 GPU path: resident F32 GEMV (bounded f32 reorder only)
-            Some(dev) => {
+        rms_norm_row(
+            &col,
+            norm_rms_eps,
+            &mut normeds[t * hc_dim..(t + 1) * hc_dim],
+        );
+    }
+    match fn_dev {
+        Some(dev) if nt > 1 => {
+            // Sub-batch: DenseStream input staging caps at 512 KiB
+            // (beast-ffi DEV_X_CAP/PIN_X_CAP); 120k floats leaves margin.
+            let per_run = (120_000usize / hc_dim).max(1);
+            for base in (0..nt).step_by(per_run) {
+                let count = per_run.min(nt - base);
                 crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
-                    dev.gemv(&normed, &mut row)
-                })? // :417
+                    use beast_ffi::cuda::{with_dense_stream, Item};
+                    let items: Vec<Item> = (0..count)
+                        .map(|i| {
+                            let t = base + i;
+                            Item {
+                                w: dev,
+                                x: &normeds[t * hc_dim..(t + 1) * hc_dim],
+                            }
+                        })
+                        .collect();
+                    let mut outs: Vec<&mut [f32]> = mixes
+                        [base * HC_MIX_DIM..(base + count) * HC_MIX_DIM]
+                        .chunks_mut(HC_MIX_DIM)
+                        .collect();
+                    with_dense_stream(|s| s.run(&items, &mut outs))
+                })?;
             }
-            // N3-2 Step 2: CPU dense dispatch (F32 in real model -> dense_matmul falls back to matmul; kept for uniformity).
-            None => crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
-                dense_matmul(hc_fn_wt, hc_fn, HC_MIX_DIM, hc_dim, &normed, &mut row)
-            })?, // :417
         }
-        for o in 0..HC_MIX_DIM {
-            mixes[o + t * HC_MIX_DIM] = row[o];
+        Some(dev) => {
+            let mut row = [0.0f32; HC_MIX_DIM];
+            crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+                dev.gemv(&normeds[..hc_dim], &mut row)
+            })?;
+            mixes[..HC_MIX_DIM].copy_from_slice(&row);
+        }
+        None => {
+            for t in 0..nt {
+                let mut row = [0.0f32; HC_MIX_DIM];
+                crate::gpu::time_phase(crate::gpu::PHASE_DENSE_CPU, || {
+                    dense_matmul(
+                        hc_fn_wt,
+                        hc_fn,
+                        HC_MIX_DIM,
+                        hc_dim,
+                        &normeds[t * hc_dim..(t + 1) * hc_dim],
+                        &mut row,
+                    )
+                })?;
+                mixes[t * HC_MIX_DIM..(t + 1) * HC_MIX_DIM].copy_from_slice(&row);
+            }
         }
     }
 

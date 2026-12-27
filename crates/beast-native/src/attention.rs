@@ -408,6 +408,63 @@ impl QuantMat {
         })?;
         Ok(())
     }
+
+    /// Batched `matmul_rows` for `nt` token inputs: when the matrix is
+    /// device-resident, all `nt` GEMVs run as ONE DenseStream sub-block
+    /// (one H2D stage + one D2H + one sync, instead of `nt` per-token
+    /// syncs). Otherwise falls back to per-token `matmul_rows`.
+    /// `xs`/`ys` are token-major slices of length `n_cols` / `nrows`.
+    fn matmul_rows_batch(
+        &self,
+        xs: &[f32],
+        ys: &mut [f32],
+        nt: usize,
+        n_cols: usize,
+        row0: usize,
+        nrows: usize,
+    ) -> Result<(), AttentionError> {
+        if nt <= 1 {
+            return self.matmul_rows(&xs[..n_cols], &mut ys[..nrows], row0, nrows);
+        }
+        let Some(dev) = &self.dev else {
+            for t in 0..nt {
+                self.matmul_rows(
+                    &xs[t * n_cols..(t + 1) * n_cols],
+                    &mut ys[t * nrows..(t + 1) * nrows],
+                    row0,
+                    nrows,
+                )?;
+            }
+            return Ok(());
+        };
+        let view = dev.slice(row0, nrows)?;
+        // DenseStream staging caps: inputs 512 KiB (DEV_X_CAP/PIN_X_CAP)
+        // and outputs 131072 floats (DEV_Y_CAP_F32, grows only at
+        // region start). Sub-batch so one run fits both.
+        let per_run = (120_000usize / n_cols.max(1))
+            .min(131_072usize / nrows.max(1))
+            .max(1);
+        for base in (0..nt).step_by(per_run) {
+            let count = per_run.min(nt - base);
+            crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+                use beast_ffi::cuda::{with_dense_stream, Item};
+                let items: Vec<Item> = (0..count)
+                    .map(|i| {
+                        let t = base + i;
+                        Item {
+                            w: &view,
+                            x: &xs[t * n_cols..(t + 1) * n_cols],
+                        }
+                    })
+                    .collect();
+                let mut outs: Vec<&mut [f32]> = ys[base * nrows..(base + count) * nrows]
+                    .chunks_mut(nrows)
+                    .collect();
+                with_dense_stream(|s| s.run(&items, &mut outs))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-layer attention weight bundle. Fields mirror the C++ tensor set
@@ -1802,14 +1859,16 @@ pub fn build_attention41(
     let ik_off = cfg.ik_rope_offset();
 
     // ---- qr = rmsnorm(wq_a·cur) (deepseek41.cpp:613) ----
+    // Batched projection (one DenseStream sub-block for all nt tokens
+    // when resident), then per-token host norm (unchanged math/order).
     let mut qr = vec![0.0f32; nt * qlr];
     {
-        let mut tmp = vec![0.0f32; qlr];
+        let mut tmp = vec![0.0f32; nt * qlr];
+        w.wq_a
+            .matmul_rows_batch(cur, &mut tmp, nt, n_embd, 0, qlr)?;
         let mut nrm = vec![0.0f32; qlr];
         for t in 0..nt {
-            w.wq_a
-                .matmul_rows(&cur[t * n_embd..(t + 1) * n_embd], &mut tmp, 0, qlr)?;
-            rms_norm_row(&tmp, eps, &mut nrm);
+            rms_norm_row(&tmp[t * qlr..(t + 1) * qlr], eps, &mut nrm);
             mul_weight_row(&w.q_a_norm, &nrm, &mut qr[t * qlr..(t + 1) * qlr]);
         }
     }
@@ -1819,15 +1878,21 @@ pub fn build_attention41(
     // dim0 ([q_off, q_off+n_rot)) of EACH head column independently.
     let mut q = vec![0.0f32; nt * cfg.n_head * neh];
     {
-        let mut tmp = vec![0.0f32; cfg.n_head * neh];
+        let mut tmp = vec![0.0f32; nt * cfg.n_head * neh];
+        w.wq_b
+            .matmul_rows_batch(&qr, &mut tmp, nt, qlr, 0, cfg.n_head * neh)?;
         for t in 0..nt {
-            w.wq_b
-                .matmul_rows(&qr[t * qlr..(t + 1) * qlr], &mut tmp, 0, cfg.n_head * neh)?;
             let cache = regime.cache(pos[t], n_rot);
             for h in 0..cfg.n_head {
-                rope_apply(&mut tmp[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
+                rope_apply(
+                    &mut tmp[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
+                    q_off,
+                    n_rot,
+                    &cache,
+                );
             }
-            q[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh].copy_from_slice(&tmp);
+            q[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]
+                .copy_from_slice(&tmp[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]);
         }
     }
 
@@ -1835,16 +1900,15 @@ pub fn build_attention41(
     // cpy_k stores the cache in F16 (-ctk f16, guardrail #1): round at store.
     {
         let mut wk = vec![0.0f32; nt * neh];
-        let mut tmp = vec![0.0f32; neh];
+        let mut tmp = vec![0.0f32; nt * neh];
+        w.wkv.matmul_rows_batch(cur, &mut tmp, nt, n_embd, 0, neh)?;
         let mut nrm = vec![0.0f32; neh];
         for t in 0..nt {
-            w.wkv
-                .matmul_rows(&cur[t * n_embd..(t + 1) * n_embd], &mut tmp, 0, neh)?;
-            rms_norm_row(&tmp, eps, &mut nrm);
-            mul_weight_row(&w.kv_norm, &nrm, &mut tmp);
+            rms_norm_row(&tmp[t * neh..(t + 1) * neh], eps, &mut nrm);
+            mul_weight_row(&w.kv_norm, &nrm, &mut tmp[t * neh..(t + 1) * neh]);
             let cache = regime.cache(pos[t], n_rot);
-            rope_apply(&mut tmp, q_off, n_rot, &cache);
-            wk[t * neh..(t + 1) * neh].copy_from_slice(&tmp);
+            rope_apply(&mut tmp[t * neh..(t + 1) * neh], q_off, n_rot, &cache);
+            wk[t * neh..(t + 1) * neh].copy_from_slice(&tmp[t * neh..(t + 1) * neh]);
         }
         state.set_window_k(il, &wk);
     }
@@ -1865,28 +1929,16 @@ pub fn build_attention41(
         // state_kv / state_score per token (:634-635; ratio==1 → score 0-fill)
         let mut s_kv = vec![0.0f32; nt * neh];
         let mut s_sc = vec![0.0f32; nt * neh];
-        for t in 0..nt {
-            comp_wkv.matmul_rows(
-                &cur[t * n_embd..(t + 1) * n_embd],
-                &mut s_kv[t * neh..(t + 1) * neh],
-                0,
-                neh,
-            )?;
-            if ratio > 1 {
-                let gate = w.comp_wgate.as_ref().unwrap();
-                gate.matmul_rows(
-                    &cur[t * n_embd..(t + 1) * n_embd],
-                    &mut s_sc[t * neh..(t + 1) * neh],
-                    0,
-                    neh,
-                )?;
-            } // else: zeros (:635)
-        }
-        // N2-1 streaming capture: keep the raw s_kv/s_sc rows in the state so
-        // a following incremental step (build_attention41_step) can pool a
-        // comp group whose earlier tokens predate the step (ratio > 1
-        // boundary). The dense path reads only its LOCAL scratch below, so
-        // this write cannot change any dense output.
+        comp_wkv.matmul_rows_batch(cur, &mut s_kv, nt, n_embd, 0, neh)?;
+        if ratio > 1 {
+            let gate = w.comp_wgate.as_ref().unwrap();
+            gate.matmul_rows_batch(cur, &mut s_sc, nt, n_embd, 0, neh)?;
+        } // else: zeros (:635)
+          // N2-1 streaming capture: keep the raw s_kv/s_sc rows in the state so
+          // a following incremental step (build_attention41_step) can pool a
+          // comp group whose earlier tokens predate the step (ratio > 1
+          // boundary). The dense path reads only its LOCAL scratch below, so
+          // this write cannot change any dense output.
         state.set_comp_scratch(kv_src as usize, &s_kv, &s_sc);
 
         // one row per completed group; fires at (pos+1) % ratio == 0
@@ -1939,16 +1991,12 @@ pub fn build_attention41(
             None
         };
 
-        // iq/iw per query (:711-716)
+        // iq/iw per query (:711-716) — batched projections, host rope/scale.
         let mut iq = vec![0.0f32; nt * nih * ieh];
         let mut iw = vec![0.0f32; nt * nih];
+        idx_qb.matmul_rows_batch(&qr, &mut iq, nt, qlr, 0, nih * ieh)?;
+        idx_proj.matmul_rows_batch(cur, &mut iw, nt, n_embd, 0, nih)?;
         for t in 0..nt {
-            idx_qb.matmul_rows(
-                &qr[t * qlr..(t + 1) * qlr],
-                &mut iq[t * nih * ieh..(t + 1) * nih * ieh],
-                0,
-                nih * ieh,
-            )?;
             let cache = regime.cache(pos[t], n_rot);
             // iq is [indexer_head_size, indexer_n_head] per token: rope each
             // head's 128-d column at [ik_off, ik_off+n_rot) (:711-712)
@@ -1960,12 +2008,6 @@ pub fn build_attention41(
                     &cache,
                 );
             }
-            idx_proj.matmul_rows(
-                &cur[t * n_embd..(t + 1) * n_embd],
-                &mut iw[t * nih..(t + 1) * nih],
-                0,
-                nih,
-            )?;
             for v in iw[t * nih..(t + 1) * nih].iter_mut() {
                 *v *= cfg.iw_scale; // 1/sqrtf(ieh*nih) (:715)
             }
@@ -2227,38 +2269,75 @@ pub fn build_attention41(
             .map(std::path::PathBuf::from);
         let hpg = cfg.n_head / cfg.o_groups;
         let group_dim = hpg * neh;
-        let mut x_g = vec![0.0f32; group_dim];
-        let mut oa2d = vec![0.0f32; cfg.o_groups * cfg.o_lora_rank];
+        // Batched wo_a: gather all nt group inputs, then ONE DenseStream
+        // sub-block per group (resident) instead of nt syncs per group.
+        // x_all layout: [t][g][group_dim] (per-token, per-group inputs).
+        let mut x_all = vec![0.0f32; nt * cfg.o_groups * group_dim];
+        let mut oa_all = vec![0.0f32; nt * cfg.o_groups * cfg.o_lora_rank];
         for t in 0..nt {
             for g in 0..cfg.o_groups {
                 for hh in 0..hpg {
                     let src = (g * hpg + hh) * neh;
-                    x_g[hh * neh..(hh + 1) * neh].copy_from_slice(
+                    let base = t * cfg.o_groups * group_dim + g * group_dim + hh * neh;
+                    x_all[base..base + neh].copy_from_slice(
                         &attn[t * cfg.n_head * neh + src..t * cfg.n_head * neh + src + neh],
                     );
                 }
-                if let Some(dir) = &dbg {
+            }
+        }
+        if let Some(dir) = &dbg {
+            for t in 0..nt {
+                for g in 0..cfg.o_groups {
                     let _ = std::fs::write(
                         dir.join(format!("l{il:02}_dbg_xg_t{t}_g{g}.f32bin")),
-                        f32_le_bytes(&x_g),
-                    );
-                }
-                w.wo_a.matmul_rows(
-                    &x_g,
-                    &mut oa2d[g * cfg.o_lora_rank..(g + 1) * cfg.o_lora_rank],
-                    g * cfg.o_lora_rank,
-                    cfg.o_lora_rank,
-                )?;
-                if let Some(dir) = &dbg {
-                    let _ = std::fs::write(
-                        dir.join(format!("l{il:02}_dbg_oa2d_t{t}_g{g}.f32bin")),
-                        f32_le_bytes(&oa2d[g * cfg.o_lora_rank..(g + 1) * cfg.o_lora_rank]),
+                        f32_le_bytes(
+                            &x_all[t * cfg.o_groups * group_dim + g * group_dim
+                                ..t * cfg.o_groups * group_dim + (g + 1) * group_dim],
+                        ),
                     );
                 }
             }
-            w.wo_b
-                .matmul_rows(&oa2d, &mut out[t * n_embd..(t + 1) * n_embd], 0, n_embd)?;
         }
+        for g in 0..cfg.o_groups {
+            // Per-group output slice is strided by token (oa_all[t*groups*olr
+            // + g*olr]); batch via a scratch buffer then scatter. The
+            // batch input is the strided per-group x_all slice, gathered
+            // into a contiguous per-group buffer first.
+            let mut x_g_all = vec![0.0f32; nt * group_dim];
+            for t in 0..nt {
+                x_g_all[t * group_dim..(t + 1) * group_dim].copy_from_slice(
+                    &x_all[t * cfg.o_groups * group_dim + g * group_dim
+                        ..t * cfg.o_groups * group_dim + (g + 1) * group_dim],
+                );
+            }
+            let mut oa_g = vec![0.0f32; nt * cfg.o_lora_rank];
+            w.wo_a.matmul_rows_batch(
+                &x_g_all,
+                &mut oa_g,
+                nt,
+                group_dim,
+                g * cfg.o_lora_rank,
+                cfg.o_lora_rank,
+            )?;
+            for t in 0..nt {
+                oa_all[t * cfg.o_groups * cfg.o_lora_rank + g * cfg.o_lora_rank
+                    ..t * cfg.o_groups * cfg.o_lora_rank + (g + 1) * cfg.o_lora_rank]
+                    .copy_from_slice(&oa_g[t * cfg.o_lora_rank..(t + 1) * cfg.o_lora_rank]);
+            }
+            if let Some(dir) = &dbg {
+                for t in 0..nt {
+                    let _ = std::fs::write(
+                        dir.join(format!("l{il:02}_dbg_oa2d_t{t}_g{g}.f32bin")),
+                        f32_le_bytes(
+                            &oa_all[t * cfg.o_groups * cfg.o_lora_rank + g * cfg.o_lora_rank
+                                ..t * cfg.o_groups * cfg.o_lora_rank + (g + 1) * cfg.o_lora_rank],
+                        ),
+                    );
+                }
+            }
+        }
+        w.wo_b
+            .matmul_rows_batch(&oa_all, out, nt, cfg.o_groups * cfg.o_lora_rank, 0, n_embd)?;
     }
 
     Ok(())
@@ -3383,6 +3462,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn matmul_rows_batch_matches_per_token() {
+        // wo_a geometry in the tiny config: 4 rows x 8 cols, 2 groups.
+        let m = fm(4, 8, lcg(32, 77));
+        let xs = lcg(3 * 8, 88);
+        let mut ys_batch = vec![0.0f32; 3 * 2];
+        m.matmul_rows_batch(&xs, &mut ys_batch, 3, 8, 0, 2).unwrap();
+        for t in 0..3 {
+            let mut y = vec![0.0f32; 2];
+            m.matmul_rows(&xs[t * 8..(t + 1) * 8], &mut y, 0, 2)
+                .unwrap();
+            assert_eq!(
+                &ys_batch[t * 2..(t + 1) * 2],
+                &y[..],
+                "batch token {t} != per-token"
+            );
+        }
+        // Second group (row0 = 2).
+        let mut ys_batch = vec![0.0f32; 3 * 2];
+        m.matmul_rows_batch(&xs, &mut ys_batch, 3, 8, 2, 2).unwrap();
+        for t in 0..3 {
+            let mut y = vec![0.0f32; 2];
+            m.matmul_rows(&xs[t * 8..(t + 1) * 8], &mut y, 2, 2)
+                .unwrap();
+            assert_eq!(&ys_batch[t * 2..(t + 1) * 2], &y[..]);
+        }
+    }
+
     /// Row `r` of an F32 QuantMat as owned f32 values (test-side only).
     fn row_of(m: &QuantMat, r: usize) -> Vec<f32> {
         assert_eq!(m.ty, QuantType::F32);
@@ -3743,6 +3850,66 @@ mod tests {
     }
 
     // ---- 9. N2-1: incremental step == dense last position, BITWISE ----
+
+    #[test]
+    fn wo_a_batch_gather_matches_per_token() {
+        // Simulate the wo_a gather+batch+scatter for tiny geometry:
+        // n_head=2, neh=8, o_groups=2, hpg=1, o_lora_rank=2.
+        let attn: Vec<f32> = lcg(3 * 2 * 8, 55);
+        let m = fm(4, 8, lcg(32, 66));
+        let nt = 3usize;
+        let (hpg, neh, olr) = (1usize, 8usize, 2usize);
+        let group_dim = hpg * neh;
+        // Reference: per-token, per-group.
+        let mut ref_oa = vec![0.0f32; nt * 2 * olr];
+        for t in 0..nt {
+            for g in 0..2usize {
+                let mut x_g = vec![0.0f32; group_dim];
+                for hh in 0..hpg {
+                    let src = (g * hpg + hh) * neh;
+                    x_g[hh * neh..(hh + 1) * neh]
+                        .copy_from_slice(&attn[t * 2 * neh + src..t * 2 * neh + src + neh]);
+                }
+                m.matmul_rows(
+                    &x_g,
+                    &mut ref_oa[t * 2 * olr + g * olr..t * 2 * olr + (g + 1) * olr],
+                    g * olr,
+                    olr,
+                )
+                .unwrap();
+            }
+        }
+        // Batched gather+batch+scatter (mirror of build_attention41).
+        let mut x_all = vec![0.0f32; nt * 2 * group_dim];
+        let mut oa_all = vec![0.0f32; nt * 2 * olr];
+        for t in 0..nt {
+            for g in 0..2usize {
+                for hh in 0..hpg {
+                    let src = (g * hpg + hh) * neh;
+                    x_all[t * 2 * group_dim + g * group_dim + hh * neh
+                        ..t * 2 * group_dim + g * group_dim + (hh + 1) * neh]
+                        .copy_from_slice(&attn[t * 2 * neh + src..t * 2 * neh + src + neh]);
+                }
+            }
+        }
+        for g in 0..2usize {
+            let mut x_g_all = vec![0.0f32; nt * group_dim];
+            for t in 0..nt {
+                x_g_all[t * group_dim..(t + 1) * group_dim].copy_from_slice(
+                    &x_all[t * 2 * group_dim + g * group_dim
+                        ..t * 2 * group_dim + (g + 1) * group_dim],
+                );
+            }
+            let mut oa_g = vec![0.0f32; nt * olr];
+            m.matmul_rows_batch(&x_g_all, &mut oa_g, nt, group_dim, g * olr, olr)
+                .unwrap();
+            for t in 0..nt {
+                oa_all[t * 2 * olr + g * olr..t * 2 * olr + (g + 1) * olr]
+                    .copy_from_slice(&oa_g[t * olr..(t + 1) * olr]);
+            }
+        }
+        assert_eq!(oa_all, ref_oa);
+    }
 
     #[test]
     fn incremental_steps_match_dense_bitwise() {

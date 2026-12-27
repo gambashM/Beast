@@ -209,6 +209,13 @@ enum Cmd {
         /// prompt; mutually exclusive with --stage2-addr.
         #[arg(long)]
         stage2_bisect_pos0: Option<PathBuf>,
+        /// Chunked Stage-1 prefill (Pass 1): compute L0..start_layer in
+        /// batches of N prompt tokens via `forward_stage1_batch`, then
+        /// ship each captured payload nt=1 on the wire. Default 128;
+        /// 1 forces the legacy per-token `run_forward_at_stage2` path.
+        /// No effect without --stage2-addr.
+        #[arg(long, default_value_t = 128)]
+        prefill_chunk: usize,
     },
 }
 
@@ -272,6 +279,7 @@ fn main() {
             stage2_addr,
             stage2_start_layer,
             stage2_bisect_pos0,
+            prefill_chunk,
         } => {
             if fast_kernels {
                 select_fast_kernels_pack();
@@ -297,6 +305,7 @@ fn main() {
                 stage2_addr.as_deref(),
                 stage2_start_layer,
                 stage2_bisect_pos0.as_deref(),
+                prefill_chunk,
             )
         }
     };
@@ -907,6 +916,7 @@ fn replay2_stage2(
     out_text: Option<&Path>,
     node: &str,
     hp: &beast_native::loader::Deepseek41Hparams,
+    prefill_chunk: usize,
 ) -> i32 {
     use beast_native::engine::run_forward_at_stage2;
     use beast_native::stage2_client::{Stage2Client, Stage2Response};
@@ -943,21 +953,73 @@ fn replay2_stage2(
     let mut last_step_returned: Option<std::time::Instant> = None;
     let mut inter_step_ms: Vec<f64> = Vec::new();
     let mut t_decode: Option<std::time::Instant> = None;
-    for (pos, &tok_id) in tokens[..prompt_len].iter().enumerate() {
-        let result = step(eng, backend, &mut client, tok_id, pos);
-        last_step_returned = Some(std::time::Instant::now());
-        match result {
-            Ok(r) => {
-                if pos + 1 == prompt_len {
-                    if r.full_logits.is_some() {
-                        first_full_logits = r.full_logits.clone();
+    // Prompt: `--prefill-chunk` > 1 computes Stage-1 in batched chunks
+    // (forward_stage1_batch) and ships each captured payload nt=1 on
+    // the wire; chunk == 1 is the legacy per-token path.
+    let chunk = prefill_chunk.max(1);
+    let t_prompt = std::time::Instant::now();
+    if chunk > 1 {
+        let mut start = 0usize;
+        while start < prompt_len {
+            let end = (start + chunk).min(prompt_len);
+            let payloads =
+                match eng.forward_stage1_batch(backend, &tokens[start..end], start, start_layer) {
+                    Ok(p) => p,
+                    Err(e) => return report_err(&e),
+                };
+            for (i, payload) in payloads.into_iter().enumerate() {
+                let pos = start + i;
+                let result = client.step_with_pre_prev(
+                    &payload.hidden,
+                    Some(&payload.hc_residual),
+                    Some(&payload.hca),
+                    pos,
+                    Some(&payload.pre_prev),
+                );
+                last_step_returned = Some(std::time::Instant::now());
+                match result {
+                    Ok(r) => {
+                        if pos + 1 == prompt_len {
+                            if r.full_logits.is_some() {
+                                first_full_logits = r.full_logits.clone();
+                            }
+                            pending = Some(r);
+                            t_decode = Some(std::time::Instant::now());
+                        }
                     }
-                    pending = Some(r);
-                    t_decode = Some(std::time::Instant::now());
+                    Err(e) => {
+                        eprintln!("beast-native-parity: stage2 ship pos {pos}: {e}");
+                        return 2;
+                    }
                 }
             }
-            Err(e) => return report_err(&e),
+            start = end;
         }
+    } else {
+        for (pos, &tok_id) in tokens[..prompt_len].iter().enumerate() {
+            let result = step(eng, backend, &mut client, tok_id, pos);
+            last_step_returned = Some(std::time::Instant::now());
+            match result {
+                Ok(r) => {
+                    if pos + 1 == prompt_len {
+                        if r.full_logits.is_some() {
+                            first_full_logits = r.full_logits.clone();
+                        }
+                        pending = Some(r);
+                        t_decode = Some(std::time::Instant::now());
+                    }
+                }
+                Err(e) => return report_err(&e),
+            }
+        }
+    }
+    {
+        let wall_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "stage2: prefill wall {wall_ms:.1} ms over {prompt_len} prompt tokens = {:.1} ms/tok ({:.3} tok/s, prefill-chunk {chunk})",
+            wall_ms / prompt_len.max(1) as f64,
+            1000.0 / (wall_ms / prompt_len.max(1) as f64),
+        );
     }
     let mut gen_ids: Vec<u32> = Vec::with_capacity(gen_count);
     for step_idx in 0..gen_count {
@@ -1243,6 +1305,7 @@ fn replay2(
     stage2_addr: Option<&str>,
     stage2_start_layer: usize,
     stage2_bisect_pos0: Option<&Path>,
+    prefill_chunk: usize,
 ) -> i32 {
     let dir = model_dir(md);
     let tp = table.map(|p| p.to_path_buf()).unwrap_or_else(default_table);
@@ -1327,6 +1390,7 @@ fn replay2(
             out_text,
             &node,
             &hp,
+            prefill_chunk,
         );
     }
 

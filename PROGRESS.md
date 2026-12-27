@@ -5,6 +5,29 @@ Update this file at the end of every work session.
 
 ## Current milestone: STRATEGIC PIVOT PROPOSED (ADR-0003 `beast-native`) - GATE 0 APPROVED; N1 IN PROGRESS (quant + loader + ops + tokenizer layers COMPLETE + verified; state/engram/engine/parity remaining)
 
+### N3-4 Chunked Prefill Pass 1 (2026-12-27) - batched Stage-1 prefill, parity-verified (UNCOMMITTED, pending debug nt=33 rerun)
+
+`forward_stage1_batch(tokens, start_pos, start_layer)` in `crates/beast-native/src/engine.rs`
+(`Split::CaptureBatch`, `pos == 0..nt` only; `start_pos > 0` falls back to sequential nt=1
+captures). `--prefill-chunk <N>` (default 128, `1` = legacy) on `replay2`; wire protocol
+UNCHANGED (nt=1 per ship). Batched dense attention projections via
+`QuantMat::matmul_rows_batch` (one DenseStream sub-block per projection, sub-batched to
+512 KiB input / 131072-float output staging caps) + batched `hc_fn` GEMVs in
+`build_hc_mixes_dev`. Bug found/fixed: wo_a gather indexed only by `t`, groups overwrote
+each other - now `[t][g][group_dim]`. Test bug fixed: `pos` parsed from tag never matched,
+`usize::MAX + 1` overflowed in debug only.
+- Parity: `cargo test --release -p beast-native --test n3s4_stage1_batch` 3/3 PASS
+  (nt=1, nt=2, nt=33 all positions + pos-33 step; hidden/hc/pre_prev/comp_rows bit-exact;
+  topk32/cand compared on visible sets only - dense scores future ids, Stage-2 filters
+  `id < n_comp`). Cold non-split dump SHA256 `A728EC0B...AAC1B22` (4,654,080 B, token #1=1004);
+  `--stage2-bisect-pos0` SHA256 `1AEC823E...`, pre_prev CRC `DD6A54C6`.
+- Bench (mock Stage-2, GPU idle, no CS2): gate0 nt=33 chunk 128: 505.6 ms/tok prefill
+  vs chunk 1: 564.4 (10.5% faster). 132-token prompt: chunk 128: 466.9, chunk 64: 428.1,
+  chunk 33: 426.4, chunk 1: 447.0 ms/tok (chunk>1 only batches the FIRST chunk; rest are
+  sequential fallback, so smaller chunks avoid the large-nt dense-attention cost).
+  `stage1-breakdown` ms/tok is per-forward, not per-token, when chunking - use
+  `prefill wall` ms/tok instead.
+
 ### N2-1 Step 1 (2026-12-21) - APPEND-ONLY incremental KV decode, BIT-EXACT vs dense (VERIFIED)
 
 `cargo test --workspace` + `clippy -D warnings` + `fmt --check` GREEN. Zero unsafe, no new deps.

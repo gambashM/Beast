@@ -1999,6 +1999,9 @@ fn run_forward_at_inner(
         ForwardOutcome::Captured(_) => Err(EngineError::Shape(
             "run_forward_at_inner: captured outcome without split".into(),
         )),
+        ForwardOutcome::CapturedBatch(_) => Err(EngineError::Shape(
+            "run_forward_at_inner: batched capture outcome without split".into(),
+        )),
     }
 }
 
@@ -2009,6 +2012,11 @@ enum ForwardOutcome {
     /// (hidden + HC residual + Layer-20 HCA state), returned instead of
     /// sending it. Used by the `--stage2-bisect-pos0` diagnostic.
     Captured(Stage2Payload),
+    /// Batched Stage-1 capture: one `Stage2Payload` per token position
+    /// (`forward_stage1_batch`, `start_pos == 0` only). The batched
+    /// dense forward writes all `nt` KV rows; payloads are sliced
+    /// per-token from the final residual stream / FFN pre-mix.
+    CapturedBatch(Vec<Stage2Payload>),
 }
 
 /// Stage-1 payload for one single-token step at `start_layer` (the exact
@@ -2030,6 +2038,7 @@ pub struct Stage2Payload {
 enum Split<'a> {
     Ship(&'a mut crate::stage2_client::Stage2Client, usize),
     Capture(usize),
+    CaptureBatch(usize),
 }
 
 impl Split<'_> {
@@ -2037,6 +2046,7 @@ impl Split<'_> {
         match self {
             Split::Ship(_, s) => *s,
             Split::Capture(s) => *s,
+            Split::CaptureBatch(s) => *s,
         }
     }
 }
@@ -2072,6 +2082,9 @@ pub fn run_forward_at_stage2(
         ForwardOutcome::Captured(_) => Err(EngineError::Shape(
             "run_forward_at_stage2: captured outcome from ship path".into(),
         )),
+        ForwardOutcome::CapturedBatch(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2: batched capture outcome from ship path".into(),
+        )),
     }
 }
 
@@ -2097,7 +2110,67 @@ pub fn run_forward_at_stage2_capture(
         ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
             "run_forward_at_stage2_capture: shipped outcome from capture path".into(),
         )),
+        ForwardOutcome::CapturedBatch(_) => Err(EngineError::Shape(
+            "run_forward_at_stage2_capture: batched capture outcome from capture path".into(),
+        )),
     }
+}
+
+/// Batched Stage-1 prefill (Pass 1, `B=1` lock): run `L0..start_layer`
+/// for all `nt` tokens in one pass and return one `Stage2Payload` per
+/// position, in order. `start_pos == 0` runs a single batched dense
+/// forward (all `nt` KV rows written at once); `start_pos > 0` falls
+/// back to sequential `nt=1` captures (streaming state persists via
+/// the backend, so a subsequent `nt=1` step at `start_pos + nt` sees
+/// the exact same KV/Engram state as sequential `nt=1` prefill).
+/// `start_layer` must be 33 (HCA capture layout). Nothing is shipped
+/// on the wire — Pass 2 wires batched framing.
+pub fn forward_stage1_batch(
+    w: &mut dyn WeightSource,
+    backend: &mut dyn SublayerBackend,
+    tokens: &[u32],
+    start_pos: usize,
+    start_layer: usize,
+) -> Result<Vec<Stage2Payload>, EngineError> {
+    crate::stage2_client::validate_start_layer(start_layer)?;
+    if tokens.is_empty() {
+        return Err(EngineError::Shape(
+            "forward_stage1_batch: empty tokens".into(),
+        ));
+    }
+    if start_pos == 0 {
+        let pos: Vec<i64> = (0..tokens.len() as i64).collect();
+        return match run_forward_at_inner_ex(
+            w,
+            tokens,
+            &pos,
+            backend,
+            Some(Split::CaptureBatch(start_layer)),
+        )? {
+            ForwardOutcome::CapturedBatch(p) => Ok(p),
+            ForwardOutcome::Captured(_) => Err(EngineError::Shape(
+                "forward_stage1_batch: single capture from batch path".into(),
+            )),
+            ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
+                "forward_stage1_batch: shipped outcome from capture path".into(),
+            )),
+            ForwardOutcome::Logits(_) => Err(EngineError::Shape(
+                "forward_stage1_batch: local outcome with capture set".into(),
+            )),
+        };
+    }
+    // start_pos > 0: sequential nt=1 captures (streaming continuation).
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, &tok) in tokens.iter().enumerate() {
+        out.push(run_forward_at_stage2_capture(
+            w,
+            &[tok],
+            &[(start_pos + i) as i64],
+            backend,
+            start_layer,
+        )?);
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2131,11 +2204,26 @@ fn run_forward_at_inner_ex(
     if let Some(split) = split.as_ref() {
         let start_layer = split.start_layer();
         // Stage-2 `step` consumes ONE token per call and appends one
-        // comp row / window-K row per position, so the split forward
-        // is single-token only: callers ship prompt tokens one by one
+        // comp row / window-K row per position, so the Ship path is
+        // single-token only: callers ship prompt tokens one by one
         // (batched L0..32 prefill cannot be shipped — server `step`
-        // requires `hidden.len() == n_embd`).
-        if nt != 1 || pos[0] < 0 {
+        // requires `hidden.len() == n_embd`). CaptureBatch is the
+        // Pass-1 batched Stage-1 prefill: dense recompute from pos 0
+        // only (build_attention41 requires pos[t] == t), capturing
+        // per-token handoff payloads for later nt=1 shipping.
+        let is_batch = matches!(split, Split::CaptureBatch(_));
+        if is_batch {
+            if pos[0] != 0 || pos.iter().any(|&p| p < 0) {
+                return Err(EngineError::Shape(format!(
+                    "stage2 batch capture: pos must start at 0 (got {pos:?})"
+                )));
+            }
+            if pos.iter().enumerate().any(|(i, &p)| p != i as i64) {
+                return Err(EngineError::Shape(format!(
+                    "stage2 batch capture: pos must be contiguous 0..nt (got {pos:?})"
+                )));
+            }
+        } else if nt != 1 || pos[0] < 0 {
             return Err(EngineError::Shape(format!(
                 "stage2 split: single-token forward required (nt {nt}, pos {:?})",
                 pos
@@ -2406,6 +2494,55 @@ fn run_forward_at_inner_ex(
         );
         crate::gpu::phase_forward();
         let start_layer = split.start_layer();
+        // Batched capture: one payload per token from the final
+        // residual stream + FFN pre-mix, HCA captured per position.
+        if matches!(split, Split::CaptureBatch(_)) {
+            let Some(pp) = pre_prev.as_ref() else {
+                return Err(EngineError::Shape(
+                    "stage2 batch capture: pre_prev unset after Stage-1 layers".into(),
+                ));
+            };
+            if pp.len() != hc::HC_MULT * nt {
+                return Err(EngineError::Shape(format!(
+                    "stage2 batch capture: pre_prev len {} != HC*nt {}",
+                    pp.len(),
+                    hc::HC_MULT * nt
+                )));
+            }
+            let hc_dim = hc * n_embd;
+            let mut payloads = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let hc_residual: Vec<f32> = inp[t * hc_dim..(t + 1) * hc_dim].to_vec();
+                let mut pre_prev_arr = [0.0f32; 4];
+                for h in 0..hc {
+                    pre_prev_arr[h] = pp[h * nt + t];
+                }
+                let hca = backend.hca_state_for_position(t)?.ok_or_else(|| {
+                    EngineError::Shape(format!(
+                        "stage2 batch capture: no HCA state for pos {t} (Layer-20 comp / \
+                         Layer-32 top-k / Layer-20 cand)"
+                    ))
+                })?;
+                if hca.comp_dim != hp.n_embd_head + hp.indexer_head_size
+                    || hca.comp_rows.len() != hca.comp_dim
+                {
+                    return Err(EngineError::Shape(format!(
+                        "stage2 batch capture: HCA comp row shape {}x{} != 1 x {} (pos {t})",
+                        hca.comp_rows.len(),
+                        hca.comp_dim,
+                        hp.n_embd_head + hp.indexer_head_size
+                    )));
+                }
+                payloads.push(Stage2Payload {
+                    hidden: hc_residual[..n_embd].to_vec(),
+                    hc_residual,
+                    hca,
+                    pre_prev: pre_prev_arr,
+                });
+            }
+            let _ = stage1_ms;
+            return Ok(ForwardOutcome::CapturedBatch(payloads));
+        }
         let position = pos[0] as usize;
         let pre_prev_arr: [f32; 4] = match pre_prev.as_deref() {
             Some(pp) if pp.len() == hc::HC_MULT => {
@@ -2475,6 +2612,8 @@ fn run_forward_at_inner_ex(
                     pre_prev: pre_prev_arr,
                 }));
             }
+            // Handled above (batched capture returns before this match).
+            Split::CaptureBatch(_) => unreachable!("CaptureBatch handled above"),
         }
     }
 
@@ -2600,6 +2739,17 @@ impl Engine {
         start_layer: usize,
     ) -> Result<crate::stage2_client::Stage2Response, EngineError> {
         run_forward_at_stage2(self, tokens, pos, backend, client, start_layer)
+    }
+
+    /// Batched Stage-1 prefill (see `forward_stage1_batch`).
+    pub fn forward_stage1_batch(
+        &mut self,
+        backend: &mut dyn SublayerBackend,
+        tokens: &[u32],
+        start_pos: usize,
+        start_layer: usize,
+    ) -> Result<Vec<Stage2Payload>, EngineError> {
+        forward_stage1_batch(self, backend, tokens, start_pos, start_layer)
     }
 }
 
