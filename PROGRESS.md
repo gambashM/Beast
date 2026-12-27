@@ -5,6 +5,27 @@ Update this file at the end of every work session.
 
 ## Current milestone: STRATEGIC PIVOT PROPOSED (ADR-0003 `beast-native`) - GATE 0 APPROVED; N1 IN PROGRESS (quant + loader + ops + tokenizer layers COMPLETE + verified; state/engram/engine/parity remaining)
 
+### N3-4 Chunked Prefill scaling (2026-12-27) - start_pos>0 batched, attention + MoE + DenseStream perf (UNCOMMITTED)
+
+`forward_stage1_batch` now batches ANY contiguous chunk `[start_pos..start_pos+nt)`
+over persistent KV/HCA/Engram state (Dsv4State `pending_tokens` + append_window_k /
+append_comp_scratch, global comp pooling, chunk-local topk flat + global topk_rows;
+`end_forward` commits; Engram prev windows from retained history). Multi-chunk test
+(64+64+4 vs sequential nt=1, all 132 positions + pos 132) bit-exact.
+Profiling: `stage1-breakdown` now divides by total tokens (PH_TOKENS) and prints
+gpu_dense_cuda / attn_compute / slab_wait / cpu_moe_compute / engram/other / total.
+Perf: attend_head skips -inf-masked keys (bit-exact); token-parallel Fp16 attention,
+parallel norm/rope + indexer scoring; DenseStream staging 512 KiB -> 8 MiB
+(PIN/DEV_X) and 131072 -> 4M floats (DEV_Y); batched router + shared-expert
+DenseStream runs; CPU MoE `expert_ffn_group` (row-chunk outer loop, per-token
+prequantized acts, weight slab swept once per chunk); EXPERT_BATCH_CHUNK 16 -> 64.
+Benches (mock Stage-2, GPU idle): nt=33 chunk128 454.6 vs chunk1 556.0 ms/tok;
+nt=132 chunk128 342.9 vs chunk1 446.4; nt=528 (4x128) 354.7 ms/tok. Remaining
+dominant cost is routed MoE: slab_wait 58-156 + cpu_moe_compute 148-164 ms/tok
+(expert working set ~370 GiB >> 32 GiB slab; ~3 GB/s effective storage).
+10-30 tok/s needs GPU expert residency, not reachable by chunking alone.
+Cold SHA `A728EC0B...AAC1B22` + bisect `1AEC823E...` re-verified after all changes.
+
 ### N3-4 Chunked Prefill Pass 1 (2026-12-27) - batched Stage-1 prefill, parity-verified (UNCOMMITTED, pending debug nt=33 rerun)
 
 `forward_stage1_batch(tokens, start_pos, start_layer)` in `crates/beast-native/src/engine.rs`

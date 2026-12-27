@@ -324,9 +324,9 @@ pub fn build_hc_mixes_dev(
     }
     match fn_dev {
         Some(dev) if nt > 1 => {
-            // Sub-batch: DenseStream input staging caps at 512 KiB
-            // (beast-ffi DEV_X_CAP/PIN_X_CAP); 120k floats leaves margin.
-            let per_run = (120_000usize / hc_dim).max(1);
+            // Sub-batch: DenseStream input staging caps at 8 MiB
+            // (beast-ffi DEV_X_CAP/PIN_X_CAP); leave margin below it.
+            let per_run = (1_900_000usize / hc_dim).max(1);
             for base in (0..nt).step_by(per_run) {
                 let count = per_run.min(nt - base);
                 crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {

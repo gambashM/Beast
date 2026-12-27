@@ -438,11 +438,11 @@ impl QuantMat {
             return Ok(());
         };
         let view = dev.slice(row0, nrows)?;
-        // DenseStream staging caps: inputs 512 KiB (DEV_X_CAP/PIN_X_CAP)
-        // and outputs 131072 floats (DEV_Y_CAP_F32, grows only at
-        // region start). Sub-batch so one run fits both.
-        let per_run = (120_000usize / n_cols.max(1))
-            .min(131_072usize / nrows.max(1))
+        // DenseStream staging caps: inputs 8 MiB (DEV_X_CAP/PIN_X_CAP)
+        // and outputs 4M floats (DEV_Y_CAP_F32). Sub-batch so one run
+        // fits both (leaving margin below the caps).
+        let per_run = (1_900_000usize / n_cols.max(1))
+            .min(4_000_000usize / nrows.max(1))
             .max(1);
         for base in (0..nt).step_by(per_run) {
             let count = per_run.min(nt - base);
@@ -528,7 +528,12 @@ pub struct AttnWeights {
 /// F16-rounded at store time (guardrail #1): window K rows and comp rows.
 #[derive(Debug, Clone)]
 pub struct Dsv4State {
+    /// Committed total positions (rows stored so far). During a chunked
+    /// forward this is the chunk's `start_pos`; `pending_tokens` holds
+    /// the chunk size until `commit_chunk` runs after all layers.
     n_tokens: usize,
+    /// Chunk size in flight (0 when idle / chunk-0 dense state).
+    pending_tokens: usize,
     comp_row_dim: usize,
     /// window K row width (n_embd_head).
     window_k_dim: usize,
@@ -879,6 +884,7 @@ impl Dsv4State {
         debug_assert!(dtype == KvDtype::Fp16 || n_rot > 0);
         Self {
             n_tokens,
+            pending_tokens: 0,
             comp_row_dim,
             window_k_dim,
             window_k: (0..n_layer).map(|_| None).collect(),
@@ -1232,6 +1238,26 @@ impl Dsv4State {
         self.n_tokens += 1;
     }
 
+    /// Chunked prefill: mark `nt` rows as in flight at `n_tokens`
+    /// (the chunk's start_pos). Append methods below extend the
+    /// history rows; `commit_chunk` advances `n_tokens` once all
+    /// layers of the chunk have run.
+    pub fn begin_chunk(&mut self, nt: usize) {
+        assert_eq!(self.pending_tokens, 0, "chunk already in flight");
+        self.pending_tokens = nt;
+    }
+
+    pub fn commit_chunk(&mut self) {
+        if self.pending_tokens > 0 {
+            self.n_tokens += self.pending_tokens;
+            self.pending_tokens = 0;
+        }
+    }
+
+    pub fn pending_tokens(&self) -> usize {
+        self.pending_tokens
+    }
+
     /// Streaming: append one roped window-K row for layer `il` at position
     /// `n_tokens`. Fp16: F16-round at store (guardrail #1). Compressed:
     /// quantize once into the packed buffer (never re-rounded on read).
@@ -1285,6 +1311,27 @@ impl Dsv4State {
         slot.0.clear();
         slot.0.extend_from_slice(s_kv);
         slot.1.clear();
+        slot.1.extend_from_slice(s_sc);
+    }
+
+    /// Chunked prefill: append the chunk's raw s_kv/s_sc rows to the
+    /// full-history scratch at source `src` (pooling reads global rows,
+    /// including groups straddling the chunk boundary).
+    pub fn append_comp_scratch(&mut self, src: usize, s_kv: &[f32], s_sc: &[f32]) {
+        assert_eq!(s_kv.len(), s_sc.len());
+        assert_eq!(s_kv.len() % self.window_k_dim, 0);
+        let nt = s_kv.len() / self.window_k_dim;
+        assert_eq!(
+            self.pending_tokens, nt,
+            "append_comp_scratch without begin_chunk"
+        );
+        let slot = self.comp_scratch[src].get_or_insert_with(|| (Vec::new(), Vec::new()));
+        assert_eq!(
+            slot.0.len(),
+            self.n_tokens * self.window_k_dim,
+            "comp scratch append desync"
+        );
+        slot.0.extend_from_slice(s_kv);
         slot.1.extend_from_slice(s_sc);
     }
 
@@ -1394,6 +1441,56 @@ impl Dsv4State {
         }
     }
 
+    /// Chunked prefill: append `rows` (the chunk's window-K rows, global
+    /// positions `n_tokens .. n_tokens + rows.len()/dim`) to layer `il`'s
+    /// history. Fp16 appends F16-rounded rows; compressed encodes new
+    /// rows and pins them per the resident-tier rule.
+    pub fn append_window_k(&mut self, il: usize, rows: &[f32]) {
+        let start = self.n_tokens;
+        assert_eq!(rows.len() % self.window_k_dim, 0);
+        let nt = rows.len() / self.window_k_dim;
+        assert_eq!(
+            self.pending_tokens, nt,
+            "append_window_k without begin_chunk"
+        );
+        if self.dtype == KvDtype::Fp16 {
+            let slot = self.window_k[il].get_or_insert_with(Vec::new);
+            assert_eq!(
+                slot.len(),
+                start * self.window_k_dim,
+                "window K append desync"
+            );
+            for &v in rows {
+                slot.push(f16_round(v));
+            }
+        } else {
+            let rl = self.window_packed_row_len();
+            let slot = self.window_k_packed[il].get_or_insert_with(Vec::new);
+            assert_eq!(slot.len(), start * rl, "packed window K append desync");
+            for t in 0..nt {
+                crate::quant::encode_segment(
+                    &rows[t * self.window_k_dim..(t + 1) * self.window_k_dim],
+                    self.n_rot,
+                    self.dtype,
+                    slot,
+                );
+            }
+        }
+        if self.slot_keeping && self.dtype != KvDtype::Fp16 {
+            let total = start + nt;
+            let recent_from = total.saturating_sub(self.n_swa);
+            for t in start..total {
+                if t < self.n_sink || t >= recent_from {
+                    self.pin_window_row(
+                        il,
+                        t,
+                        &rows[(t - start) * self.window_k_dim..(t - start + 1) * self.window_k_dim],
+                    );
+                }
+            }
+        }
+    }
+
     /// Comp rows of source layer `src`: [n_rows][comp_row_dim].
     pub fn comp_rows(&self, src: usize) -> Option<&[f32]> {
         self.comp_rows.get(src)?.as_deref()
@@ -1446,9 +1543,47 @@ impl Dsv4State {
     }
 
     pub fn set_topk(&mut self, src: usize, ids: &[u32], k: usize) {
-        assert_eq!(ids.len(), self.n_tokens * k);
+        // Chunked: ids cover the in-flight chunk (`pending_tokens`), not
+        // the committed history. Chunk-local flat storage (consumers read
+        // local rows); per-position rows live in `topk_rows`.
+        assert!(
+            ids.len() == self.n_tokens * k || ids.len() == self.pending_tokens * k,
+            "set_topk len {} != n_tokens/pending * k",
+            ids.len()
+        );
         self.topk[src] = Some(ids.to_vec());
         self.topk_k[src] = k;
+    }
+
+    /// Chunked prefill: extend the per-position top-k rows (`topk_row`)
+    /// with the chunk's flat `[nt][k]` rows at global positions
+    /// `start_pos .. start_pos + nt`, padding any gap with empty rows.
+    pub fn extend_topk_rows(&mut self, src: usize, start_pos: usize, ids: &[u32], k: usize) {
+        if k == 0 || ids.is_empty() {
+            return;
+        }
+        let slot = self.topk_rows[src].get_or_insert_with(Vec::new);
+        while slot.len() < start_pos {
+            slot.push(Vec::new());
+        }
+        for t in 0..ids.len() / k {
+            slot.push(ids[t * k..(t + 1) * k].to_vec());
+        }
+    }
+
+    /// Chunked prefill: extend per-position candidate rows (`cand_row`)
+    /// with the chunk's flat `[nt][k]` rows at global `start_pos..`.
+    pub fn extend_cand_rows(&mut self, start_pos: usize, ids: &[u32], k: usize) {
+        if k == 0 || ids.is_empty() {
+            return;
+        }
+        let slot = self.cand_rows.get_or_insert_with(Vec::new);
+        while slot.len() < start_pos {
+            slot.push(Vec::new());
+        }
+        for t in 0..ids.len() / k {
+            slot.push(ids[t * k..(t + 1) * k].to_vec());
+        }
     }
 
     /// Top-k comp-row ids of indexer-source layer `src`: [nt][k].
@@ -1461,7 +1596,11 @@ impl Dsv4State {
     }
 
     pub fn set_cand_sel(&mut self, ids: &[u32], k: usize) {
-        assert_eq!(ids.len(), self.n_tokens * k);
+        assert!(
+            ids.len() == self.n_tokens * k || ids.len() == self.pending_tokens * k,
+            "set_cand_sel len {} != n_tokens/pending * k",
+            ids.len()
+        );
         self.cand_sel = Some(ids.to_vec());
         self.cand_k = k;
     }
@@ -1545,6 +1684,11 @@ fn indexer_score_row(
     assert_eq!(iq.len(), iw.len() * ieh);
     assert_eq!(out.len(), n_comp);
     for j in 0..n_comp {
+        if j >= n_vis {
+            // Invisible rows are -inf by contract; skip the dots.
+            out[j] = f32::NEG_INFINITY;
+            continue;
+        }
         let krow = &ik[j * comp_row_dim + n_embd_head..];
         let mut s = 0.0f32;
         for h in 0..iw.len() {
@@ -1555,7 +1699,7 @@ fn indexer_score_row(
             }
             s += d.max(0.0) * iw[h]; // relu then weight (:748)
         }
-        out[j] = if j < n_vis { s } else { f32::NEG_INFINITY };
+        out[j] = s;
     }
 }
 
@@ -1620,6 +1764,7 @@ fn apply_cand_mask(score: &mut [f32], bs: usize, selected: &[u32]) {
 /// denominator-only per-head sink (ops.cpp:6052-6068, 9130-9146); then the
 /// weighted sum over the (K == V) key rows. `key(u)` selects the window row
 /// or the comp row for global key index u.
+#[allow(clippy::needless_range_loop)] // u indexes both mask and key(u)
 fn attend_head<'a, F>(
     qh: &[f32],
     n_keys: usize,
@@ -1631,24 +1776,46 @@ fn attend_head<'a, F>(
 ) where
     F: Fn(usize) -> &'a [f32],
 {
+    // Skip -inf-masked keys entirely: exp(-inf - M) == 0 and p == 0
+    // contributes exactly 0.0 to both the softmax denominator and the
+    // weighted sum, so compacting to the visible keys only is bit-exact
+    // (finite entries keep their order). Masked keys were ~half the
+    // work (causality) plus most comp keys (top-k).
     let mut x = vec![0.0f32; n_keys];
-    for (u, xv) in x.iter_mut().enumerate() {
+    let mut ci = 0usize;
+    for u in 0..n_keys {
+        if mask[u] == f32::NEG_INFINITY {
+            continue;
+        }
         let k = key(u);
         assert_eq!(k.len(), qh.len());
         let mut d = 0.0f32;
         for (a, b) in k.iter().zip(qh.iter()) {
             d += a * b;
         }
-        *xv = d;
+        x[ci] = d;
+        ci += 1;
     }
-    // wp = x*scale + mask; M = max(max x, sink); p = exp(x-M)/Σ; sink eats
-    // denominator mass only (ops::softmax_row_sinks).
-    softmax_row_sinks(&mut x, kq_scale, Some(mask), Some(sink));
+    if ci == 0 {
+        for o in out.iter_mut() {
+            *o = 0.0;
+        }
+        return;
+    }
+    // wp = x*scale + 0 (visible keys only; mask is 0 for all of them);
+    // M = max(max x, sink); p = exp(x-M)/Σ; sink eats denominator only.
+    softmax_row_sinks(&mut x[..ci], kq_scale, None, Some(sink));
     for o in out.iter_mut() {
         *o = 0.0;
     }
-    for (u, &p) in x.iter().enumerate() {
+    let mut ci = 0usize;
+    for u in 0..n_keys {
+        if mask[u] == f32::NEG_INFINITY {
+            continue;
+        }
         let k = key(u);
+        let p = x[ci];
+        ci += 1;
         for (o, &kv) in out.iter_mut().zip(k.iter()) {
             *o += p * kv;
         }
@@ -1666,6 +1833,7 @@ fn attend_head<'a, F>(
 /// dotted/accumulated directly from that copy, cold rows stay fused
 /// over packed bytes (prefetched/staged rows arrive via `key`).
 #[allow(clippy::too_many_arguments)] // packed key closure + dims + dtype + mask/sink
+#[allow(clippy::needless_range_loop)] // u indexes both mask and key(u)
 fn attend_head_packed<'a, F, R>(
     qh: &[f32],
     n_keys: usize,
@@ -1682,9 +1850,14 @@ fn attend_head_packed<'a, F, R>(
     F: Fn(usize) -> &'a [u8],
     R: Fn(usize) -> Option<&'a [f32]>,
 {
+    // Skip -inf-masked keys (bit-exact: exp(-inf-M)==0, p==0 adds 0.0).
     let mut x = vec![0.0f32; n_keys];
-    for (u, xv) in x.iter_mut().enumerate() {
-        *xv = match resident(u) {
+    let mut ci = 0usize;
+    for u in 0..n_keys {
+        if mask[u] == f32::NEG_INFINITY {
+            continue;
+        }
+        x[ci] = match resident(u) {
             Some(r) => {
                 let mut d = 0.0f32;
                 for (a, b) in r.iter().zip(qh.iter()) {
@@ -1694,12 +1867,25 @@ fn attend_head_packed<'a, F, R>(
             }
             None => crate::quant::dot_segment(qh, key(u), dim, n_rot, dt),
         };
+        ci += 1;
     }
-    softmax_row_sinks(&mut x, kq_scale, Some(mask), Some(sink));
+    if ci == 0 {
+        for o in out.iter_mut() {
+            *o = 0.0;
+        }
+        return;
+    }
+    softmax_row_sinks(&mut x[..ci], kq_scale, None, Some(sink));
     for o in out.iter_mut() {
         *o = 0.0;
     }
-    for (u, &p) in x.iter().enumerate() {
+    let mut ci = 0usize;
+    for u in 0..n_keys {
+        if mask[u] == f32::NEG_INFINITY {
+            continue;
+        }
+        let p = x[ci];
+        ci += 1;
         match resident(u) {
             Some(r) => {
                 for (o, &kv) in out.iter_mut().zip(r.iter()) {
@@ -1783,15 +1969,33 @@ pub fn build_attention41(
             cur.len()
         )));
     }
-    // dense single-sequence recompute: positions are 0..nt-1
+    // Dense single-sequence recompute: positions are contiguous
+    // `start_pos .. start_pos + nt` (chunked prefill: any start_pos).
+    // Chunk 0: state was created with n_tokens == nt. Later chunks:
+    // state holds the committed history (n_tokens == start_pos) and
+    // `pending_tokens == nt` until commit_chunk after all layers.
+    if pos[0] < 0 {
+        return Err(AttentionError::State(format!("pos[0] = {} < 0", pos[0])));
+    }
     for (t, &p) in pos.iter().enumerate() {
-        if p != t as i32 {
+        if p != pos[0] + t as i32 {
             return Err(AttentionError::State(format!(
-                "pos[{t}] = {p} != {t}: N1 dense recompute requires pos[t] == t"
+                "pos[{t}] = {p} != start_pos + {t} ({}): positions must be contiguous",
+                pos[0] + t as i32
             )));
         }
     }
-    if state.n_tokens() != nt {
+    let start_pos = pos[0] as usize;
+    let chunked = start_pos > 0;
+    if chunked {
+        if state.n_tokens() != start_pos || state.pending_tokens() != nt {
+            return Err(AttentionError::State(format!(
+                "chunked state: n_tokens {} / pending {} != start_pos {start_pos} / nt {nt}",
+                state.n_tokens(),
+                state.pending_tokens()
+            )));
+        }
+    } else if state.n_tokens() != nt {
         return Err(AttentionError::State(format!(
             "state has {} tokens, batch has {nt}",
             state.n_tokens()
@@ -1866,10 +2070,15 @@ pub fn build_attention41(
         let mut tmp = vec![0.0f32; nt * qlr];
         w.wq_a
             .matmul_rows_batch(cur, &mut tmp, nt, n_embd, 0, qlr)?;
-        let mut nrm = vec![0.0f32; qlr];
-        for t in 0..nt {
-            rms_norm_row(&tmp[t * qlr..(t + 1) * qlr], eps, &mut nrm);
-            mul_weight_row(&w.q_a_norm, &nrm, &mut qr[t * qlr..(t + 1) * qlr]);
+        {
+            use rayon::prelude::*;
+            tmp.par_chunks(qlr)
+                .zip(qr.par_chunks_mut(qlr))
+                .for_each(|(src, dst)| {
+                    let mut nrm = vec![0.0f32; qlr];
+                    rms_norm_row(src, eps, &mut nrm);
+                    mul_weight_row(&w.q_a_norm, &nrm, dst);
+                });
         }
     }
 
@@ -1881,18 +2090,18 @@ pub fn build_attention41(
         let mut tmp = vec![0.0f32; nt * cfg.n_head * neh];
         w.wq_b
             .matmul_rows_batch(&qr, &mut tmp, nt, qlr, 0, cfg.n_head * neh)?;
-        for t in 0..nt {
-            let cache = regime.cache(pos[t], n_rot);
-            for h in 0..cfg.n_head {
-                rope_apply(
-                    &mut tmp[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                    q_off,
-                    n_rot,
-                    &cache,
-                );
-            }
-            q[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]
-                .copy_from_slice(&tmp[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]);
+        {
+            use rayon::prelude::*;
+            tmp.par_chunks_mut(cfg.n_head * neh)
+                .zip(q.par_chunks_mut(cfg.n_head * neh))
+                .enumerate()
+                .for_each(|(t, (src, dst))| {
+                    let cache = regime.cache(pos[t], n_rot);
+                    for h in 0..cfg.n_head {
+                        rope_apply(&mut src[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
+                    }
+                    dst.copy_from_slice(src);
+                });
         }
     }
 
@@ -1902,15 +2111,25 @@ pub fn build_attention41(
         let mut wk = vec![0.0f32; nt * neh];
         let mut tmp = vec![0.0f32; nt * neh];
         w.wkv.matmul_rows_batch(cur, &mut tmp, nt, n_embd, 0, neh)?;
-        let mut nrm = vec![0.0f32; neh];
-        for t in 0..nt {
-            rms_norm_row(&tmp[t * neh..(t + 1) * neh], eps, &mut nrm);
-            mul_weight_row(&w.kv_norm, &nrm, &mut tmp[t * neh..(t + 1) * neh]);
-            let cache = regime.cache(pos[t], n_rot);
-            rope_apply(&mut tmp[t * neh..(t + 1) * neh], q_off, n_rot, &cache);
-            wk[t * neh..(t + 1) * neh].copy_from_slice(&tmp[t * neh..(t + 1) * neh]);
+        {
+            use rayon::prelude::*;
+            tmp.par_chunks_mut(neh)
+                .zip(wk.par_chunks_mut(neh))
+                .enumerate()
+                .for_each(|(t, (src, dst))| {
+                    let mut nrm = vec![0.0f32; neh];
+                    rms_norm_row(src, eps, &mut nrm);
+                    mul_weight_row(&w.kv_norm, &nrm, src);
+                    let cache = regime.cache(pos[t], n_rot);
+                    rope_apply(src, q_off, n_rot, &cache);
+                    dst.copy_from_slice(src);
+                });
         }
-        state.set_window_k(il, &wk);
+        if chunked {
+            state.append_window_k(il, &wk);
+        } else {
+            state.set_window_k(il, &wk);
+        }
     }
 
     // ---- comp rows at kv-source layers (deepseek41.cpp:630-680) ----
@@ -1939,20 +2158,40 @@ pub fn build_attention41(
           // comp group whose earlier tokens predate the step (ratio > 1
           // boundary). The dense path reads only its LOCAL scratch below, so
           // this write cannot change any dense output.
-        state.set_comp_scratch(kv_src as usize, &s_kv, &s_sc);
+        if chunked {
+            state.append_comp_scratch(kv_src as usize, &s_kv, &s_sc);
+        } else {
+            state.set_comp_scratch(kv_src as usize, &s_kv, &s_sc);
+        }
 
-        // one row per completed group; fires at (pos+1) % ratio == 0
-        // (llama-kv-cache-dsv4.cpp:541-549), write_pos = pos+1-ratio = g*ratio.
-        let n_groups = nt / ratio as usize;
+        // One row per group completed by this chunk (global group ids;
+        // a group straddling the chunk boundary pools from the full
+        // history scratch appended above). write_pos = g*ratio.
+        let total_pos = start_pos + nt;
+        let g_first = if start_pos.is_multiple_of(ratio as usize) {
+            start_pos / ratio as usize
+        } else {
+            start_pos / ratio as usize + 1
+        };
+        let n_groups_total = total_pos / ratio as usize;
+        // Pool from the full-history scratch (chunked) or this chunk's
+        // local scratch (chunk 0, identical bits).
+        let (pool_kv, pool_sc): (&[f32], &[f32]) = if chunked {
+            let (a, b) = state.comp_scratch_rows(kv_src as usize).unwrap();
+            (a.as_slice(), b.as_slice())
+        } else {
+            (s_kv.as_slice(), s_sc.as_slice())
+        };
         let mut pooled = vec![0.0f32; neh];
         let mut latent = vec![0.0f32; neh];
         let mut ik = vec![0.0f32; ieh];
         let mut row = vec![0.0f32; comp_dim];
         let mut nrm = vec![0.0f32; neh.max(ieh)];
-        for g in 0..n_groups {
+        let mut new_rows: Vec<(usize, Vec<f32>)> = Vec::new();
+        for g in g_first..n_groups_total {
             let tok0 = g * ratio as usize;
             // v/s → per-channel softmax → Σ v·p (:652-658)
-            pool_group(&s_kv, &s_sc, neh, tok0, ratio as usize, &mut pooled);
+            pool_group(pool_kv, pool_sc, neh, tok0, ratio as usize, &mut pooled);
             // rmsnorm (comp_norm) → comp latent (:659)
             rms_norm_row(&pooled, eps, &mut latent);
             mul_weight_row(comp_norm, &latent, &mut nrm[..neh]);
@@ -1970,7 +2209,9 @@ pub fn build_attention41(
             // row = [comp_latent | index_key] (:667), F16 store (:668, cpy_k)
             row[..neh].copy_from_slice(&latent);
             row[neh..].copy_from_slice(&ik);
-
+            new_rows.push((g, row.clone()));
+        }
+        for (g, row) in new_rows {
             state.set_comp_row(kv_src as usize, g, &row);
         }
     }
@@ -1996,21 +2237,20 @@ pub fn build_attention41(
         let mut iw = vec![0.0f32; nt * nih];
         idx_qb.matmul_rows_batch(&qr, &mut iq, nt, qlr, 0, nih * ieh)?;
         idx_proj.matmul_rows_batch(cur, &mut iw, nt, n_embd, 0, nih)?;
-        for t in 0..nt {
-            let cache = regime.cache(pos[t], n_rot);
-            // iq is [indexer_head_size, indexer_n_head] per token: rope each
-            // head's 128-d column at [ik_off, ik_off+n_rot) (:711-712)
-            for h in 0..nih {
-                rope_apply(
-                    &mut iq[t * nih * ieh + h * ieh..t * nih * ieh + (h + 1) * ieh],
-                    ik_off,
-                    n_rot,
-                    &cache,
-                );
-            }
-            for v in iw[t * nih..(t + 1) * nih].iter_mut() {
-                *v *= cfg.iw_scale; // 1/sqrtf(ieh*nih) (:715)
-            }
+        {
+            use rayon::prelude::*;
+            iq.par_chunks_mut(nih * ieh)
+                .zip(iw.par_chunks_mut(nih))
+                .enumerate()
+                .for_each(|(t, (iq_t, iw_t))| {
+                    let cache = regime.cache(pos[t], n_rot);
+                    for h in 0..nih {
+                        rope_apply(&mut iq_t[h * ieh..(h + 1) * ieh], ik_off, n_rot, &cache);
+                    }
+                    for v in iw_t.iter_mut() {
+                        *v *= cfg.iw_scale;
+                    }
+                });
         }
 
         let pick_blk = cfg.cand_src == il as i32;
@@ -2025,65 +2265,83 @@ pub fn build_attention41(
         } else {
             0
         };
-        let mut score = vec![0.0f32; n_comp];
+        // Per-query scoring is independent: parallelize over t with a
+        // local score row per query (same dots, same top-k order).
+        let cand_sel_snapshot: Option<&[u32]> = state.cand_sel();
+        let cand_kb_snap = state.cand_k();
         let mut ids_flat = vec![0u32; nt * k_sel];
         let mut cand_flat = if pick_blk {
             Some(vec![0u32; nt * cand_kb])
         } else {
             None
         };
-
-        for t in 0..nt {
-            let n_vis = ((pos[t] as usize) + 1) / r; // (pos+1)/ratio (:521)
-            match rows {
-                Some(rows) => indexer_score_row(
-                    &iq[t * nih * ieh..],
-                    &iw[t * nih..],
-                    rows,
-                    comp_dim,
-                    neh,
-                    n_comp,
-                    n_vis,
-                    &mut score,
-                ),
-                None => indexer_score_row_packed(
-                    &iq[t * nih * ieh..],
-                    &iw[t * nih..],
-                    state,
-                    rd,
-                    ieh,
-                    n_rot,
-                    n_comp,
-                    n_vis,
-                    &mut score,
-                ),
-            }
-
-            if pick_blk {
-                // level-1: pick the candidate blocks (:755-764)
-                let sel = select_cand_blocks(
-                    &score,
-                    n_comp,
-                    bs,
-                    n_vis,
-                    cfg.cand_pin_value,
-                    cfg.cand_topk_blocks,
-                );
-                let k = sel.len();
-                cand_flat.as_mut().unwrap()[t * cand_kb..t * cand_kb + k].copy_from_slice(&sel);
-            } else if use_blk {
-                // level-2: own scores restricted to the source's blocks (:765-787)
-                let sel = state.cand_sel().unwrap();
-                let kb = state.cand_k();
-                apply_cand_mask(&mut score, bs, &sel[t * kb..(t + 1) * kb]);
-            }
-
-            let ids = top_k_indices(&score, k_sel);
-            ids_flat[t * k_sel..(t + 1) * k_sel].copy_from_slice(&ids);
+        {
+            use rayon::prelude::*;
+            let cand_flat_ref = cand_flat.as_mut();
+            let cand_chunks: Vec<&mut [u32]> = match cand_flat_ref {
+                Some(v) if cand_kb > 0 => v.chunks_mut(cand_kb).collect(),
+                _ => Vec::new(),
+            };
+            // Score in parallel over t; ids via par_chunks_mut on
+            // ids_flat, cand chunks behind a Mutex (indexed by t).
+            let cand_chunks = std::sync::Mutex::new(cand_chunks);
+            ids_flat
+                .par_chunks_mut(k_sel)
+                .enumerate()
+                .for_each(|(t, ids_out)| {
+                    let n_vis = ((pos[t] as usize) + 1) / r;
+                    let mut score = vec![0.0f32; n_comp];
+                    match rows {
+                        Some(rows) => indexer_score_row(
+                            &iq[t * nih * ieh..],
+                            &iw[t * nih..],
+                            rows,
+                            comp_dim,
+                            neh,
+                            n_comp,
+                            n_vis,
+                            &mut score,
+                        ),
+                        None => indexer_score_row_packed(
+                            &iq[t * nih * ieh..],
+                            &iw[t * nih..],
+                            state,
+                            rd,
+                            ieh,
+                            n_rot,
+                            n_comp,
+                            n_vis,
+                            &mut score,
+                        ),
+                    }
+                    if pick_blk {
+                        let sel = select_cand_blocks(
+                            &score,
+                            n_comp,
+                            bs,
+                            n_vis,
+                            cfg.cand_pin_value,
+                            cfg.cand_topk_blocks,
+                        );
+                        let k = sel.len();
+                        let mut guard = cand_chunks.lock().unwrap();
+                        guard[t][..k].copy_from_slice(&sel);
+                    } else if use_blk {
+                        let sel =
+                            &cand_sel_snapshot.unwrap()[t * cand_kb_snap..(t + 1) * cand_kb_snap];
+                        apply_cand_mask(&mut score, bs, sel);
+                    }
+                    let ids = top_k_indices(&score, k_sel);
+                    ids_out[..ids.len()].copy_from_slice(&ids);
+                });
+            drop(cand_chunks);
         }
+        let cand_flat = cand_flat;
         state.set_topk(il, &ids_flat, k_sel);
+        state.extend_topk_rows(il, start_pos, &ids_flat, k_sel);
         if let Some(c) = cand_flat {
             state.set_cand_sel(&c, cand_kb);
+            state.extend_cand_rows(start_pos, &c, cand_kb);
         }
     }
 
@@ -2131,53 +2389,50 @@ pub fn build_attention41(
         // layer must be this layer's read layer (guaranteed by derive routing)
         debug_assert!(!use_comp || (topk_src as usize) < cfg.n_layer);
 
-        let n_keys = nt + if use_comp { n_comp } else { 0 };
-        let mut mask_row = vec![0.0f32; n_keys];
-        let mut sel_flag = vec![false; n_comp];
-        // N3-3 Step 2: key-read hit/miss accounting, accumulated after
-        // the loop (top_ids borrows state immutably inside it).
-        let mut kr_hits = 0u64;
-        let mut kr_misses = 0u64;
+        let total_pos = start_pos + nt;
+        let n_keys = total_pos + if use_comp { n_comp } else { 0 };
+        // Key-read accounting is t-independent; count once, scale by nt.
+        // (Accumulated after the loop: top_ids borrows state immutably.)
+        let (kr_h, kr_m) =
+            state.key_read_counts(il, rd, total_pos, if use_comp { n_comp } else { 0 });
 
-        for t in 0..nt {
-            let (h, m) = state.key_read_counts(il, rd, nt, if use_comp { n_comp } else { 0 });
-            kr_hits += h;
-            kr_misses += m;
-            window_mask_row(pos, t, cfg.n_swa, &mut mask_row[..nt]);
-            if use_comp {
-                // sel_mask = -inf everywhere, 0 at top-k ids, + visibility
-                // (build_top_k_mask, llama-graph.cpp:3746-3770 + :888 note:
-                // invisible picks stay -inf)
-                let n_vis = ((pos[t] as usize) + 1) / r;
-                for f in sel_flag.iter_mut() {
-                    *f = false;
-                }
-                for &id in &top_ids[t * k_sel..(t + 1) * k_sel] {
-                    let j = id as usize;
-                    if j < n_comp {
-                        sel_flag[j] = true;
-                    }
-                }
-                for (j, m) in mask_row[nt..].iter_mut().enumerate() {
-                    *m = if sel_flag[j] && j < n_vis {
-                        0.0
-                    } else {
+        if packed {
+            let mut mask_row = vec![0.0f32; n_keys];
+            let mut sel_flag = vec![false; n_comp];
+            for t in 0..nt {
+                for (u, m) in mask_row[..total_pos].iter_mut().enumerate() {
+                    *m = if u > start_pos + t || (t + start_pos - u) >= cfg.n_swa {
                         f32::NEG_INFINITY
+                    } else {
+                        0.0
                     };
                 }
-            }
-            if packed {
-                // Packed keys: window-K rows / comp LATENT segment (segment
-                // 0; the ik tail feeds the indexer only — see below).
-                // N3-3 Step 2: staged (prefetched) comp segments first;
-                // pinned window rows read from the fp16 resident tier.
+                if use_comp {
+                    let n_vis = ((pos[t] as usize) + 1) / r;
+                    for f in sel_flag.iter_mut() {
+                        *f = false;
+                    }
+                    for &id in &top_ids[t * k_sel..(t + 1) * k_sel] {
+                        let j = id as usize;
+                        if j < n_comp {
+                            sel_flag[j] = true;
+                        }
+                    }
+                    for (j, m) in mask_row[total_pos..].iter_mut().enumerate() {
+                        *m = if sel_flag[j] && j < n_vis {
+                            0.0
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                    }
+                }
                 let key = |u: usize| -> &[u8] {
-                    if u < nt {
+                    if u < total_pos {
                         state.window_packed_row(il, u)
-                    } else if let Some(seg) = state.comp_staged_segment(rd, u - nt, 0) {
+                    } else if let Some(seg) = state.comp_staged_segment(rd, u - total_pos, 0) {
                         seg
                     } else {
-                        state.comp_packed_segment(rd, u - nt, 0)
+                        state.comp_packed_segment(rd, u - total_pos, 0)
                     }
                 };
                 let resident = |u: usize| state.resident_window_row(il, u);
@@ -2198,31 +2453,52 @@ pub fn build_attention41(
                             [t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
                     );
                 }
-            } else {
-                let wk = wk.unwrap();
-                let comp = comp.unwrap_or(&[]);
-                let key = |u: usize| -> &[f32] {
-                    if u < nt {
-                        &wk[u * neh..(u + 1) * neh]
-                    } else {
-                        let j = u - nt;
-                        // C++ dense path (deepseek41.cpp:900-901): comp_k =
-                        // ggml_view_4d(comp_all, n_embd_head, 1, n_comp, ..., 0)
-                        // — offset 0, width n_embd_head → the comp LATENT half.
-                        // Row layout is [latent neh | ik ieh] (concat order,
-                        // deepseek41.cpp:667); the ik tail feeds the INDEXER
-                        // score only (indexer_score_row), never the attention
-                        // dot. Slicing the tail instead panics on the real model
-                        // (ieh 128 != neh 512) and is silently wrong whenever
-                        // ieh == neh.
-                        &comp[j * comp_dim..j * comp_dim + neh]
+            }
+        } else {
+            // Fp16 path: ONE rayon dispatch per layer over token chunks
+            // (heads serial within a token) instead of a rayon dispatch
+            // per token. Same per-(t,h) math/order as before.
+            use rayon::prelude::*;
+            let wk = wk.unwrap();
+            let comp = comp.unwrap_or(&[]);
+            attn.par_chunks_mut(cfg.n_head * neh)
+                .enumerate()
+                .for_each(|(t, token_out)| {
+                    let mut mask_row = vec![0.0f32; n_keys];
+                    for (u, m) in mask_row[..total_pos].iter_mut().enumerate() {
+                        *m = if u > start_pos + t || (start_pos + t - u) >= cfg.n_swa {
+                            f32::NEG_INFINITY
+                        } else {
+                            0.0
+                        };
                     }
-                };
-                use rayon::prelude::*;
-                attn[t * cfg.n_head * neh..(t + 1) * cfg.n_head * neh]
-                    .par_chunks_mut(neh)
-                    .enumerate()
-                    .for_each(|(h, out)| {
+                    if use_comp {
+                        let n_vis = ((pos[t] as usize) + 1) / r;
+                        let mut sel_flag = vec![false; n_comp];
+                        for &id in &top_ids[t * k_sel..(t + 1) * k_sel] {
+                            let j = id as usize;
+                            if j < n_comp {
+                                sel_flag[j] = true;
+                            }
+                        }
+                        for (j, m) in mask_row[total_pos..].iter_mut().enumerate() {
+                            *m = if sel_flag[j] && j < n_vis {
+                                0.0
+                            } else {
+                                f32::NEG_INFINITY
+                            };
+                        }
+                    }
+                    for h in 0..cfg.n_head {
+                        let key = |u: usize| -> &[f32] {
+                            if u < total_pos {
+                                &wk[u * neh..(u + 1) * neh]
+                            } else {
+                                let j = u - total_pos;
+                                // Comp LATENT half only (deepseek41.cpp:900-901).
+                                &comp[j * comp_dim..j * comp_dim + neh]
+                            }
+                        };
                         #[allow(clippy::needless_borrows_for_generic_args)]
                         attend_head(
                             &q[t * cfg.n_head * neh + h * neh
@@ -2232,27 +2508,31 @@ pub fn build_attention41(
                             cfg.kq_scale,
                             &mask_row,
                             w.sinks[h],
-                            out,
+                            &mut token_out[h * neh..(h + 1) * neh],
                         );
-                    });
-            }
+                    }
+                });
         }
-        state.add_key_counts(kr_hits, kr_misses);
+        state.add_key_counts(kr_h * nt as u64, kr_m * nt as u64);
     }
+    crate::gpu::phase_add(
+        crate::gpu::PHASE_ATTN_COMPUTE,
+        attn_t0.elapsed().as_nanos() as u64,
+    );
     state.note_attn(attn_t0.elapsed().as_nanos() as u64, nt as u64);
 
     // ---- inverse rope (:932-936): per-head, like the forward ----
     {
-        for t in 0..nt {
-            let cache = regime.cache(pos[t], n_rot);
-            for h in 0..cfg.n_head {
-                rope_apply_back(
-                    &mut attn[t * cfg.n_head * neh + h * neh..t * cfg.n_head * neh + (h + 1) * neh],
-                    q_off,
-                    n_rot,
-                    &cache,
-                );
-            }
+        {
+            use rayon::prelude::*;
+            attn.par_chunks_mut(cfg.n_head * neh)
+                .enumerate()
+                .for_each(|(t, token)| {
+                    let cache = regime.cache(pos[t], n_rot);
+                    for h in 0..cfg.n_head {
+                        rope_apply_back(&mut token[h * neh..(h + 1) * neh], q_off, n_rot, &cache);
+                    }
+                });
         }
     }
 

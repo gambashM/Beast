@@ -654,7 +654,13 @@ const PH_ATTN_GLUE: usize = 13;
 const PH_HC_NORMS: usize = 14;
 const PH_SHEXP: usize = 15;
 const PH_ENGRAM: usize = 16;
-static PHASES: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// Dense-attention attend loop (dot + softmax + weighted sum only,
+/// projections/norms/rope stay in PHASE_ATTN_GLUE / PHASE_CUDA_STREAM).
+const PH_ATTN_COMPUTE: usize = 17;
+/// Total tokens processed (per-token breakdown denominator; PH_FORWARDS
+/// counts forwards, which chunked prefill collapses 128:1).
+const PH_TOKENS: usize = 18;
+static PHASES: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 fn phases_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -669,6 +675,7 @@ fn bucket_on(which: usize) -> bool {
     which >= PH_ROUTER
         || which == PH_TOTAL
         || which == PH_FORWARDS
+        || which == PH_TOKENS
         || which == PH_FFN_ROUTED
         || which == PH_DENSE_CPU
         || phases_on()
@@ -698,6 +705,12 @@ pub fn phase_forward() {
     phase_add(PH_FORWARDS, 1);
 }
 
+/// Count `nt` processed tokens (per-token breakdown denominator for
+/// chunked prefill, where one forward covers many tokens).
+pub fn phase_tokens(nt: usize) {
+    phase_add(PH_TOKENS, nt as u64);
+}
+
 /// Phase id constants (parity bin reads these).
 pub const PHASE_ATTN: usize = PH_ATTN;
 pub const PHASE_FFN: usize = PH_FFN;
@@ -721,6 +734,7 @@ pub const PHASE_ATTN_GLUE: usize = PH_ATTN_GLUE;
 pub const PHASE_HC_NORMS: usize = PH_HC_NORMS;
 pub const PHASE_SHEXP: usize = PH_SHEXP;
 pub const PHASE_ENGRAM: usize = PH_ENGRAM;
+pub const PHASE_ATTN_COMPUTE: usize = PH_ATTN_COMPUTE;
 
 /// N3-1 Step 3: point-in-time copy of the phase counters (ns + forward count).
 /// The parity bin snapshots around the decode-step loop to get the STEP-ONLY
@@ -734,6 +748,7 @@ pub struct PhaseSnapshot {
     pub head_ns: u64,
     pub total_ns: u64,
     pub forwards: u64,
+    pub tokens: u64,
     pub dense_cpu_ns: u64,
     pub router_ns: u64,
     pub slab_wait_ns: u64,
@@ -744,6 +759,7 @@ pub struct PhaseSnapshot {
     pub hc_norms_ns: u64,
     pub shexp_ns: u64,
     pub engram_ns: u64,
+    pub attn_compute_ns: u64,
 }
 
 /// Snapshot the phase counters (no reset; no-op gating does NOT apply — this
@@ -757,6 +773,7 @@ pub fn phase_snapshot() -> PhaseSnapshot {
         head_ns: PHASES[PH_HEAD].load(Ordering::Relaxed),
         total_ns: PHASES[PH_TOTAL].load(Ordering::Relaxed),
         forwards: PHASES[PH_FORWARDS].load(Ordering::Relaxed),
+        tokens: PHASES[PH_TOKENS].load(Ordering::Relaxed),
         dense_cpu_ns: PHASES[PH_DENSE_CPU].load(Ordering::Relaxed),
         router_ns: PHASES[PH_ROUTER].load(Ordering::Relaxed),
         slab_wait_ns: PHASES[PH_SLAB_WAIT].load(Ordering::Relaxed),
@@ -767,6 +784,7 @@ pub fn phase_snapshot() -> PhaseSnapshot {
         hc_norms_ns: PHASES[PH_HC_NORMS].load(Ordering::Relaxed),
         shexp_ns: PHASES[PH_SHEXP].load(Ordering::Relaxed),
         engram_ns: PHASES[PH_ENGRAM].load(Ordering::Relaxed),
+        attn_compute_ns: PHASES[PH_ATTN_COMPUTE].load(Ordering::Relaxed),
     }
 }
 

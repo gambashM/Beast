@@ -758,6 +758,22 @@ impl SublayerBackend for WiredBackend {
                     self.history.push(tokens[0]);
                     return Ok(());
                 }
+                // Chunked prefill continuation: nt > 1, contiguous
+                // positions starting exactly at the committed n_tokens.
+                // Keep the persistent state; mark the chunk in flight
+                // (append_* methods extend history rows; end_forward
+                // commits). history extends (n-gram windows span chunks).
+                if tokens.len() > 1
+                    && pos.len() == tokens.len()
+                    && pos[0] >= 0
+                    && pos[0] as usize == n
+                    && pos.iter().enumerate().all(|(i, &p)| p as usize == n + i)
+                    && self.history.len() == n
+                {
+                    self.state.as_mut().unwrap().begin_chunk(tokens.len());
+                    self.history.extend_from_slice(tokens);
+                    return Ok(());
+                }
                 // any other shape falls through to the dense reset below
             }
         }
@@ -778,6 +794,12 @@ impl SublayerBackend for WiredBackend {
         self.history.clear();
         self.history.extend_from_slice(tokens);
         Ok(())
+    }
+
+    fn end_forward(&mut self) {
+        if let Some(st) = self.state.as_mut() {
+            st.commit_chunk();
+        }
     }
 
     fn engram_inject(
@@ -852,11 +874,21 @@ impl SublayerBackend for WiredBackend {
         } else {
             let toks: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
             let mut prev = vec![DEAD; nt * n_prev];
+            // Chunked prefill: n-gram windows span chunk boundaries, so
+            // draw `prev` from the retained history when it covers the
+            // whole chunk (begin_forward extended it with this chunk).
+            let use_history = pos[0] >= 0
+                && self.history.len() == pos[nt - 1] as usize + 1
+                && self.history[pos[0] as usize..] == tokens[..];
             for i in 0..nt {
                 for j in 0..n_prev {
-                    let src = i as i64 + j as i64 - n_prev as i64;
+                    let src = pos[i] - n_prev as i64 + j as i64;
                     if src >= 0 {
-                        prev[i * n_prev + j] = toks[src as usize];
+                        if use_history {
+                            prev[i * n_prev + j] = self.history[src as usize] as i64;
+                        } else if src >= pos[0] {
+                            prev[i * n_prev + j] = toks[(src - pos[0]) as usize];
+                        }
                     }
                 }
             }

@@ -692,6 +692,11 @@ pub trait SublayerBackend {
         Ok(())
     }
 
+    /// End-of-forward hook, called once after all layers (before split
+    /// capture). Default: no-op. Chunked prefill uses it to commit the
+    /// in-flight chunk's KV/HCA state.
+    fn end_forward(&mut self) {}
+
     /// Engram inject for PLE layer `il` (deepseek41.cpp:1141-1145).
     fn engram_inject(
         &mut self,
@@ -993,7 +998,7 @@ fn routed_expert_slots(
     }
     let pairs: Vec<(usize, &Vec<(usize, usize)>)> =
         groups.iter().map(|&(e, ref l)| (e, l)).collect();
-    const EXPERT_BATCH_CHUNK: usize = 16;
+    const EXPERT_BATCH_CHUNK: usize = 64;
     let gate_name = lw(il, "ffn_gate_exps.weight");
     let up_name = lw(il, "ffn_up_exps.weight");
     let down_name = lw(il, "ffn_down_exps.weight");
@@ -1015,18 +1020,22 @@ fn routed_expert_slots(
             );
             let t_compute = std::time::Instant::now();
             for (ci, &(_expert, list)) in chunk.iter().enumerate() {
-                for &(t, slot) in list {
-                    slots[t][slot] = moe::slot_output(
-                        gate_qt,
-                        &g[ci],
-                        up_qt,
-                        &u[ci],
-                        down_qt,
-                        &d[ci],
-                        &input[t * n_embd..(t + 1) * n_embd],
-                        cfg.swiglu_clamp_exp,
-                        sels[t].weights[slot],
-                    )?;
+                let xs: Vec<&[f32]> = list
+                    .iter()
+                    .map(|&(t, _)| &input[t * n_embd..(t + 1) * n_embd])
+                    .collect();
+                let outs = moe::expert_ffn_group(
+                    gate_qt,
+                    &g[ci],
+                    up_qt,
+                    &u[ci],
+                    down_qt,
+                    &d[ci],
+                    &xs,
+                    cfg.swiglu_clamp_exp,
+                )?;
+                for (out, &(t, slot)) in outs.into_iter().zip(list.iter()) {
+                    slots[t][slot] = out.into_iter().map(|v| v * sels[t].weights[slot]).collect();
                 }
             }
             crate::gpu::phase_add(
@@ -1208,18 +1217,23 @@ fn routed_expert_slots(
                 let t_cb = std::time::Instant::now();
                 for (k, &(_expert, list)) in chunk_ref.iter().enumerate() {
                     let (gate, up, down) = (&slabs[k * 3], &slabs[k * 3 + 1], &slabs[k * 3 + 2]);
-                    for &(t, slot) in list {
-                        slots[t][slot] = moe::slot_output(
-                            gate_qt,
-                            gate,
-                            up_qt,
-                            up,
-                            down_qt,
-                            down,
-                            &input[t * n_embd..(t + 1) * n_embd],
-                            cfg.swiglu_clamp_exp,
-                            sels[t].weights[slot],
-                        )?;
+                    let xs: Vec<&[f32]> = list
+                        .iter()
+                        .map(|&(t, _)| &input[t * n_embd..(t + 1) * n_embd])
+                        .collect();
+                    let outs = moe::expert_ffn_group(
+                        gate_qt,
+                        gate,
+                        up_qt,
+                        up,
+                        down_qt,
+                        down,
+                        &xs,
+                        cfg.swiglu_clamp_exp,
+                    )?;
+                    for (out, &(t, slot)) in outs.into_iter().zip(list.iter()) {
+                        slots[t][slot] =
+                            out.into_iter().map(|v| v * sels[t].weights[slot]).collect();
                     }
                 }
                 callback_ns.set(t_cb.elapsed().as_nanos() as u64);
@@ -1348,10 +1362,56 @@ fn layer_ffn(
                 cfg.n_experts
             )));
         }
-        for t in 0..nt {
-            let mut logits = vec![0.0f32; cfg.n_experts];
-            dev.gemv(&xs[t * n_embd..(t + 1) * n_embd], &mut logits)?;
-            sels.push(moe::route_from_logits(logits, &router_bias, &cfg)?);
+        if nt > 1 {
+            // Batched router: one DenseStream sub-block per staging
+            // window instead of nt synchronous GEMVs.
+            let mut all_logits = vec![0.0f32; nt * cfg.n_experts];
+            let per_run = (1_900_000usize / n_embd.max(1))
+                .min(4_000_000usize / cfg.n_experts.max(1))
+                .max(1);
+            let mut batched = true;
+            for base in (0..nt).step_by(per_run) {
+                let count = per_run.min(nt - base);
+                let r = crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+                    use beast_ffi::cuda::{with_dense_stream, Item};
+                    let items: Vec<Item> = (0..count)
+                        .map(|i| Item {
+                            w: dev,
+                            x: &xs[(base + i) * n_embd..(base + i + 1) * n_embd],
+                        })
+                        .collect();
+                    let mut outs: Vec<&mut [f32]> = all_logits
+                        [base * cfg.n_experts..(base + count) * cfg.n_experts]
+                        .chunks_mut(cfg.n_experts)
+                        .collect();
+                    with_dense_stream(|s| s.run(&items, &mut outs))
+                });
+                if r.is_err() {
+                    batched = false;
+                    break;
+                }
+            }
+            if batched {
+                for t in 0..nt {
+                    sels.push(moe::route_from_logits(
+                        all_logits[t * cfg.n_experts..(t + 1) * cfg.n_experts].to_vec(),
+                        &router_bias,
+                        &cfg,
+                    )?);
+                }
+            } else {
+                for t in 0..nt {
+                    let mut logits = vec![0.0f32; cfg.n_experts];
+                    dev.gemv(&xs[t * n_embd..(t + 1) * n_embd], &mut logits)?;
+                    sels.push(moe::route_from_logits(logits, &router_bias, &cfg)?);
+                }
+            }
+        } else {
+            for t in 0..nt {
+                let mut logits = vec![0.0f32; cfg.n_experts];
+                dev.gemv(&xs[t * n_embd..(t + 1) * n_embd], &mut logits)?;
+                sels.push(moe::route_from_logits(logits, &router_bias, &cfg)?);
+            }
         }
     } else {
         for t in 0..nt {
@@ -1404,12 +1464,26 @@ fn layer_ffn(
         routed_expert_slots(w, il, hp, &cfg, xs, &sels, gate_qt, up_qt, down_qt)
     })?;
 
+    // Shared expert for all tokens up front (batched GPU path; CPU
+    // path stays per-token below). Aggregation stays slot-order.
+    let shexp_all: Option<Vec<f32>> = if nt > 1 {
+        shexp_dev
+            .as_ref()
+            .map(|(g, u, d)| {
+                moe::shared_expert_ffn_dev_batch(g, u, d, xs, nt, n_embd, cfg.swiglu_clamp_shexp)
+            })
+            .transpose()?
+    } else {
+        None
+    };
     // aggregate in SLOT order + shared expert + y = moe + shexp (:1220)
     let mut out = vec![0.0f32; n_embd * nt];
     for t in 0..nt {
         let refs: Vec<&[f32]> = slots[t].iter().map(|v| v.as_slice()).collect();
         let moe_out = moe::aggregate_slots(&refs)?;
-        let shexp = if let Some((g, u, d)) = &shexp_dev {
+        let shexp = if let Some(all) = &shexp_all {
+            all[t * n_embd..(t + 1) * n_embd].to_vec()
+        } else if let Some((g, u, d)) = &shexp_dev {
             moe::shared_expert_ffn_dev(
                 g,
                 u,
@@ -1981,6 +2055,7 @@ pub fn run_forward_at(
     let r = run_forward_at_inner(w, tokens, pos, backend);
     crate::gpu::phase_add(crate::gpu::PHASE_TOTAL, t0.elapsed().as_nanos() as u64);
     crate::gpu::phase_forward();
+    crate::gpu::phase_tokens(tokens.len());
     r
 }
 
@@ -2116,15 +2191,14 @@ pub fn run_forward_at_stage2_capture(
     }
 }
 
-/// Batched Stage-1 prefill (Pass 1, `B=1` lock): run `L0..start_layer`
-/// for all `nt` tokens in one pass and return one `Stage2Payload` per
-/// position, in order. `start_pos == 0` runs a single batched dense
-/// forward (all `nt` KV rows written at once); `start_pos > 0` falls
-/// back to sequential `nt=1` captures (streaming state persists via
-/// the backend, so a subsequent `nt=1` step at `start_pos + nt` sees
-/// the exact same KV/Engram state as sequential `nt=1` prefill).
-/// `start_layer` must be 33 (HCA capture layout). Nothing is shipped
-/// on the wire — Pass 2 wires batched framing.
+/// Batched Stage-1 prefill: run `L0..start_layer` for all `nt` tokens
+/// in one pass and return one `Stage2Payload` per position, in order.
+/// Any `start_pos` runs batched over the persistent KV/HCA/Engram
+/// state (chunk 0 dense, later chunks append history rows), so a
+/// subsequent chunk or nt=1 step at `start_pos + nt` sees the exact
+/// same state as sequential `nt=1` prefill. `start_layer` must be 33
+/// (HCA capture layout). Nothing is shipped on the wire — Pass 2
+/// wires batched framing.
 pub fn forward_stage1_batch(
     w: &mut dyn WeightSource,
     backend: &mut dyn SublayerBackend,
@@ -2138,39 +2212,27 @@ pub fn forward_stage1_batch(
             "forward_stage1_batch: empty tokens".into(),
         ));
     }
-    if start_pos == 0 {
-        let pos: Vec<i64> = (0..tokens.len() as i64).collect();
-        return match run_forward_at_inner_ex(
-            w,
-            tokens,
-            &pos,
-            backend,
-            Some(Split::CaptureBatch(start_layer)),
-        )? {
-            ForwardOutcome::CapturedBatch(p) => Ok(p),
-            ForwardOutcome::Captured(_) => Err(EngineError::Shape(
-                "forward_stage1_batch: single capture from batch path".into(),
-            )),
-            ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
-                "forward_stage1_batch: shipped outcome from capture path".into(),
-            )),
-            ForwardOutcome::Logits(_) => Err(EngineError::Shape(
-                "forward_stage1_batch: local outcome with capture set".into(),
-            )),
-        };
+    let pos: Vec<i64> = (0..tokens.len())
+        .map(|i| start_pos as i64 + i as i64)
+        .collect();
+    match run_forward_at_inner_ex(
+        w,
+        tokens,
+        &pos,
+        backend,
+        Some(Split::CaptureBatch(start_layer)),
+    )? {
+        ForwardOutcome::CapturedBatch(p) => Ok(p),
+        ForwardOutcome::Captured(_) => Err(EngineError::Shape(
+            "forward_stage1_batch: single capture from batch path".into(),
+        )),
+        ForwardOutcome::Stage2(_) => Err(EngineError::Shape(
+            "forward_stage1_batch: shipped outcome from capture path".into(),
+        )),
+        ForwardOutcome::Logits(_) => Err(EngineError::Shape(
+            "forward_stage1_batch: local outcome with capture set".into(),
+        )),
     }
-    // start_pos > 0: sequential nt=1 captures (streaming continuation).
-    let mut out = Vec::with_capacity(tokens.len());
-    for (i, &tok) in tokens.iter().enumerate() {
-        out.push(run_forward_at_stage2_capture(
-            w,
-            &[tok],
-            &[(start_pos + i) as i64],
-            backend,
-            start_layer,
-        )?);
-    }
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2208,19 +2270,19 @@ fn run_forward_at_inner_ex(
         // single-token only: callers ship prompt tokens one by one
         // (batched L0..32 prefill cannot be shipped — server `step`
         // requires `hidden.len() == n_embd`). CaptureBatch is the
-        // Pass-1 batched Stage-1 prefill: dense recompute from pos 0
-        // only (build_attention41 requires pos[t] == t), capturing
-        // per-token handoff payloads for later nt=1 shipping.
+        // batched Stage-1 prefill: any contiguous chunk
+        // `[pos[0] .. pos[0] + nt)` over the persistent KV/HCA state,
+        // capturing per-token handoff payloads for later nt=1 shipping.
         let is_batch = matches!(split, Split::CaptureBatch(_));
         if is_batch {
-            if pos[0] != 0 || pos.iter().any(|&p| p < 0) {
+            if pos[0] < 0 {
                 return Err(EngineError::Shape(format!(
-                    "stage2 batch capture: pos must start at 0 (got {pos:?})"
+                    "stage2 batch capture: pos[0] < 0 (got {pos:?})"
                 )));
             }
-            if pos.iter().enumerate().any(|(i, &p)| p != i as i64) {
+            if pos.iter().enumerate().any(|(i, &p)| p != pos[0] + i as i64) {
                 return Err(EngineError::Shape(format!(
-                    "stage2 batch capture: pos must be contiguous 0..nt (got {pos:?})"
+                    "stage2 batch capture: pos must be contiguous (got {pos:?})"
                 )));
             }
         } else if nt != 1 || pos[0] < 0 {
@@ -2468,6 +2530,7 @@ fn run_forward_at_inner_ex(
         );
         inp = inp3;
     }
+    backend.end_forward();
 
     // N3-4 split: ship the residual stream entering start_layer and
     // return the Stage-2 response. `inp` here is the post-hc_post
@@ -2493,6 +2556,7 @@ fn run_forward_at_inner_ex(
             stage1_t0.elapsed().as_nanos() as u64,
         );
         crate::gpu::phase_forward();
+        crate::gpu::phase_tokens(nt);
         let start_layer = split.start_layer();
         // Batched capture: one payload per token from the final
         // residual stream + FFN pre-mix, HCA captured per position.
@@ -2517,9 +2581,10 @@ fn run_forward_at_inner_ex(
                 for h in 0..hc {
                     pre_prev_arr[h] = pp[h * nt + t];
                 }
-                let hca = backend.hca_state_for_position(t)?.ok_or_else(|| {
+                let global_pos = pos[t] as usize;
+                let hca = backend.hca_state_for_position(global_pos)?.ok_or_else(|| {
                     EngineError::Shape(format!(
-                        "stage2 batch capture: no HCA state for pos {t} (Layer-20 comp / \
+                        "stage2 batch capture: no HCA state for pos {global_pos} (Layer-20 comp / \
                          Layer-32 top-k / Layer-20 cand)"
                     ))
                 })?;

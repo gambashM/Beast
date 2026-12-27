@@ -563,19 +563,40 @@ fn print_stage1_breakdown(
     ph0: &beast_native::gpu::PhaseSnapshot,
     ph1: &beast_native::gpu::PhaseSnapshot,
 ) {
-    let forwards = ph1.forwards.saturating_sub(ph0.forwards).max(1) as f64;
-    let d = |a: u64, b: u64| (b.saturating_sub(a)) as f64 / forwards / 1e6;
+    // Per-TOKEN denominator (chunked prefill: one forward = many tokens).
+    let tokens = ph1.tokens.saturating_sub(ph0.tokens);
+    let denom = if tokens > 0 {
+        tokens as f64
+    } else {
+        ph1.forwards.saturating_sub(ph0.forwards).max(1) as f64
+    };
+    let d = |a: u64, b: u64| (b.saturating_sub(a)) as f64 / denom / 1e6;
     let total = d(ph0.total_ns, ph1.total_ns);
     let routed = d(ph0.ffn_routed_ns, ph1.ffn_routed_ns);
     let cpu_dense = d(ph0.dense_cpu_ns, ph1.dense_cpu_ns);
+    let gpu_dense_cuda = d(ph0.cuda_stream_ns, ph1.cuda_stream_ns);
+    let attn_compute = d(ph0.attn_compute_ns, ph1.attn_compute_ns);
+    let engram = d(ph0.engram_ns, ph1.engram_ns);
+    let gpu_resid = total - routed - cpu_dense;
+    let other = gpu_resid
+        - (gpu_dense_cuda
+            + d(ph0.attn_glue_ns, ph1.attn_glue_ns)
+            + attn_compute
+            + d(ph0.hc_norms_ns, ph1.hc_norms_ns)
+            + d(ph0.shexp_ns, ph1.shexp_ns)
+            + engram);
     eprintln!(
-        "stage1-breakdown ms/tok: total {:.1} | gpu_dense_residual {:.1} | cpu_spilled_dense {:.1} | router {:.1} | slab_wait {:.1} | cpu_moe_compute {:.1} | pregate {:.1} | routed {:.1}",
+        "stage1-breakdown ms/tok ({} tokens): total {:.1} | gpu_dense_cuda {:.1} | attn_compute {:.1} | slab_wait {:.1} | cpu_moe_compute {:.1} | engram/other {:.1} | gpu_dense_residual {:.1} | cpu_spilled_dense {:.1} | router {:.1} | pregate {:.1} | routed {:.1}",
+        tokens,
         total,
-        total - routed - cpu_dense,
-        cpu_dense,
-        d(ph0.router_ns, ph1.router_ns),
+        gpu_dense_cuda,
+        attn_compute,
         d(ph0.slab_wait_ns, ph1.slab_wait_ns),
         d(ph0.moe_compute_ns, ph1.moe_compute_ns),
+        engram + other,
+        gpu_resid,
+        cpu_dense,
+        d(ph0.router_ns, ph1.router_ns),
         d(ph0.pregate_ns, ph1.pregate_ns),
         routed,
     );

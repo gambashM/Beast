@@ -163,6 +163,63 @@ fn stage1_batch_nt2_matches_sequential() {
 }
 
 #[test]
+fn stage1_batch_multi_chunk_matches_sequential() {
+    let Some((mut eng, mut backend)) = load() else {
+        return;
+    };
+    let one = prompt_tokens();
+    assert_eq!(one.len(), 33);
+    let tokens: Vec<u32> = one.repeat(4); // 132 tokens
+    backend.set_streaming(true);
+    // Batched chunks 64 + 64 + 4 (start_pos > 0 chunks, no fallback).
+    let mut batched: Vec<Stage2Payload> = Vec::with_capacity(tokens.len());
+    for (start, chunk) in [(0usize, 64usize), (64, 64), (128, 4)] {
+        let mut part = forward_stage1_batch(
+            &mut eng,
+            &mut backend,
+            &tokens[start..start + chunk],
+            start,
+            33,
+        )
+        .expect("forward_stage1_batch chunk");
+        assert_eq!(part.len(), chunk, "chunk at {start}");
+        batched.append(&mut part);
+    }
+    let next_after_batch =
+        run_forward_at_stage2_capture(&mut eng, &[tokens[0]], &[132], &mut backend, 33)
+            .expect("nt=1 capture at pos 132 after multi-chunk batch");
+
+    // Sequential nt=1 reference on a fresh backend.
+    let (mut eng2, mut backend2) = load().unwrap();
+    backend2.set_streaming(true);
+    let mut sequential = Vec::with_capacity(tokens.len());
+    for (pos, &tok) in tokens.iter().enumerate() {
+        sequential.push(
+            run_forward_at_stage2_capture(&mut eng2, &[tok], &[pos as i64], &mut backend2, 33)
+                .expect("sequential capture"),
+        );
+    }
+    let next_after_seq =
+        run_forward_at_stage2_capture(&mut eng2, &[tokens[0]], &[132], &mut backend2, 33)
+            .expect("nt=1 capture at pos 132 after sequential");
+
+    for pos in 0..tokens.len() {
+        assert_payloads_equal(
+            pos,
+            &format!("multi-chunk pos {pos}"),
+            &batched[pos],
+            &sequential[pos],
+        );
+    }
+    assert_payloads_equal(
+        132,
+        "multi-chunk pos 132 (next step)",
+        &next_after_batch,
+        &next_after_seq,
+    );
+}
+
+#[test]
 fn stage1_batch_matches_sequential_handoff() {
     let Some((mut eng, mut backend)) = load() else {
         return;

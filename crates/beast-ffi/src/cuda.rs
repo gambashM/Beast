@@ -603,9 +603,9 @@ pub struct DenseStream {
 // BF16 = 80 KiB). Grow-only reallocs happen ONLY at region start (no pending
 // launch can reference the old pointer), so a future larger geometry degrades
 // to one realloc instead of an error.
-const PIN_X_CAP: usize = 512 * 1024;
-const DEV_X_CAP: usize = 512 * 1024;
-const DEV_Y_CAP_F32: usize = 131_072; // 512 KiB
+const PIN_X_CAP: usize = 8 * 1024 * 1024;
+const DEV_X_CAP: usize = 8 * 1024 * 1024;
+const DEV_Y_CAP_F32: usize = 4_194_304; // 16 MiB
 const PIN_Y_CAP: usize = DEV_Y_CAP_F32 * 4;
 const ACT_CAP: usize = 128 * 1024;
 

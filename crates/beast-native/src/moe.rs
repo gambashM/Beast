@@ -449,6 +449,183 @@ pub fn expert_ffn(
     Ok(out)
 }
 
+/// One expert's UNWEIGHTED FFN for a GROUP of tokens (all routed to the
+/// same expert): gate/up/down weight rows are streamed ONCE per row-chunk
+/// and dotted against every token's activation in that chunk (weight rows
+/// stay hot in L2/L3 across tokens), instead of `M` separate full sweeps.
+/// Each token's activation is Q8_K-prequantized once and shared by gate+up.
+/// Bit-exact vs per-token `expert_ffn` on the kernel path (same per-row
+/// kernel calls, same fold order); any kernel/shape failure falls back to
+/// the per-token `expert_ffn` loop.
+#[allow(clippy::too_many_arguments)] // weight-bundle fn: 3 (type, bytes) pairs + group + clamp
+pub fn expert_ffn_group(
+    gate_wt: QuantType,
+    gate_w: &[u8],
+    up_wt: QuantType,
+    up_w: &[u8],
+    down_wt: QuantType,
+    down_w: &[u8],
+    xs: &[&[f32]],
+    clamp_limit: f32,
+) -> Result<Vec<Vec<f32>>, MoeError> {
+    if xs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_embd = xs[0].len();
+    if !xs.iter().all(|x| x.len() == n_embd) {
+        return Err(MoeError::Shape(
+            "expert_ffn_group: token lengths differ".to_string(),
+        ));
+    }
+    let n_ff = quant_rows(gate_w, gate_wt, n_embd)?;
+    if quant_rows(up_w, up_wt, n_embd)? != n_ff || quant_rows(down_w, down_wt, n_ff)? != n_embd {
+        return Err(MoeError::Shape(
+            "expert_ffn_group: geometry mismatch".to_string(),
+        ));
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build_global()
+        .ok();
+    let kernel_ok = |wt: QuantType| beast_ffi::KernelFmt::from_quant_index(wt as i32).is_some();
+    if !(kernel_ok(gate_wt) && kernel_ok(up_wt) && kernel_ok(down_wt)) {
+        return xs
+            .iter()
+            .map(|x| {
+                expert_ffn(
+                    gate_wt,
+                    gate_w,
+                    up_wt,
+                    up_w,
+                    down_wt,
+                    down_w,
+                    x,
+                    clamp_limit,
+                )
+            })
+            .collect();
+    }
+    // Pre-quantize every token once for gate/up.
+    let acts: Vec<crate::quant::ActSoa> = match xs
+        .iter()
+        .map(|x| crate::quant::quantize_act_soa(x))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(a) => a,
+        Err(_) => {
+            return xs
+                .iter()
+                .map(|x| {
+                    expert_ffn(
+                        gate_wt,
+                        gate_w,
+                        up_wt,
+                        up_w,
+                        down_wt,
+                        down_w,
+                        x,
+                        clamp_limit,
+                    )
+                })
+                .collect();
+        }
+    };
+    // Row-chunked projection: each chunk owns a per-token buffer
+    // behind its own Mutex (rayon over chunk indices; tokens inside a
+    // chunk sweep the same weight slab once).
+    fn proj_group(
+        w: &[u8],
+        wt: QuantType,
+        acts: &[crate::quant::ActSoa],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Vec<Vec<f32>>, ()> {
+        let fmt = beast_ffi::KernelFmt::from_quant_index(wt as i32).ok_or(())?;
+        let rb = n_in / 256 * fmt.block_bytes();
+        let per = (n_out / 8).max(1);
+        let ranges: Vec<(usize, usize)> = (0..n_out)
+            .step_by(per)
+            .map(|s| (s, per.min(n_out - s)))
+            .collect();
+        let bufs: Vec<std::sync::Mutex<Vec<Vec<f32>>>> = ranges
+            .iter()
+            .map(|&(_, rn)| std::sync::Mutex::new(vec![vec![0.0f32; rn]; acts.len()]))
+            .collect();
+        use rayon::prelude::*;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        ranges.par_iter().enumerate().for_each(|(ci, &(rs, rn))| {
+            let mut buf = bufs[ci].lock().unwrap();
+            for (ti, act) in acts.iter().enumerate() {
+                if beast_ffi::expert_gemv_q8k(
+                    fmt,
+                    &w[rs * rb..(rs + rn) * rb],
+                    &act.0,
+                    &act.1,
+                    &act.2,
+                    &mut buf[ti],
+                )
+                .is_err()
+                {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(());
+        }
+        let mut outs = vec![vec![0.0f32; n_out]; acts.len()];
+        for (buf, &(rs, _)) in bufs.into_iter().zip(ranges.iter()) {
+            let buf = buf.into_inner().unwrap();
+            for (ti, row) in buf.into_iter().enumerate() {
+                outs[ti][rs..rs + row.len()].copy_from_slice(&row);
+            }
+        }
+        Ok(outs)
+    }
+
+    let fallback = || -> Result<Vec<Vec<f32>>, MoeError> {
+        xs.iter()
+            .map(|x| {
+                expert_ffn(
+                    gate_wt,
+                    gate_w,
+                    up_wt,
+                    up_w,
+                    down_wt,
+                    down_w,
+                    x,
+                    clamp_limit,
+                )
+            })
+            .collect()
+    };
+    let (gate_outs, up_outs) = match (
+        proj_group(gate_w, gate_wt, &acts, n_embd, n_ff),
+        proj_group(up_w, up_wt, &acts, n_embd, n_ff),
+    ) {
+        (Ok(g), Ok(u)) => (g, u),
+        _ => return fallback(),
+    };
+    let mut acts2: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+    for (g, u) in gate_outs.iter().zip(up_outs.iter()) {
+        let mut act = vec![0.0f32; n_ff];
+        swiglu_clamp_rows(g, u, clamp_limit, &mut act);
+        acts2.push(act);
+    }
+    let act_soas: Vec<crate::quant::ActSoa> = match acts2
+        .iter()
+        .map(|a| crate::quant::quantize_act_soa(a))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(a) => a,
+        Err(_) => return fallback(),
+    };
+    match proj_group(down_w, down_wt, &act_soas, n_ff, n_embd) {
+        Ok(outs) => Ok(outs),
+        Err(()) => fallback(),
+    }
+}
+
 /// One expert's WEIGHTED contribution to one token: `expert_ffn(...)`, then
 /// elementwise `*= weight` — the weight is applied AFTER down
 /// (llama-graph.cpp:2820-2822, `!weight_before_ffn` branch; weights tensor
@@ -552,6 +729,89 @@ pub fn shared_expert_ffn_dev(
     swiglu_clamp_rows(&gate_out, &up_out, clamp_limit_shexp, &mut act);
     let mut out = vec![0.0f32; n_embd];
     crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || down.gemv(&act, &mut out))?;
+    Ok(out)
+}
+
+/// Batched shared-expert FFN for `nt > 1` tokens: gate/up run as ONE
+/// DenseStream sub-block for all tokens (sub-batched to staging caps),
+/// then host swiglu_clamp, then down likewise. Same math/order per
+/// token as `shared_expert_ffn_dev` (each token's GEMV is independent);
+/// only the H2D/D2H sync pattern changes. Falls back to per-token
+/// `shared_expert_ffn_dev` if the stream run fails.
+pub fn shared_expert_ffn_dev_batch(
+    gate: &beast_ffi::cuda::DeviceTensor,
+    up: &beast_ffi::cuda::DeviceTensor,
+    down: &beast_ffi::cuda::DeviceTensor,
+    xs: &[f32],
+    nt: usize,
+    n_embd: usize,
+    clamp_limit_shexp: f32,
+) -> Result<Vec<f32>, MoeError> {
+    if nt == 1 {
+        return shared_expert_ffn_dev(gate, up, down, &xs[..n_embd], clamp_limit_shexp);
+    }
+    let n_ff = gate.n_rows();
+    if gate.n_cols() != n_embd
+        || up.n_rows() != n_ff
+        || up.n_cols() != n_embd
+        || down.n_rows() != n_embd
+        || down.n_cols() != n_ff
+    {
+        return Err(MoeError::Shape("shexp dev batch geometry mismatch".into()));
+    }
+    let run_batch = |w: &beast_ffi::cuda::DeviceTensor,
+                     inputs: &[f32],
+                     out: &mut [f32]|
+     -> std::io::Result<()> {
+        let n_cols = w.n_cols();
+        let n_rows = w.n_rows();
+        let per_run = (1_900_000usize / n_cols.max(1))
+            .min(4_000_000usize / n_rows.max(1))
+            .max(1);
+        for base in (0..nt).step_by(per_run) {
+            let count = per_run.min(nt - base);
+            crate::gpu::time_phase(crate::gpu::PHASE_CUDA_STREAM, || {
+                use beast_ffi::cuda::{with_dense_stream, Item};
+                let items: Vec<Item> = (0..count)
+                    .map(|i| Item {
+                        w,
+                        x: &inputs[(base + i) * n_cols..(base + i + 1) * n_cols],
+                    })
+                    .collect();
+                let mut outs: Vec<&mut [f32]> = out[base * n_rows..(base + count) * n_rows]
+                    .chunks_mut(n_rows)
+                    .collect();
+                with_dense_stream(|s| s.run(&items, &mut outs))
+            })?;
+        }
+        Ok(())
+    };
+    let mut gate_out = vec![0.0f32; nt * n_ff];
+    let mut up_out = vec![0.0f32; nt * n_ff];
+    if run_batch(gate, xs, &mut gate_out).is_err() || run_batch(up, xs, &mut up_out).is_err() {
+        let mut out = vec![0.0f32; nt * n_embd];
+        for t in 0..nt {
+            out[t * n_embd..(t + 1) * n_embd].copy_from_slice(&shared_expert_ffn_dev(
+                gate,
+                up,
+                down,
+                &xs[t * n_embd..(t + 1) * n_embd],
+                clamp_limit_shexp,
+            )?);
+        }
+        return Ok(out);
+    }
+    let mut act = vec![0.0f32; nt * n_ff];
+    for t in 0..nt {
+        swiglu_clamp_rows(
+            &gate_out[t * n_ff..(t + 1) * n_ff],
+            &up_out[t * n_ff..(t + 1) * n_ff],
+            clamp_limit_shexp,
+            &mut act[t * n_ff..(t + 1) * n_ff],
+        );
+    }
+    let mut out = vec![0.0f32; nt * n_embd];
+    run_batch(down, &act, &mut out).map_err(MoeError::Io)?;
     Ok(out)
 }
 
@@ -920,6 +1180,53 @@ mod tests {
     }
 
     // ---------------------------------------------------------- expert ffn
+
+    #[test]
+    fn expert_ffn_group_matches_per_token() {
+        // Q8_0 weights, 3 tokens: group path must equal per-token
+        // expert_ffn exactly.
+        let (n_embd, n_ff) = (64usize, 32usize);
+        let mk = |seed: &mut u64, rows: usize, cols: usize| -> Vec<u8> {
+            let nblk = cols / 32;
+            let mut v = Vec::new();
+            for _ in 0..rows * nblk {
+                let qs: [i8; 32] = std::array::from_fn(|_| (prand(seed) * 8.0) as i8);
+                v.extend(q80_block(0x3C00, &qs));
+            }
+            v
+        };
+        let mut seed = 99u64;
+        let gate = mk(&mut seed, n_ff, n_embd);
+        let up = mk(&mut seed, n_ff, n_embd);
+        let down = mk(&mut seed, n_embd, n_ff);
+        let xs: Vec<Vec<f32>> = (0..3).map(|_| rand_f32(n_embd, &mut seed)).collect();
+        let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+        let grouped = expert_ffn_group(
+            QuantType::Q8_0,
+            &gate,
+            QuantType::Q8_0,
+            &up,
+            QuantType::Q8_0,
+            &down,
+            &refs,
+            10.0,
+        )
+        .unwrap();
+        for (got, x) in grouped.iter().zip(xs.iter()) {
+            let want = expert_ffn(
+                QuantType::Q8_0,
+                &gate,
+                QuantType::Q8_0,
+                &up,
+                QuantType::Q8_0,
+                &down,
+                x,
+                10.0,
+            )
+            .unwrap();
+            assert_eq!(got, &want);
+        }
+    }
 
     #[test]
     fn expert_ffn_f32_matches_manual_reference() {
