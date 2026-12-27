@@ -7,7 +7,8 @@
 use beast_metal::quant::QuantType;
 use beast_metal::stage2::{forward_cpu, synthetic_hidden, HcaStep, Stage2Config, Stage2Weights};
 use beast_metal::transport::{
-    decode_response_into, encode_request_into, encode_request_with_hca, read_frame, send_frame,
+    decode_response_batch, decode_response_into, encode_request_into, encode_request_with_hca,
+    encode_request_with_pre_prev, encode_request_with_pre_prev_batch, read_frame, send_frame,
     Dtype, HcaState, HEADER_LEN,
 };
 use std::net::TcpStream;
@@ -206,6 +207,7 @@ fn one_hca_step(
         comp_dim,
         topk32: (0..=pos as u32).collect(),
         cand: (0..=pos as u32 / 8).collect(),
+        per_token: vec![],
     };
     let need = HEADER_LEN + hidden.len() * 4 + hca.wire_bytes(Dtype::F32) + 4;
     let mut frame = vec![0u8; need];
@@ -332,6 +334,166 @@ fn loopback_hca_iq_experts() -> Result<(), Box<dyn std::error::Error>> {
     })();
     let _ = child.kill();
     let _ = child.wait();
+    result
+}
+
+/// Fabricated per-token layer-0 pre-mix, token-major `[m, 4]`
+/// (same shape as the `--bench-batch` fixture). Batch and sequential
+/// calls in `loopback_batch_m33_matches_sequential` use the same
+/// vector for token `t`, so both paths see identical inputs.
+fn fabricated_pre_prev_wire(m: usize) -> Vec<f32> {
+    const BASE: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+    (0..m * 4)
+        .map(|i| {
+            let (t, h) = (i / 4, i % 4);
+            BASE[h] * (1.0 + 0.05 * t as f32) + 0.01 * t as f32 + 0.003 * h as f32
+        })
+        .collect()
+}
+
+/// One decoded single-token result: (selected, ids, logits, logprobs).
+type StepResult = (u32, Vec<u32>, Vec<f32>, Vec<f32>);
+
+fn one_step_pre_prev(
+    stream: &mut TcpStream,
+    cfg: &Stage2Config,
+    pos: usize,
+    seq_id: u32,
+    pre_prev: &[f32; 4],
+) -> Result<StepResult, Box<dyn std::error::Error>> {
+    let hidden = synthetic_hidden(cfg, pos);
+    let need = HEADER_LEN + hidden.len() * 4 + 16 + 4;
+    let mut frame = vec![0u8; need];
+    let n = encode_request_with_pre_prev(
+        &mut frame,
+        &hidden,
+        None,
+        None,
+        Some(pre_prev),
+        1,
+        cfg.n_embd as u32,
+        4,
+        seq_id,
+        pos as u32,
+        Dtype::F32,
+        0,
+    )?;
+    frame.truncate(n);
+    send_frame(stream, &frame)?;
+    let resp = read_frame(stream)?;
+    let hdr = beast_metal::transport::Header::decode(&resp)?;
+    let k = hdr.k as usize;
+    let mut ids = vec![0u32; k];
+    let mut logits = vec![0.0f32; k];
+    let mut logprobs = vec![0.0f32; k];
+    let (_, selected) = decode_response_into(&resp, &mut ids, &mut logits, &mut logprobs, None)?;
+    Ok((selected, ids, logits, logprobs))
+}
+
+fn batch_step(
+    stream: &mut TcpStream,
+    cfg: &Stage2Config,
+    seq_id: u32,
+    hidden: &[f32],
+    pre_prev_wire: &[f32],
+    return_all_logits: bool,
+) -> Result<Vec<StepResult>, Box<dyn std::error::Error>> {
+    let m = hidden.len() / cfg.n_embd;
+    let need = HEADER_LEN + hidden.len() * 4 + pre_prev_wire.len() * 4 + 4;
+    let mut frame = vec![0u8; need];
+    let n = encode_request_with_pre_prev_batch(
+        &mut frame,
+        hidden,
+        None,
+        None,
+        Some(pre_prev_wire),
+        return_all_logits,
+        m as u32,
+        cfg.n_embd as u32,
+        4,
+        seq_id,
+        0,
+        Dtype::F32,
+        0,
+    )?;
+    frame.truncate(n);
+    send_frame(stream, &frame)?;
+    let resp = read_frame(stream)?;
+    if return_all_logits {
+        let (_, outputs) = decode_response_batch(&resp)?;
+        Ok(outputs
+            .into_iter()
+            .map(|o| (o.selected_token, o.ids, o.logits, o.logprobs))
+            .collect())
+    } else {
+        let hdr = beast_metal::transport::Header::decode(&resp)?;
+        let k = hdr.k as usize;
+        let mut ids = vec![0u32; k];
+        let mut logits = vec![0.0f32; k];
+        let mut logprobs = vec![0.0f32; k];
+        let (_, selected) =
+            decode_response_into(&resp, &mut ids, &mut logits, &mut logprobs, None)?;
+        Ok(vec![(selected, ids, logits, logprobs)])
+    }
+}
+
+fn assert_close(got: &StepResult, want: &StepResult, ctx: &str) {
+    assert_eq!(got.0, want.0, "{ctx}: selected token");
+    assert_eq!(got.1, want.1, "{ctx}: top-k ids");
+    for (j, (a, b)) in got.2.iter().zip(&want.2).enumerate() {
+        assert!((a - b).abs() <= 1e-3, "{ctx}: logit {j}: {a} vs {b}");
+    }
+    for (j, (a, b)) in got.3.iter().zip(&want.3).enumerate() {
+        assert!((a - b).abs() <= 1e-3, "{ctx}: logprob {j}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn loopback_batch_m33_matches_sequential() -> Result<(), Box<dyn std::error::Error>> {
+    let mut seq_child = spawn_server(17_704, false)?;
+    let mut batch_child = spawn_server(17_705, false)?;
+    let result = (|| {
+        let cfg = Stage2Config::synthetic();
+        let m = 33usize;
+        let pre_prev_wire = fabricated_pre_prev_wire(m);
+        let mut hidden = Vec::with_capacity(m * cfg.n_embd);
+        for pos in 0..m {
+            hidden.extend_from_slice(&synthetic_hidden(&cfg, pos));
+        }
+        // Sequential reference: 33 m=1 calls, each with its token's
+        // fabricated pre_prev.
+        let mut stream = TcpStream::connect("127.0.0.1:17704")?;
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        let mut seq_results = Vec::with_capacity(m);
+        for pos in 0..m {
+            let pp: [f32; 4] = pre_prev_wire[pos * 4..(pos + 1) * 4]
+                .try_into()
+                .expect("pre_prev slice");
+            seq_results.push(one_step_pre_prev(&mut stream, &cfg, pos, 1, &pp)?);
+        }
+        drop(stream);
+        // Batched: one m=33 call at pos 0 on a fresh server.
+        let mut stream = TcpStream::connect("127.0.0.1:17705")?;
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        let all = batch_step(&mut stream, &cfg, 2, &hidden, &pre_prev_wire, true)?;
+        assert_eq!(all.len(), m, "return_all_logits: one record per token");
+        for (pos, (got, want)) in all.iter().zip(&seq_results).enumerate() {
+            assert_close(got, want, &format!("batch return_all pos {pos}"));
+        }
+        drop(stream);
+        // Flag unset: exactly one record (token m-1), matching the
+        // sequential last-token result.
+        let mut stream = TcpStream::connect("127.0.0.1:17705")?;
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        let last = batch_step(&mut stream, &cfg, 3, &hidden, &pre_prev_wire, false)?;
+        assert_eq!(last.len(), 1, "flag unset: single last-token record");
+        assert_close(&last[0], &seq_results[m - 1], "batch last-token");
+        Ok(())
+    })();
+    let _ = seq_child.kill();
+    let _ = seq_child.wait();
+    let _ = batch_child.kill();
+    let _ = batch_child.wait();
     result
 }
 

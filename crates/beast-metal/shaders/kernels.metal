@@ -1174,10 +1174,124 @@ kernel void gemm_iq3_xxs_m1(const device uchar *w [[buffer(0)]], const device uc
   }
 }
 
-// Multi-row forms of the *_m1 kernels: identical lane-strided
-// reduction per (m, row), one simdgroup per output row, so batched
-// rows are bit-identical to the m == 1 dispatch. Params:
-// [m, n_rows, n_cols, w_off_lo, w_off_hi]. Grid: round_up(m*n_rows, 4)*128.
+// Weight-only decodes for the TM-tiled *_batch kernels below: each
+// fills wv[0..32) with the sub-block's dequantized integer values
+// (signs folded in) so one weight load serves TM tokens. The *_sub
+// helpers above stay authoritative for the scalar / *_m1 paths; these
+// decodes reproduce their weight-side arithmetic exactly.
+static void q8_0_decode(const device uchar *wb, int wv[32]) {
+  for (uint j = 0; j < 32; ++j) wv[j] = s8_from_uchar(wb[2 + j]);
+}
+
+static void q6_k_decode(const device uchar *wb, uint s, int wv[32]) {
+  const uint pass = s >> 2u, q = s & 3u;
+  const uint q4o = pass * 64u + ((q & 1u) != 0u ? 32u : 0u);
+  const uint qho = 128u + pass * 32u;
+  const uint shift = 2u * q;
+  for (uint h = 0; h < 2u; ++h) {
+    for (uint l = 0; l < 16u; ++l) {
+      uint v = (q >= 2u) ? (uint(wb[q4o + h * 16u + l]) >> 4)
+                         : (uint(wb[q4o + h * 16u + l]) & 0xFu);
+      v |= ((uint(wb[qho + h * 16u + l]) >> shift) & 3u) << 4;
+      wv[h * 16u + l] = int(v) - 32;
+    }
+  }
+}
+
+static void q5_k_decode(const device uchar *wb, uint s, int wv[32], thread int *scale_out,
+                        thread int *minv_out) {
+  const uint j = s >> 1u, h = s & 1u;
+  const uint q4o = j * 32u;
+  const uint mmask = 1u << (2u * j + h);
+  const device uchar *s12 = wb + 4;
+  uint utmp0 = load_u32_le(s12);
+  uint utmp1 = load_u32_le(s12 + 4);
+  uint utmp2 = load_u32_le(s12 + 8);
+  uint utmp3 = ((utmp2 >> 4) & 0x0f0f0f0fu) | (((utmp1 >> 6) & 0x03030303u) << 4);
+  uint uaux = utmp1 & 0x3f3f3f3fu;
+  utmp1 = (utmp2 & 0x0f0f0f0fu) | (((utmp0 >> 6) & 0x03030303u) << 4);
+  utmp2 = uaux;
+  utmp0 &= 0x3f3f3f3fu;
+  if (s < 4u) {
+    *scale_out = int((utmp0 >> (8u * s)) & 0xffu);
+    *minv_out = int((utmp2 >> (8u * s)) & 0xffu);
+  } else {
+    *scale_out = int((utmp1 >> (8u * (s - 4u))) & 0xffu);
+    *minv_out = int((utmp3 >> (8u * (s - 4u))) & 0xffu);
+  }
+  for (uint l = 0; l < 32u; ++l) {
+    uint v = (h == 0u) ? (uint(wb[48 + q4o + l]) & 0xFu) : (uint(wb[48 + q4o + l]) >> 4);
+    if (wb[16 + l] & mmask) v += 16u;
+    wv[l] = int(v);
+  }
+}
+
+static void iq2_xxs_decode(const device uchar *wb, uint ib32, int wv[32], thread int *ls_out) {
+  const device uchar *q2 = wb + 2;
+  uint q2o = ib32 * 8u;
+  uint aux32_0 = load_u32_le(q2 + q2o);
+  uint aux32_1 = load_u32_le(q2 + q2o + 4);
+  uint aux8[4] = {aux32_0 & 0xffu, (aux32_0 >> 8) & 0xffu, (aux32_0 >> 16) & 0xffu,
+                  (aux32_0 >> 24) & 0xffu};
+  *ls_out = 2 * int(aux32_1 >> 28) + 1;
+  for (uint l = 0; l < 4; ++l) {
+    ulong grid = IQ2_XXS_GRID[aux8[l]];
+    uchar signs = KSIGNS_IQ2XS[(aux32_1 >> (7u * l)) & 127u];
+    for (uint j = 0; j < 8; ++j) {
+      int sgn = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
+      wv[l * 8u + j] = int(grid_byte(grid, j)) * sgn;
+    }
+  }
+}
+
+static void iq2_s_decode(const device uchar *wb, uint ib32, int wv[32], thread int *ls1_out,
+                         thread int *ls2_out) {
+  const device uchar *qs = wb + 2;
+  const device uchar *qh = wb + 66;
+  const device uchar *scales = wb + 74;
+  uint qso = ib32 * 4u;
+  uint sgo = ib32 * 4u;
+  *ls1_out = 1 + 2 * int(scales[ib32] & 0xFu);
+  *ls2_out = 1 + 2 * int(scales[ib32] >> 4);
+  for (uint l = 0; l < 4; ++l) {
+    uint gidx = uint(qs[qso + l]) | (((uint(qh[ib32]) << (8u - 2u * l)) & 0x300u));
+    ulong grid = IQ2_S_GRID[gidx];
+    uchar sg = qs[32 + sgo + l];
+    for (uint j = 0; j < 8; ++j) {
+      int sgn = (sg & KMASK_IQ2XS[j]) ? -1 : 1;
+      wv[l * 8u + j] = int(grid_byte(grid, j)) * sgn;
+    }
+  }
+}
+
+static void iq3_xxs_decode(const device uchar *wb, uint ib32, int wv[32], thread int *ls_out) {
+  const device uchar *q3 = wb + 2;
+  uint gaso = ib32 * 4u;
+  uint q3o = ib32 * 8u;
+  uint aux32 = load_u32_le(q3 + 64 + gaso);
+  *ls_out = 2 * int(aux32 >> 28) + 1;
+  for (uint l = 0; l < 4; ++l) {
+    uint grid1 = IQ3_XXS_GRID[q3[q3o + 2 * l]];
+    uint grid2 = IQ3_XXS_GRID[q3[q3o + 2 * l + 1]];
+    uchar signs = KSIGNS_IQ2XS[(aux32 >> (7u * l)) & 127u];
+    for (uint j = 0; j < 4; ++j) {
+      int s1 = (signs & KMASK_IQ2XS[j]) ? -1 : 1;
+      int s2 = (signs & KMASK_IQ2XS[j + 4]) ? -1 : 1;
+      wv[l * 8u + j] = int(grid_byte32(grid1, j)) * s1;
+      wv[l * 8u + j + 4] = int(grid_byte32(grid2, j)) * s2;
+    }
+  }
+}
+
+// TM-tiled multi-row forms of the *_m1 kernels: one simdgroup handles
+// TM=4 consecutive tokens of the same output row, so each weight
+// element/block is loaded and dequantized once and applied to TM
+// activation rows in registers. The lane-strided K-loop and the
+// ascending-lane threadgroup reduction are exactly the *_m1 ones, so
+// every (row, m) result is bit-identical to the m == 1 dispatch; the
+// only tail case is m % TM != 0, handled by the per-token guard.
+// Params: [m, n_rows, n_cols, w_off_lo, w_off_hi].
+// Grid: round_up(ceil(m / TM) * n_rows, 4) * 128.
 kernel void gemm_f32_batch(const device float *w [[buffer(0)]], const device float *x [[buffer(1)]],
                            device float *y [[buffer(2)]], const device uint *params [[buffer(3)]],
                            const uint3 tg [[threadgroup_position_in_grid]],
@@ -1185,22 +1299,28 @@ kernel void gemm_f32_batch(const device float *w [[buffer(0)]], const device flo
                            const uint lane [[thread_index_in_simdgroup]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device float *wrow = w + w_off / 4u + uint(r) * n_cols;
     for (uint k = lane; k < n_cols; k += 32u) {
-      partial += wrow[k] * x[uint(mi) * n_cols + k];
+      const float wv = wrow[k];
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t < m) partial[t] += wv * x[(m_tile * 4u + t) * n_cols + k];
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float s = 0.0f;
+      for (uint j = 0; j < 32u; ++j) s += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = s;
+    }
   }
 }
 
@@ -1211,22 +1331,29 @@ kernel void gemm_bf16_batch(const device ushort *w [[buffer(0)]], const device u
                             const uint lane [[thread_index_in_simdgroup]]) {
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     for (uint k = lane; k < n_cols; k += 32u) {
-      partial += bf16_bits_to_float(w[w_off / 2u + uint(r) * n_cols + k])
-                 * bf16_bits_to_float(x[uint(mi) * n_cols + k]);
+      const float wv = bf16_bits_to_float(w[w_off / 2u + uint(r) * n_cols + k]);
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t < m) {
+          partial[t] += wv * bf16_bits_to_float(x[(m_tile * 4u + t) * n_cols + k]);
+        }
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float s = 0.0f;
+      for (uint j = 0; j < 32u; ++j) s += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = s;
+    }
   }
 }
 
@@ -1239,23 +1366,35 @@ kernel void gemm_q8_0_batch(const device uchar *w [[buffer(0)]], const device uc
   const uint m = params[0], n_rows = params[1], n_cols = params[2];
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 32u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 34u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint b = lane; b < n_blocks; b += 32u) {
-      partial += q8_0_block(wrow + b * 34u, arow + b * 32u, act_d[uint(mi) * n_blocks + b]);
+      int wv[32];
+      q8_0_decode(wrow + b * 34u, wv);
+      const float wd = half_bits_to_float(load_u16_le(wrow + b * 34u));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 32u;
+        int sumi = 0;
+        for (uint j = 0; j < 32; ++j) sumi += wv[j] * s8_from_uchar(arow[j]);
+        partial[t] += float(sumi) * (wd * act_d[uint(mi) * n_blocks + b]);
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float s = 0.0f;
+      for (uint j = 0; j < 32u; ++j) s += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = s;
+    }
   }
 }
 
@@ -1269,25 +1408,46 @@ kernel void gemm_q6_k_batch(const device uchar *w [[buffer(0)]], const device uc
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   const uint n_units = n_blocks * 8u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 210u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint u = lane; u < n_units; u += 32u) {
-      const uint b = u >> 3u;
-      partial += q6_k_sub(wrow + b * 210u, u & 7u, arow + b * 256u + (u & 7u) * 32u,
-                          act_d[uint(mi) * n_blocks + b]);
+      const uint b = u >> 3u, s = u & 7u;
+      int wv[32];
+      q6_k_decode(wrow + b * 210u, s, wv);
+      const uint pass = s >> 2u, q = s & 3u;
+      const uint g0 = pass * 8u + q * 2u;
+      const int sc0 = s8_from_uchar(wrow[b * 210u + 192 + g0]);
+      const int sc1 = s8_from_uchar(wrow[b * 210u + 192 + g0 + 1]);
+      const float halfd = half_bits_to_float(load_u16_le(wrow + b * 210u + 208));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 256u + s * 32u;
+        int isum0 = 0, isum1 = 0;
+        for (uint l = 0; l < 16u; ++l) {
+          isum0 += wv[l] * s8_from_uchar(arow[l]);
+          isum1 += wv[16u + l] * s8_from_uchar(arow[16u + l]);
+        }
+        const float d = halfd * act_d[uint(mi) * n_blocks + b];
+        float acc = d * float(sc0 * isum0);
+        acc += d * float(sc1 * isum1);
+        partial[t] += acc;
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float ssum = 0.0f;
+      for (uint j = 0; j < 32u; ++j) ssum += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = ssum;
+    }
   }
 }
 
@@ -1301,25 +1461,43 @@ kernel void gemm_q5_k_batch(const device uchar *w [[buffer(0)]], const device uc
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   const uint n_units = n_blocks * 8u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 176u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint u = lane; u < n_units; u += 32u) {
-      const uint b = u >> 3u;
-      partial += q5_k_sub(wrow + b * 176u, u & 7u, arow + b * 256u + (u & 7u) * 32u,
-                          act_d[uint(mi) * n_blocks + b]);
+      const uint b = u >> 3u, s = u & 7u;
+      int wv[32], scale, minv;
+      q5_k_decode(wrow + b * 176u, s, wv, &scale, &minv);
+      const float halfd = half_bits_to_float(load_u16_le(wrow + b * 176u));
+      const float halfdmin = half_bits_to_float(load_u16_le(wrow + b * 176u + 2));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 256u + s * 32u;
+        int isum = 0, asum = 0;
+        for (uint l = 0; l < 32u; ++l) {
+          const int aq = s8_from_uchar(arow[l]);
+          isum += aq * wv[l];
+          asum += aq;
+        }
+        const float d = halfd * act_d[uint(mi) * n_blocks + b];
+        const float dmin = halfdmin * act_d[uint(mi) * n_blocks + b];
+        partial[t] += d * float(scale * isum) - dmin * float(minv * asum);
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float ssum = 0.0f;
+      for (uint j = 0; j < 32u; ++j) ssum += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = ssum;
+    }
   }
 }
 
@@ -1333,25 +1511,36 @@ kernel void gemm_iq2_xxs_batch(const device uchar *w [[buffer(0)]], const device
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   const uint n_units = n_blocks * 8u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 66u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint u = lane; u < n_units; u += 32u) {
-      const uint b = u / 8u;
-      partial += half_bits_to_float(load_u16_le(wrow + b * 66u)) * act_d[uint(mi) * n_blocks + b]
-                 * float(iq2_xxs_sub(wrow + b * 66u, u % 8u, arow + b * 256u));
+      const uint b = u / 8u, ib32 = u % 8u;
+      int wv[32], ls;
+      iq2_xxs_decode(wrow + b * 66u, ib32, wv, &ls);
+      const float halfd = half_bits_to_float(load_u16_le(wrow + b * 66u));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 256u + ib32 * 32u;
+        int sumi = 0;
+        for (uint j = 0; j < 32; ++j) sumi += wv[j] * s8_from_uchar(arow[j]);
+        partial[t] += halfd * act_d[uint(mi) * n_blocks + b] * float(sumi * ls);
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = 0.125f * s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float ssum = 0.0f;
+      for (uint j = 0; j < 32u; ++j) ssum += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = 0.125f * ssum;
+    }
   }
 }
 
@@ -1365,25 +1554,41 @@ kernel void gemm_iq2_s_batch(const device uchar *w [[buffer(0)]], const device u
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   const uint n_units = n_blocks * 8u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 82u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint u = lane; u < n_units; u += 32u) {
-      const uint b = u / 8u;
-      partial += half_bits_to_float(load_u16_le(wrow + b * 82u)) * act_d[uint(mi) * n_blocks + b]
-                 * float(iq2_s_sub(wrow + b * 82u, u % 8u, arow + b * 256u));
+      const uint b = u / 8u, ib32 = u % 8u;
+      int wv[32], ls1, ls2;
+      iq2_s_decode(wrow + b * 82u, ib32, wv, &ls1, &ls2);
+      const float halfd = half_bits_to_float(load_u16_le(wrow + b * 82u));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 256u + ib32 * 32u;
+        int sumi1 = 0, sumi2 = 0;
+        for (uint l = 0; l < 2u; ++l) {
+          for (uint j = 0; j < 8; ++j) sumi1 += wv[l * 8u + j] * s8_from_uchar(arow[l * 8u + j]);
+        }
+        for (uint l = 2; l < 4u; ++l) {
+          for (uint j = 0; j < 8; ++j) sumi2 += wv[l * 8u + j] * s8_from_uchar(arow[l * 8u + j]);
+        }
+        partial[t] += halfd * act_d[uint(mi) * n_blocks + b] * float(ls1 * sumi1 + ls2 * sumi2);
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = 0.125f * s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float ssum = 0.0f;
+      for (uint j = 0; j < 32u; ++j) ssum += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = 0.125f * ssum;
+    }
   }
 }
 
@@ -1397,27 +1602,39 @@ kernel void gemm_iq3_xxs_batch(const device uchar *w [[buffer(0)]], const device
   const ulong w_off = (ulong(params[4]) << 32u) | ulong(params[3]);
   const uint n_blocks = n_cols / 256u;
   const uint n_units = n_blocks * 8u;
-  const uint idx = tg.x * 4u + tid.x / 32u;
-  threadgroup float tg_partial[128];
-  float partial = 0.0f;
-  if (idx < m * n_rows) {
-    const uint mi = idx / n_rows, r = idx % n_rows;
+  const uint tile = tg.x * 4u + tid.x / 32u;
+  const uint m_tile = tile / n_rows, r = tile % n_rows;
+  threadgroup float tg_partial[512];
+  float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (m_tile * 4u < m) {
     const device uchar *wrow = w + w_off + uint(r) * n_blocks * 98u;
-    const device uchar *arow = act_qs + uint(mi) * n_cols;
     for (uint u = lane; u < n_units; u += 32u) {
-      const uint b = u / 8u;
-      partial += half_bits_to_float(load_u16_le(wrow + b * 98u)) * act_d[uint(mi) * n_blocks + b]
-                 * float(iq3_xxs_sub(wrow + b * 98u, u % 8u, arow + b * 256u));
+      const uint b = u / 8u, ib32 = u % 8u;
+      int wv[32], ls;
+      iq3_xxs_decode(wrow + b * 98u, ib32, wv, &ls);
+      const float halfd = half_bits_to_float(load_u16_le(wrow + b * 98u));
+      for (uint t = 0; t < 4u; ++t) {
+        if (m_tile * 4u + t >= m) break;
+        const uint mi = m_tile * 4u + t;
+        const device uchar *arow = act_qs + uint(mi) * n_cols + b * 256u + ib32 * 32u;
+        int sumi = 0;
+        for (uint j = 0; j < 32; ++j) sumi += wv[j] * s8_from_uchar(arow[j]);
+        partial[t] += halfd * act_d[uint(mi) * n_blocks + b] * float(sumi * ls);
+      }
     }
   }
-  tg_partial[tid.x] = partial;
+  for (uint t = 0; t < 4u; ++t) tg_partial[t * 128u + tid.x] = partial[t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0 && idx < m * n_rows) {
-    float s = 0.0f;
-    for (uint j = 0; j < 32u; ++j) s += tg_partial[tid.x + j];
-    y[idx] = 0.25f * s;
+  if (lane == 0 && m_tile * 4u < m) {
+    for (uint t = 0; t < 4u; ++t) {
+      if (m_tile * 4u + t >= m) break;
+      float ssum = 0.0f;
+      for (uint j = 0; j < 32u; ++j) ssum += tg_partial[t * 128u + tid.x + j];
+      y[(m_tile * 4u + t) * n_rows + r] = 0.25f * ssum;
+    }
   }
 }
+
 
 // One threadgroup (128 threads) per head. Lanes parallelize over
 // keys; each key's dot uses the same sequential `hd` loop as the

@@ -1085,6 +1085,10 @@ struct ResidentLayer {
 pub struct StepTiming {
     /// Attention sublayer (Q/KV projections, attn decode, RoPE, wo_a/wo_b).
     pub attn_us: u64,
+    /// Subset of `attn_us`: the causal attention decode dispatch
+    /// (`attn_decode_batch` / `attn_decode_hca_batch`) only. Populated
+    /// by `step_batch_impl`; 0 on the single-token `step_impl` path.
+    pub attn_decode_us: u64,
     pub router_us: u64,
     /// Routed-expert GEMMs + SwiGLU (the IQ stacks).
     pub routed_us: u64,
@@ -2702,6 +2706,7 @@ impl Stage2Runner {
                     &crate::context::u32_bytes(&sel),
                     sel_slice.offset,
                 )?;
+                let dec_t0 = Instant::now();
                 let dec_batch = Batch::begin(&self.ctx)?;
                 attn_decode_hca_batch_dispatch(
                     &dec_batch,
@@ -2726,7 +2731,9 @@ impl Stage2Runner {
                     n_comp_total,
                 )?;
                 dec_batch.commit()?;
+                timing.attn_decode_us += dec_t0.elapsed().as_micros() as u64;
             } else {
+                let dec_t0 = Instant::now();
                 let dec_batch = Batch::begin(&self.ctx)?;
                 attn_decode_batch_dispatch(
                     &dec_batch,
@@ -2746,6 +2753,7 @@ impl Stage2Runner {
                     kq_scale,
                 )?;
                 dec_batch.commit()?;
+                timing.attn_decode_us += dec_t0.elapsed().as_micros() as u64;
             }
             let hpg = cfg.n_head / cfg.o_groups;
             let oa_g = self.arena_alloc(nt * hpg * cfg.head_dim)?;

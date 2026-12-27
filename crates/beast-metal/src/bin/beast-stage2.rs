@@ -30,8 +30,10 @@ fn main() -> std::process::ExitCode {
     use beast_metal::error::MetalError;
     use beast_metal::stage2::{HcaStep, Stage2Config, Stage2Runner};
     use beast_metal::transport::{
-        decode_request_with_pre_prev, encode_response_into, read_frame, send_frame, HcaState,
-        Header, FLAG_HAS_PRE_PREV, FLAG_HCA_STATE_PRESENT, FLAG_HC_RESIDUAL_PRESENT, HEADER_LEN,
+        decode_request_batch, decode_request_with_pre_prev, encode_response_batch,
+        encode_response_into, read_frame, send_frame, HcaState, Header, TopKResult,
+        FLAG_HAS_PRE_PREV, FLAG_HCA_STATE_PRESENT, FLAG_HC_RESIDUAL_PRESENT,
+        FLAG_RETURN_ALL_LOGITS, HEADER_LEN,
     };
     use beast_metal::{gguf_stage2, warmup, MetalContext};
     use std::net::{TcpListener, TcpStream};
@@ -297,7 +299,7 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
             let mut wall_ms: Vec<f64> = Vec::with_capacity(reps);
-            let mut buckets = [0u64; 6];
+            let mut buckets = [0u64; 7];
             for _ in 0..reps {
                 runner.reset();
                 let t0 = Instant::now();
@@ -325,15 +327,18 @@ fn main() -> std::process::ExitCode {
                 buckets[3] += tm.shared_us;
                 buckets[4] += tm.hc_us;
                 buckets[5] += tm.head_us;
+                buckets[6] += tm.attn_decode_us;
             }
             wall_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = wall_ms[wall_ms.len() / 2];
             let per = |i: usize| buckets[i] as f64 / reps as f64 / 1000.0;
             eprintln!(
-                "bench nt={nt}: total {med:.3} ms  {:.3} ms/tok  {:.1} tok/s  attn={:.3} router={:.3} routed={:.3} shared={:.3} hc={:.3} head={:.3} (bucket ms, mean of {reps})",
+                "bench nt={nt}: total {med:.3} ms  {:.3} ms/tok  {:.1} tok/s  attn={:.3} (proj {:.3} + decode {:.3}) router={:.3} routed={:.3} shared={:.3} hc={:.3} head={:.3} (bucket ms, mean of {reps})",
                 med / nt as f64,
                 1000.0 * nt as f64 / med,
                 per(0),
+                per(0) - per(6),
+                per(6),
                 per(1),
                 per(2),
                 per(3),
@@ -539,6 +544,192 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    /// `header.m > 1`: batched prefill via `Stage2Runner::step_batch`.
+    /// `pre_prev` arrives token-major `[m, 4]` on the wire and is
+    /// transposed to `step_batch`'s `[hc, m]` layout; per-token HCA
+    /// selections are unioned (the batch attention kernel enforces
+    /// per-token visibility `j < pos + b + 1` itself). With
+    /// `FLAG_RETURN_ALL_LOGITS` unset, only token `m - 1` is encoded
+    /// (the exact v1 record); with it set, `m` consecutive records
+    /// are sent in one frame.
+    fn handle_batch_frame(
+        stream: &mut TcpStream,
+        runner: &mut Stage2Runner,
+        k: usize,
+        full_logits: bool,
+        frame: &[u8],
+        header: Header,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beast_metal::error::MetalError;
+        let m = header.m as usize;
+        let t_recv = Instant::now();
+        let mut hidden = vec![0.0f32; m * header.n as usize];
+        let has_hc = header.flags & FLAG_HC_RESIDUAL_PRESENT != 0;
+        let hc_len = if has_hc {
+            m * header.hc_count as usize * header.n as usize
+        } else {
+            0
+        };
+        let mut hc_buf = vec![0.0f32; hc_len];
+        let has_hca = header.flags & FLAG_HCA_STATE_PRESENT != 0;
+        let mut hca_buf = HcaState::default();
+        let has_pre_prev = header.flags & FLAG_HAS_PRE_PREV != 0;
+        let mut pre_prev_wire = vec![0.0f32; 4 * m];
+        let hdr = decode_request_batch(
+            frame,
+            &mut hidden,
+            if has_hc { Some(&mut hc_buf) } else { None },
+            if has_hca { Some(&mut hca_buf) } else { None },
+            if has_pre_prev {
+                Some(&mut pre_prev_wire)
+            } else {
+                None
+            },
+        )
+        .map_err(|e: MetalError| e.to_string())?;
+        let recv_us = t_recv.elapsed().as_micros() as u64;
+        // Wire [m, 4] -> step_batch [hc, m]: weights[h * m + t].
+        let mut pre_prev_in = vec![0.0f32; 4 * m];
+        if has_pre_prev {
+            for t in 0..m {
+                for h in 0..4 {
+                    pre_prev_in[h * m + t] = pre_prev_wire[t * 4 + h];
+                }
+            }
+        }
+        let mut topk_union: Vec<u32> = Vec::new();
+        let mut cand_union: Vec<u32> = Vec::new();
+        for rec in &hca_buf.per_token {
+            for &id in &rec.topk32 {
+                if !topk_union.contains(&id) {
+                    topk_union.push(id);
+                }
+            }
+            for &id in &rec.cand {
+                if !cand_union.contains(&id) {
+                    cand_union.push(id);
+                }
+            }
+        }
+        let hca_step = has_hca.then(|| HcaStep {
+            rows: &hca_buf.comp_rows,
+            comp_dim: hca_buf.comp_dim,
+            topk32: &topk_union,
+            cand: &cand_union,
+        });
+        let return_all_logits = header.flags & FLAG_RETURN_ALL_LOGITS != 0;
+        let t_step = Instant::now();
+        let outputs = runner
+            .step_batch(
+                &hidden,
+                if has_hc { Some(&hc_buf) } else { None },
+                hdr.position as usize,
+                m,
+                k,
+                return_all_logits,
+                hca_step.as_ref(),
+                if has_pre_prev {
+                    Some(&pre_prev_in)
+                } else {
+                    None
+                },
+            )
+            .map_err(|e: MetalError| e.to_string())?;
+        let step_us = t_step.elapsed().as_micros() as u64;
+        let last = outputs.last().expect("step_batch: empty outputs");
+        let t_ser = Instant::now();
+        let n = if return_all_logits {
+            let results: Vec<TopKResult> = outputs
+                .iter()
+                .map(|o| TopKResult {
+                    selected_token: o.selected_token,
+                    ids: o.ids.clone(),
+                    logits: o.logits.clone(),
+                    logprobs: o.logprobs.clone(),
+                    full_logits: if full_logits {
+                        o.full_logits.clone()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            let mut buf = vec![
+                0u8;
+                HEADER_LEN
+                    + m * (4
+                        + k * 4 * 3
+                        + if full_logits {
+                            runner.config().vocab * 4
+                        } else {
+                            0
+                        })
+                    + 4
+            ];
+            let n = encode_response_batch(
+                &mut buf,
+                &results,
+                hdr.seq_id,
+                hdr.position,
+                last.compute_us,
+                0,
+            )
+            .map_err(|e: MetalError| e.to_string())?;
+            buf.truncate(n);
+            let serialize_us = t_ser.elapsed().as_micros() as u64;
+            buf[52..60].copy_from_slice(&serialize_us.to_le_bytes());
+            send_frame(stream, &buf)?;
+            serialize_us
+        } else {
+            let payload = if full_logits {
+                HEADER_LEN + 4 + k * 4 * 3 + runner.config().vocab * 4 + 4
+            } else {
+                HEADER_LEN + 4 + k * 4 * 3 + 4
+            };
+            let mut buf = vec![0u8; payload];
+            let n = encode_response_into(
+                &mut buf,
+                last.selected_token,
+                &last.ids,
+                &last.logits,
+                &last.logprobs,
+                if full_logits {
+                    last.full_logits.as_deref()
+                } else {
+                    None
+                },
+                hdr.seq_id,
+                hdr.position,
+                last.compute_us,
+                0,
+            )
+            .map_err(|e: MetalError| e.to_string())?;
+            buf.truncate(n);
+            let serialize_us = t_ser.elapsed().as_micros() as u64;
+            buf[52..60].copy_from_slice(&serialize_us.to_le_bytes());
+            send_frame(stream, &buf)?;
+            serialize_us
+        };
+        eprintln!(
+            "beast-stage2: batch seq={} m={} pos={} recv_us={} compute_us={} serialize_us={} total_us={} attn={} router={} routed={} shared={} hc={} head={} (us) token={} kv_len={}",
+            hdr.seq_id,
+            m,
+            hdr.position,
+            recv_us,
+            last.compute_us,
+            n,
+            recv_us + step_us + n,
+            last.timing.attn_us,
+            last.timing.router_us,
+            last.timing.routed_us,
+            last.timing.shared_us,
+            last.timing.hc_us,
+            last.timing.head_us,
+            last.selected_token,
+            runner.kv_len()
+        );
+        Ok(())
+    }
+
     fn handle_conn(
         stream: &mut TcpStream,
         runner: &mut Stage2Runner,
@@ -562,6 +753,10 @@ fn main() -> std::process::ExitCode {
             }
             let header = Header::decode(&frame).map_err(|e: MetalError| e.to_string())?;
             let _ = header.dtype; // dtype validated by Header::decode
+            if header.m > 1 {
+                handle_batch_frame(stream, runner, k, full_logits, &frame, header)?;
+                continue;
+            }
             let mut hidden = vec![0.0f32; header.m as usize * header.n as usize];
             let has_hc = header.flags & FLAG_HC_RESIDUAL_PRESENT != 0;
             let hc_len = if has_hc {

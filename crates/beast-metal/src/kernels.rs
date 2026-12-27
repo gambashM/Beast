@@ -11,6 +11,13 @@ use crate::error::MetalError;
 use crate::fp16::{bf16_bits_to_f32, f32_to_bf16_bits, fp16_to_f32};
 use crate::quant::{quantize_row_q8_0, quantize_row_q8_k, Q8KBlock, Q8_0Block, QuantType};
 
+/// Grid for the TM=4-tiled `*_batch` kernels: one simdgroup per
+/// (weight row, 4-token tile), four simdgroups per 128-thread
+/// threadgroup. `m % 4 != 0` tiles are guarded inside the kernel.
+fn batch_grid(m: usize, n_rows: usize) -> usize {
+    round_up(m.div_ceil(4) * n_rows, 4) * 128
+}
+
 fn upload(ctx: &MetalContext, bytes: &[u8]) -> Result<crate::ffi::Buffer, MetalError> {
     // Page-aligned staging: length rounded up to a 4096-byte page, bytes
     // written at offset 0 (never newBufferWithBytesNoCopy on unaligned
@@ -191,7 +198,7 @@ pub fn gemm(
                         BufferBinding::new(y.clone(), 2),
                     ],
                     &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                     128,
                 )?;
             }
@@ -224,7 +231,7 @@ pub fn gemm(
                         BufferBinding::new(y.clone(), 2),
                     ],
                     &[m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                     128,
                 )?;
             }
@@ -263,7 +270,7 @@ pub fn gemm(
                 (
                     n,
                     vec![m as u32, n_rows as u32, n_cols as u32, 0, 0],
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                 )
             };
             ctx.dispatch_sync(
@@ -805,7 +812,7 @@ pub fn gemm_resident_q8k<D: Dispatch>(
                 w.byte_offset as u32,
                 (w.byte_offset >> 32) as u32,
             ],
-            round_up(m * n_rows, 4) * 128,
+            batch_grid(m, n_rows),
             128,
         )?;
     }
@@ -873,7 +880,7 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
                         BufferBinding::at(y.clone(), y_off, 2),
                     ],
                     quant_params,
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                     128,
                 )?;
             } else {
@@ -903,7 +910,7 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
                         BufferBinding::at(y.clone(), y_off, 2),
                     ],
                     quant_params,
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                     128,
                 )?;
             } else {
@@ -981,7 +988,7 @@ pub fn gemm_resident_dispatch<D: Dispatch>(
                         BufferBinding::at(y.clone(), y_off, 3),
                     ],
                     quant_params,
-                    round_up(m * n_rows, 4) * 128,
+                    batch_grid(m, n_rows),
                     128,
                 )?;
             }

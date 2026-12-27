@@ -66,6 +66,13 @@ pub const FLAG_FULL_LOGITS_DEBUG: u8 = 1 << 0;
 pub const FLAG_HC_RESIDUAL_PRESENT: u8 = 1 << 1;
 pub const FLAG_HCA_STATE_PRESENT: u8 = 1 << 2;
 pub const FLAG_HAS_PRE_PREV: u8 = 1 << 3;
+pub const FLAG_RETURN_ALL_LOGITS: u8 = 1 << 4;
+
+/// Maximum accepted frame payload (excluding header and trailing CRC).
+/// Batch requests carry `m` hidden rows, so the v1 1 MiB-era cap no
+/// longer applies; 64 MiB covers `m = 256` real-model rows with HCA
+/// state and `pre_prev`.
+pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 
 /// Wire size of the trailing `pre_prev` field: 4 × f32 LE (HC = 4),
 /// always F32 regardless of the frame `dtype`.
@@ -258,6 +265,13 @@ impl Header {
         if msg_type != MSG_STAGE1_TO_STAGE2 && msg_type != MSG_STAGE2_TO_STAGE1 {
             return Err(MetalError::invalid(format!("unknown msg_type {msg_type}")));
         }
+        if get_u32(buf, 8) as usize > MAX_PAYLOAD_LEN {
+            return Err(MetalError::invalid(format!(
+                "payload_len {} exceeds MAX_PAYLOAD_LEN {}",
+                get_u32(buf, 8),
+                MAX_PAYLOAD_LEN
+            )));
+        }
         Ok(Self {
             msg_type,
             flags: buf[7],
@@ -277,17 +291,32 @@ impl Header {
     }
 }
 
+/// Per-token indexer selections in a batched (`m > 1`) HCA request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HcaTokenSel {
+    pub topk32: Vec<u32>,
+    pub cand: Vec<u32>,
+}
+
 /// Layer-20 HCA state carried by a request (see module docs).
+///
+/// For `m == 1` (v1) `topk32`/`cand` hold the single token's selections
+/// and `per_token` is empty. For `m > 1` the wire carries one shared
+/// `comp_rows` block plus `m` per-token records in `per_token`
+/// (length `m`); `topk32`/`cand` are then unused on the wire (the
+/// server unions them for `step_batch`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HcaState {
     /// Incoming compressed rows, row-major `[n_comp, comp_dim]`.
     pub comp_rows: Vec<f32>,
     /// Row width (latent head_dim + indexer tail; 640 for the real model).
     pub comp_dim: usize,
-    /// Layer-32 indexer selections for L33-35 (`topk32`).
+    /// Layer-32 indexer selections for L33-35 (`topk32`); v1 (`m == 1`) only.
     pub topk32: Vec<u32>,
-    /// Layer-20 candidate block ids for the L36 indexer mask.
+    /// Layer-20 candidate block ids for the L36 indexer mask; v1 (`m == 1`) only.
     pub cand: Vec<u32>,
+    /// Per-token selections for batched (`m > 1`) requests; empty for `m == 1`.
+    pub per_token: Vec<HcaTokenSel>,
 }
 
 impl HcaState {
@@ -296,8 +325,20 @@ impl HcaState {
     }
     /// Bytes this state adds to a request payload at `dtype`.
     pub fn wire_bytes(&self, dtype: Dtype) -> usize {
-        16 + self.comp_rows.len() * dtype.bytes_per_elem()
-            + (self.topk32.len() + self.cand.len()) * 4
+        if self.per_token.is_empty() {
+            // v1 (m == 1): 16-byte sub-header + rows + selections.
+            16 + self.comp_rows.len() * dtype.bytes_per_elem()
+                + (self.topk32.len() + self.cand.len()) * 4
+        } else {
+            // Batched: 8-byte sub-header + rows + m per-token records
+            // (each an 8-byte count header plus u32 arrays).
+            8 + self.comp_rows.len() * dtype.bytes_per_elem()
+                + self
+                    .per_token
+                    .iter()
+                    .map(|t| 8 + (t.topk32.len() + t.cand.len()) * 4)
+                    .sum::<usize>()
+        }
     }
 }
 
@@ -368,7 +409,8 @@ pub fn encode_request_with_hca(
 /// (4 × f32, HC = 4): the previous layer's FFN pre-mix, appended as
 /// 16 LE bytes after the HCA state and covered by the CRC. Sets
 /// `FLAG_HAS_PRE_PREV`; `None` encodes a flagless, backward-compatible
-/// frame identical to `encode_request_with_hca`.
+/// frame identical to `encode_request_with_hca`. Single-token (`m ==
+/// 1`) wrapper over `encode_request_with_pre_prev_batch`.
 pub fn encode_request_with_pre_prev(
     buf: &mut [u8],
     hidden: &[f32],
@@ -383,11 +425,62 @@ pub fn encode_request_with_pre_prev(
     dtype: Dtype,
     t_encode_us: u64,
 ) -> Result<usize, MetalError> {
+    encode_request_with_pre_prev_batch(
+        buf,
+        hidden,
+        hc_residual,
+        hca,
+        pre_prev.map(|p| &p[..]),
+        false,
+        m,
+        n,
+        hc_count,
+        seq_id,
+        position,
+        dtype,
+        t_encode_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // wire header fields stay explicit
+/// Batched request encoder: `pre_prev` is `[m, 4]` f32 LE (one
+/// HC=4 pre-mix per token, token-major), written after the HCA state.
+/// For `m == 1` this encodes the byte-identical v1 frame. HCA state
+/// with a non-empty `per_token` (length `m`) encodes the shared
+/// `comp_rows` plus per-token selection records; an empty
+/// `per_token` encodes the v1 sub-header + selections.
+pub fn encode_request_with_pre_prev_batch(
+    buf: &mut [u8],
+    hidden: &[f32],
+    hc_residual: Option<&[f32]>,
+    hca: Option<&HcaState>,
+    pre_prev: Option<&[f32]>,
+    return_all_logits: bool,
+    m: u32,
+    n: u32,
+    hc_count: u8,
+    seq_id: u32,
+    position: u32,
+    dtype: Dtype,
+    t_encode_us: u64,
+) -> Result<usize, MetalError> {
     let want_hidden = (m as usize)
         .checked_mul(n as usize)
         .ok_or_else(|| MetalError::invalid("hidden shape overflow"))?;
     if hidden.len() != want_hidden {
         return Err(MetalError::bad_shape("hidden", hidden.len(), want_hidden));
+    }
+    if let Some(p) = pre_prev {
+        if p.len() != 4 * m as usize {
+            return Err(MetalError::bad_shape("pre_prev", p.len(), 4 * m as usize));
+        }
+    }
+    if let Some(h) = hca {
+        if !h.per_token.is_empty() && h.per_token.len() != m as usize {
+            return Err(MetalError::invalid(
+                "HCA per_token length must equal m for batched requests",
+            ));
+        }
     }
     let want_hc = hc_residual
         .map(|r| {
@@ -405,7 +498,9 @@ pub fn encode_request_with_pre_prev(
         if h.comp_dim == 0 || !h.comp_rows.len().is_multiple_of(h.comp_dim) {
             return Err(MetalError::invalid("HCA state: bad comp_rows/comp_dim"));
         }
-        if h.topk32.len() > HCA_TOPK_MAX {
+        if h.topk32.len() > HCA_TOPK_MAX
+            || h.per_token.iter().any(|t| t.topk32.len() > HCA_TOPK_MAX)
+        {
             return Err(MetalError::invalid("HCA state: topk32 too long"));
         }
     }
@@ -419,14 +514,18 @@ pub fn encode_request_with_pre_prev(
     if pre_prev.is_some() {
         flags |= FLAG_HAS_PRE_PREV;
     }
+    if return_all_logits {
+        flags |= FLAG_RETURN_ALL_LOGITS;
+    }
     let payload_len = hidden.len() * dtype.bytes_per_elem()
         + want_hc.unwrap_or(0) * dtype.bytes_per_elem()
         + hca.map(|h| h.wire_bytes(dtype)).unwrap_or(0)
-        + if pre_prev.is_some() {
-            PRE_PREV_WIRE_LEN
-        } else {
-            0
-        };
+        + pre_prev.map_or(0, |p| p.len() * 4);
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(MetalError::invalid(format!(
+            "payload_len {payload_len} exceeds MAX_PAYLOAD_LEN {MAX_PAYLOAD_LEN}"
+        )));
+    }
     let total = HEADER_LEN + payload_len + 4;
     if buf.len() < total {
         return Err(MetalError::bad_shape("encode buffer", buf.len(), total));
@@ -460,22 +559,48 @@ pub fn encode_request_with_pre_prev(
         }
     }
     if let Some(h) = hca {
-        put_u32(buf, off, h.n_comp() as u32);
-        put_u32(buf, off + 4, h.comp_dim as u32);
-        put_u32(buf, off + 8, h.topk32.len() as u32);
-        put_u32(buf, off + 12, h.cand.len() as u32);
-        off += 16;
-        for &v in &h.comp_rows {
-            write_elem(buf, off, dtype, v);
-            off += dtype.bytes_per_elem();
-        }
-        for &id in &h.topk32 {
-            put_u32(buf, off, id);
-            off += 4;
-        }
-        for &id in &h.cand {
-            put_u32(buf, off, id);
-            off += 4;
+        if h.per_token.is_empty() {
+            // v1 (m == 1): 16-byte sub-header + rows + selections.
+            put_u32(buf, off, h.n_comp() as u32);
+            put_u32(buf, off + 4, h.comp_dim as u32);
+            put_u32(buf, off + 8, h.topk32.len() as u32);
+            put_u32(buf, off + 12, h.cand.len() as u32);
+            off += 16;
+            for &v in &h.comp_rows {
+                write_elem(buf, off, dtype, v);
+                off += dtype.bytes_per_elem();
+            }
+            for &id in &h.topk32 {
+                put_u32(buf, off, id);
+                off += 4;
+            }
+            for &id in &h.cand {
+                put_u32(buf, off, id);
+                off += 4;
+            }
+        } else {
+            // Batched: 8-byte sub-header + shared rows + per-token
+            // records (n_topk, n_cand, topk32, cand).
+            put_u32(buf, off, h.n_comp() as u32);
+            put_u32(buf, off + 4, h.comp_dim as u32);
+            off += 8;
+            for &v in &h.comp_rows {
+                write_elem(buf, off, dtype, v);
+                off += dtype.bytes_per_elem();
+            }
+            for t in &h.per_token {
+                put_u32(buf, off, t.topk32.len() as u32);
+                put_u32(buf, off + 4, t.cand.len() as u32);
+                off += 8;
+                for &id in &t.topk32 {
+                    put_u32(buf, off, id);
+                    off += 4;
+                }
+                for &id in &t.cand {
+                    put_u32(buf, off, id);
+                    off += 4;
+                }
+            }
         }
     }
     if let Some(p) = pre_prev {
@@ -630,7 +755,183 @@ pub fn decode_request_with_pre_prev(
     Ok(header)
 }
 
-#[derive(Debug, Clone)]
+/// Batched request decode: like `decode_request_with_pre_prev` but
+/// `pre_prev_out` is `[m, 4]` f32 LE and HCA state follows the
+/// batched layout when `m > 1` (`n_comp, comp_dim`, shared
+/// `comp_rows`, then `m` per-token `(n_topk, n_cand, topk32, cand)`
+/// records). For `m == 1` the HCA sub-header and `pre_prev` decode
+/// are byte-identical to the v1 path.
+pub fn decode_request_batch(
+    frame: &[u8],
+    hidden_out: &mut [f32],
+    hc_out: Option<&mut [f32]>,
+    mut hca_out: Option<&mut HcaState>,
+    pre_prev_out: Option<&mut [f32]>,
+) -> Result<Header, MetalError> {
+    let header = Header::decode(frame)?;
+    if header.msg_type != MSG_STAGE1_TO_STAGE2 {
+        return Err(MetalError::invalid("decode_request: wrong msg_type"));
+    }
+    let m = header.m as usize;
+    let payload_len = header.payload_len as usize;
+    let need = HEADER_LEN + payload_len + 4;
+    if frame.len() < need {
+        return Err(MetalError::bad_shape("frame", frame.len(), need));
+    }
+    if get_u32(frame, HEADER_LEN + payload_len)
+        != crc32(&frame[HEADER_LEN..HEADER_LEN + payload_len])
+    {
+        return Err(MetalError::invalid("decode_request: CRC mismatch"));
+    }
+    let bpe = header.dtype.bytes_per_elem();
+    let hidden_want = m * header.n as usize;
+    if hidden_out.len() != hidden_want {
+        return Err(MetalError::bad_shape(
+            "hidden_out",
+            hidden_out.len(),
+            hidden_want,
+        ));
+    }
+    let mut off = HEADER_LEN;
+    for slot in hidden_out.iter_mut() {
+        *slot = read_elem(frame, off, header.dtype);
+        off += bpe;
+    }
+    let has_hc = header.flags & FLAG_HC_RESIDUAL_PRESENT != 0;
+    if has_hc {
+        let hc = hc_out.ok_or_else(|| MetalError::invalid("request has HC flag but no hc_out"))?;
+        let want = m * header.hc_count as usize * header.n as usize;
+        if hc.len() != want {
+            return Err(MetalError::bad_shape("hc_out", hc.len(), want));
+        }
+        for slot in hc.iter_mut() {
+            *slot = read_elem(frame, off, header.dtype);
+            off += bpe;
+        }
+    } else if hc_out.is_some() {
+        return Err(MetalError::invalid(
+            "hc_out supplied but request has no HC flag",
+        ));
+    }
+    let has_hca = header.flags & FLAG_HCA_STATE_PRESENT != 0;
+    if has_hca {
+        let hca = hca_out
+            .as_deref_mut()
+            .ok_or_else(|| MetalError::invalid("request has HCA flag but no hca_out"))?;
+        if m == 1 {
+            // v1 sub-header, verbatim.
+            if off + 16 > HEADER_LEN + payload_len {
+                return Err(MetalError::invalid("truncated HCA sub-header"));
+            }
+            let n_comp = get_u32(frame, off) as usize;
+            let comp_dim = get_u32(frame, off + 4) as usize;
+            let n_topk = get_u32(frame, off + 8) as usize;
+            let n_cand = get_u32(frame, off + 12) as usize;
+            off += 16;
+            if comp_dim == 0 || n_topk > HCA_TOPK_MAX {
+                return Err(MetalError::invalid("HCA sub-header out of range"));
+            }
+            let want = n_comp * comp_dim * bpe + (n_topk + n_cand) * 4;
+            if off + want > HEADER_LEN + payload_len {
+                return Err(MetalError::invalid("truncated HCA payload"));
+            }
+            hca.comp_dim = comp_dim;
+            hca.comp_rows = vec![0.0f32; n_comp * comp_dim];
+            for slot in hca.comp_rows.iter_mut() {
+                *slot = read_elem(frame, off, header.dtype);
+                off += bpe;
+            }
+            hca.topk32 = vec![0u32; n_topk];
+            for slot in hca.topk32.iter_mut() {
+                *slot = get_u32(frame, off);
+                off += 4;
+            }
+            hca.cand = vec![0u32; n_cand];
+            for slot in hca.cand.iter_mut() {
+                *slot = get_u32(frame, off);
+                off += 4;
+            }
+            hca.per_token.clear();
+        } else {
+            if off + 8 > HEADER_LEN + payload_len {
+                return Err(MetalError::invalid("truncated HCA sub-header"));
+            }
+            let n_comp = get_u32(frame, off) as usize;
+            let comp_dim = get_u32(frame, off + 4) as usize;
+            off += 8;
+            if comp_dim == 0 {
+                return Err(MetalError::invalid("HCA sub-header out of range"));
+            }
+            if off + n_comp * comp_dim * bpe > HEADER_LEN + payload_len {
+                return Err(MetalError::invalid("truncated HCA payload"));
+            }
+            hca.comp_dim = comp_dim;
+            hca.comp_rows = vec![0.0f32; n_comp * comp_dim];
+            for slot in hca.comp_rows.iter_mut() {
+                *slot = read_elem(frame, off, header.dtype);
+                off += bpe;
+            }
+            hca.topk32.clear();
+            hca.cand.clear();
+            hca.per_token = Vec::with_capacity(m);
+            for _ in 0..m {
+                if off + 8 > HEADER_LEN + payload_len {
+                    return Err(MetalError::invalid("truncated HCA per-token record"));
+                }
+                let n_topk = get_u32(frame, off) as usize;
+                let n_cand = get_u32(frame, off + 4) as usize;
+                off += 8;
+                if n_topk > HCA_TOPK_MAX || off + (n_topk + n_cand) * 4 > HEADER_LEN + payload_len {
+                    return Err(MetalError::invalid("truncated HCA per-token record"));
+                }
+                let mut rec = HcaTokenSel {
+                    topk32: vec![0u32; n_topk],
+                    cand: vec![0u32; n_cand],
+                };
+                for slot in rec.topk32.iter_mut() {
+                    *slot = get_u32(frame, off);
+                    off += 4;
+                }
+                for slot in rec.cand.iter_mut() {
+                    *slot = get_u32(frame, off);
+                    off += 4;
+                }
+                hca.per_token.push(rec);
+            }
+        }
+    } else if hca_out.is_some() {
+        return Err(MetalError::invalid(
+            "hca_out supplied but request has no HCA flag",
+        ));
+    }
+    let has_pre_prev = header.flags & FLAG_HAS_PRE_PREV != 0;
+    if has_pre_prev {
+        let p = pre_prev_out
+            .ok_or_else(|| MetalError::invalid("request has pre_prev flag but no pre_prev_out"))?;
+        if p.len() != 4 * m {
+            return Err(MetalError::bad_shape("pre_prev_out", p.len(), 4 * m));
+        }
+        if off + p.len() * 4 > HEADER_LEN + payload_len {
+            return Err(MetalError::invalid("truncated pre_prev payload"));
+        }
+        for slot in p.iter_mut() {
+            *slot = f32::from_bits(get_u32(frame, off));
+            off += 4;
+        }
+    } else if pre_prev_out.is_some() {
+        return Err(MetalError::invalid(
+            "pre_prev_out supplied but request has no pre_prev flag",
+        ));
+    }
+    if off != HEADER_LEN + payload_len {
+        return Err(MetalError::invalid(
+            "payload length does not match header fields",
+        ));
+    }
+    Ok(header)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TopKResult {
     pub selected_token: u32,
     pub ids: Vec<u32>,
@@ -790,6 +1091,177 @@ pub fn decode_response_into(
     Ok((header, selected))
 }
 
+/// Encode a batched response: one frame whose payload is `outputs.len()`
+/// consecutive single-token records, each exactly the v1 record layout
+/// (`selected_token`, `ids[k]`, `logits[k]`, `logprobs[k]`, plus
+/// `full_logits` when present, serialized as f32 regardless of
+/// `dtype`). Header `m` = record count, `k` = per-record top-k width;
+/// all records must share `k` and the same `full_logits` presence.
+pub fn encode_response_batch(
+    buf: &mut [u8],
+    outputs: &[TopKResult],
+    seq_id: u32,
+    position: u32,
+    t_compute_us: u64,
+    t_serialize_us: u64,
+) -> Result<usize, MetalError> {
+    if outputs.is_empty() {
+        return Err(MetalError::invalid("encode_response_batch: no outputs"));
+    }
+    let k = outputs[0].ids.len();
+    let full_logits = outputs[0].full_logits.as_deref();
+    for o in outputs {
+        if o.ids.len() != k || o.logits.len() != k || o.logprobs.len() != k {
+            return Err(MetalError::bad_shape(
+                "response batch top-k arrays",
+                o.ids.len(),
+                k,
+            ));
+        }
+        match (full_logits, o.full_logits.as_deref()) {
+            (None, None) => {}
+            (Some(a), Some(b)) if a.len() == b.len() => {}
+            _ => {
+                return Err(MetalError::invalid(
+                    "response batch: full_logits presence/length must be uniform",
+                ));
+            }
+        }
+    }
+    let n = full_logits.map_or(0, |f| f.len() as u32);
+    let record_len = response_payload_len(k, n, full_logits.is_some());
+    let payload_len = record_len * outputs.len();
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(MetalError::invalid(
+            "response payload exceeds MAX_PAYLOAD_LEN",
+        ));
+    }
+    let total = HEADER_LEN + payload_len + 4;
+    if buf.len() < total {
+        return Err(MetalError::bad_shape("encode buffer", buf.len(), total));
+    }
+    let header = Header {
+        msg_type: MSG_STAGE2_TO_STAGE1,
+        flags: if full_logits.is_some() {
+            FLAG_FULL_LOGITS_DEBUG
+        } else {
+            0
+        },
+        payload_len: payload_len as u32,
+        m: outputs.len() as u32,
+        n,
+        layer_start: STAGE2_FIRST_LAYER,
+        dtype: Dtype::F32,
+        hc_count: 0,
+        k: k as u16,
+        seq_id,
+        position,
+        t_encode_us: 0,
+        t_compute_us,
+        t_serialize_us,
+    };
+    header.encode(&mut buf[..HEADER_LEN])?;
+    let mut off = HEADER_LEN;
+    for o in outputs {
+        put_u32(buf, off, o.selected_token);
+        off += 4;
+        for &id in &o.ids {
+            put_u32(buf, off, id);
+            off += 4;
+        }
+        for &v in &o.logits {
+            put_u32(buf, off, v.to_bits());
+            off += 4;
+        }
+        for &v in &o.logprobs {
+            put_u32(buf, off, v.to_bits());
+            off += 4;
+        }
+        if let Some(f) = &o.full_logits {
+            for &v in f {
+                put_u32(buf, off, v.to_bits());
+                off += 4;
+            }
+        }
+    }
+    put_u32(buf, off, crc32(&buf[HEADER_LEN..off]));
+    Ok(off + 4)
+}
+
+/// Decode a batched response (see `encode_response_batch`) into one
+/// `TopKResult` per record, in wire order.
+pub fn decode_response_batch(frame: &[u8]) -> Result<(Header, Vec<TopKResult>), MetalError> {
+    let header = Header::decode(frame)?;
+    if header.msg_type != MSG_STAGE2_TO_STAGE1 {
+        return Err(MetalError::invalid("decode_response: wrong msg_type"));
+    }
+    let count = header.m as usize;
+    let k = header.k as usize;
+    if count == 0 {
+        return Err(MetalError::invalid("decode_response_batch: m == 0"));
+    }
+    let need = HEADER_LEN + header.payload_len as usize + 4;
+    if frame.len() < need {
+        return Err(MetalError::bad_shape("frame", frame.len(), need));
+    }
+    if get_u32(frame, HEADER_LEN + header.payload_len as usize)
+        != crc32(&frame[HEADER_LEN..HEADER_LEN + header.payload_len as usize])
+    {
+        return Err(MetalError::invalid("decode_response: CRC mismatch"));
+    }
+    let want =
+        count * response_payload_len(k, header.n, header.flags & FLAG_FULL_LOGITS_DEBUG != 0);
+    if header.payload_len as usize != want {
+        return Err(MetalError::invalid(
+            "response batch payload length mismatch",
+        ));
+    }
+    let mut off = HEADER_LEN;
+    let mut outputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let selected_token = get_u32(frame, off);
+        off += 4;
+        let mut ids = vec![0u32; k];
+        for slot in ids.iter_mut() {
+            *slot = get_u32(frame, off);
+            off += 4;
+        }
+        let mut logits = vec![0.0f32; k];
+        for slot in logits.iter_mut() {
+            *slot = f32::from_bits(get_u32(frame, off));
+            off += 4;
+        }
+        let mut logprobs = vec![0.0f32; k];
+        for slot in logprobs.iter_mut() {
+            *slot = f32::from_bits(get_u32(frame, off));
+            off += 4;
+        }
+        let full_logits = if header.flags & FLAG_FULL_LOGITS_DEBUG != 0 {
+            let mut f = vec![0.0f32; header.n as usize];
+            for slot in f.iter_mut() {
+                *slot = f32::from_bits(get_u32(frame, off));
+                off += 4;
+            }
+            Some(f)
+        } else {
+            None
+        };
+        outputs.push(TopKResult {
+            selected_token,
+            ids,
+            logits,
+            logprobs,
+            full_logits,
+        });
+    }
+    if off != HEADER_LEN + header.payload_len as usize {
+        return Err(MetalError::invalid(
+            "response batch payload length mismatch",
+        ));
+    }
+    Ok((header, outputs))
+}
+
 /// Convenience: send a request frame over a connected stream.
 pub fn send_frame<W: Write>(w: &mut W, frame: &[u8]) -> std::io::Result<()> {
     w.write_all(frame)?;
@@ -868,6 +1340,7 @@ mod tests {
             comp_dim: HCA_COMP_DIM_REAL,
             topk32: (0..512u32).map(|i| 511 - i).collect(),
             cand: vec![0, 7, 63],
+            per_token: vec![],
         };
         let mut buf = vec![0u8; HEADER_LEN + 5120 * 4 + hca.wire_bytes(Dtype::F32) + 4];
         let n = encode_request_with_hca(
@@ -908,6 +1381,7 @@ mod tests {
             comp_dim: HCA_COMP_DIM_REAL,
             topk32: (0..512u32).map(|i| 511 - i).collect(),
             cand: vec![0, 7, 63],
+            per_token: vec![],
         };
         let pre_prev: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
         let mut buf = vec![
@@ -969,6 +1443,189 @@ mod tests {
         assert!(
             decode_request_with_pre_prev(&buf2[..n2], &mut h3, None, None, Some(&mut p3)).is_err()
         );
+    }
+
+    #[test]
+    fn batch_m1_wire_identical_to_v1() {
+        // The batch encoder at m == 1 must be byte-identical to the
+        // v1 encoder (hidden + hc + HCA v1 + pre_prev), and the batch
+        // decoder must recover every field.
+        let hidden = sample_hidden();
+        let hc: Vec<f32> = (0..4 * 5120)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let hca = HcaState {
+            comp_rows: (0..640).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect(),
+            comp_dim: HCA_COMP_DIM_REAL,
+            topk32: (0..512u32).map(|i| 511 - i).collect(),
+            cand: vec![0, 7, 63],
+            per_token: vec![],
+        };
+        let pre_prev: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+        let size = HEADER_LEN + (5120 + 4 * 5120) * 4 + hca.wire_bytes(Dtype::F32) + 16 + 4;
+        let mut v1 = vec![0u8; size];
+        let n1 = encode_request_with_pre_prev(
+            &mut v1,
+            &hidden,
+            Some(&hc),
+            Some(&hca),
+            Some(&pre_prev),
+            1,
+            5120,
+            4,
+            42,
+            99,
+            Dtype::F32,
+            123,
+        )
+        .unwrap();
+        let mut batch = vec![0u8; size];
+        let n2 = encode_request_with_pre_prev_batch(
+            &mut batch,
+            &hidden,
+            Some(&hc),
+            Some(&hca),
+            Some(&pre_prev[..]),
+            false,
+            1,
+            5120,
+            4,
+            42,
+            99,
+            Dtype::F32,
+            123,
+        )
+        .unwrap();
+        assert_eq!(n1, n2);
+        assert_eq!(
+            &v1[..n1],
+            &batch[..n2],
+            "m=1 batch frame must equal v1 frame"
+        );
+        let mut h2 = vec![0.0f32; 5120];
+        let mut hc2 = vec![0.0f32; 4 * 5120];
+        let mut got = HcaState::default();
+        let mut p2 = vec![0.0f32; 4];
+        let header = decode_request_batch(
+            &batch[..n2],
+            &mut h2,
+            Some(&mut hc2),
+            Some(&mut got),
+            Some(&mut p2),
+        )
+        .unwrap();
+        assert_eq!(header.m, 1);
+        assert_eq!(h2, hidden);
+        assert_eq!(hc2, hc);
+        assert_eq!(got, hca);
+        assert_eq!(p2, pre_prev[..]);
+    }
+
+    #[test]
+    fn batch_m16_roundtrip_with_and_without_return_all_logits() {
+        // m=16 with hc_residual, per-token HCA records and [m, 4]
+        // pre_prev; round-trips through encode/decode_batch. The
+        // return_all_logits flag is server-side only (it changes the
+        // response, not the request), so both flag values share one
+        // request encoding; assert the batch decoder is flag-agnostic.
+        let (m, n) = (16usize, 5120usize);
+        let hidden: Vec<f32> = (0..m * n)
+            .map(|i| (((i * 37) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let hc: Vec<f32> = (0..m * 4 * n)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let hca = HcaState {
+            comp_rows: (0..16 * 640)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.03)
+                .collect(),
+            comp_dim: HCA_COMP_DIM_REAL,
+            topk32: vec![],
+            cand: vec![],
+            per_token: (0..m)
+                .map(|t| HcaTokenSel {
+                    topk32: (0..8u32).map(|j| (t as u32 * 8 + j) % 512).collect(),
+                    cand: vec![t as u32 / 8, 7],
+                })
+                .collect(),
+        };
+        let pre_prev: Vec<f32> = (0..4 * m).map(|i| (i as f32 * 0.125 - 2.0) * 0.5).collect();
+        let mut buf =
+            vec![
+                0u8;
+                HEADER_LEN + (m * n + m * 4 * n) * 4 + hca.wire_bytes(Dtype::F32) + 16 * m + 4
+            ];
+        let nbytes = encode_request_with_pre_prev_batch(
+            &mut buf,
+            &hidden,
+            Some(&hc),
+            Some(&hca),
+            Some(&pre_prev),
+            true,
+            m as u32,
+            n as u32,
+            4,
+            7,
+            33,
+            Dtype::F32,
+            11,
+        )
+        .unwrap();
+        assert_eq!(
+            nbytes,
+            HEADER_LEN + (m * n + m * 4 * n) * 4 + hca.wire_bytes(Dtype::F32) + 16 * m + 4
+        );
+        let mut h2 = vec![0.0f32; m * n];
+        let mut hc2 = vec![0.0f32; m * 4 * n];
+        let mut got = HcaState::default();
+        let mut p2 = vec![0.0f32; 4 * m];
+        let header = decode_request_batch(
+            &buf[..nbytes],
+            &mut h2,
+            Some(&mut hc2),
+            Some(&mut got),
+            Some(&mut p2),
+        )
+        .unwrap();
+        assert_eq!(header.m, m as u32);
+        assert_eq!(header.position, 33);
+        assert!(header.flags & FLAG_HAS_PRE_PREV != 0);
+        assert!(header.flags & FLAG_HCA_STATE_PRESENT != 0);
+        assert!(header.flags & FLAG_HC_RESIDUAL_PRESENT != 0);
+        assert!(header.flags & FLAG_RETURN_ALL_LOGITS != 0);
+        assert_eq!(h2, hidden);
+        assert_eq!(hc2, hc);
+        assert_eq!(got, hca);
+        assert_eq!(p2, pre_prev);
+        // A batch frame must not decode through the v1 decoder.
+        let mut h3 = vec![0.0f32; m * n];
+        assert!(decode_request_with_hca(&buf[..nbytes], &mut h3, None, Some(&mut got)).is_err());
+        // Oversized payloads are rejected by the header check.
+        let mut bad = buf[..HEADER_LEN].to_vec();
+        bad[8..12].copy_from_slice(&((MAX_PAYLOAD_LEN + 1) as u32).to_le_bytes());
+        assert!(Header::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn batch_response_roundtrip() {
+        let outputs: Vec<TopKResult> = (0..33u32)
+            .map(|t| TopKResult {
+                selected_token: 1000 + t,
+                ids: (0..8).map(|j| 10 * t + j).collect(),
+                logits: (0..8).map(|j| (t as f32 + j as f32) * 0.25).collect(),
+                logprobs: (0..8).map(|j| -(t as f32 + j as f32) * 0.125).collect(),
+                full_logits: Some(vec![0.0f32; 256]),
+            })
+            .collect();
+        let mut buf = vec![0u8; HEADER_LEN + 33 * (4 + 8 * 12 + 256 * 4) + 4];
+        let n = encode_response_batch(&mut buf, &outputs, 9, 128, 123456, 0).unwrap();
+        let (header, got) = decode_response_batch(&buf[..n]).unwrap();
+        assert_eq!(header.m, 33);
+        assert_eq!(header.k, 8);
+        assert_eq!(header.seq_id, 9);
+        assert_eq!(got.len(), 33);
+        assert_eq!(got, outputs);
+        assert_eq!(got[0].selected_token, 1000);
     }
 
     #[test]
