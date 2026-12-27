@@ -363,7 +363,7 @@ __global__ void k_gemv_bf16_exact(const unsigned short *w, const float *x, float
 struct DevQ8_0ActPadded { unsigned short d; unsigned short pad; signed char qs[32]; }; /* 36 B */
 
 template <int ROWS>
-__global__ void k_gemv_q8_0_dp4a(const DevQ8_0Block *w, const DevQ8_0Block *act, float *y,
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q8_0_dp4a(const DevQ8_0Block *w, const DevQ8_0Block *act, float *y,
                                  size_t n_out, size_t n_blk) {
     extern __shared__ unsigned char sh_raw[];
     /* Round the (not spec-guaranteed) shared base up to 16 B; the host
@@ -386,30 +386,44 @@ __global__ void k_gemv_q8_0_dp4a(const DevQ8_0Block *w, const DevQ8_0Block *act,
     if (r >= n_out) return; /* r is warp-uniform: the warp exits as a whole */
     const DevQ8_0Block *wr = w + r * n_blk;
 
-    float acc = 0.0f;
-    for (size_t b0 = 0; b0 < n_blk; b0 += 32) {
-        const size_t b = b0 + (size_t)lane;
-        float term = 0.0f;
+    /* Coalesced warp/row: 8 lanes per 32-element block (4 blocks per
+     * warp per iteration). The previous lane-per-block layout made
+     * every load touch 32 cache lines for 4 useful bytes (sector
+     * misses). Each lane loads a 4-byte qs chunk (coalesced into one
+     * cache line per block), dp4a's it, then XOR-shuffles within its
+     * 8-lane group (offsets 1, 2, 4 stay inside the group). Int
+     * addition is associative, so sumi stays bit-exact. */
+    const int sub = lane & 7;      /* 4-byte chunk within the block (8 chunks) */
+    const int grp = lane >> 3;     /* block index within the iteration (4 blocks) */
+    /* Per-block terms staged in shared (indexed by block); lane 0
+     * folds them sequentially in block order — the exact
+     * matmul.rs:709 fold. One __syncwarp for the whole row. */
+    float *sh_terms = (float *)(sh_raw + pad + n_blk * sizeof(DevQ8_0ActPadded));
+    for (size_t b0 = 0; b0 < n_blk; b0 += 4) {
+        const size_t b = b0 + (size_t)grp;
+        /* All lanes execute the shuffles (mask convergence); invalid
+         * blocks contribute a zero partial. */
+        int part = 0;
         if (b < n_blk) {
-            int sumi = 0;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                /* 34 B stride: qs loads are 2-byte-aligned only */
-                const unsigned int wv = load_u32_u16((const unsigned char *)(wr[b].qs + 4 * k));
-                const unsigned int av = *(const unsigned int *)(sh_act[b].qs + 4 * k);
-                sumi = __dp4a((int)wv, (int)av, sumi);
-            }
-            const float dw = h2f_bits(wr[b].d);
-            const float da = h2f_bits(sh_act[b].d);
-            term = __fmul_rn((float)sumi, __fmul_rn(dw, da)); /* matmul.rs:709 */
+            const unsigned int wv = load_u32_align((const unsigned char *)(wr[b].qs + 4 * sub));
+            const unsigned int av = *(const unsigned int *)(sh_act[b].qs + 4 * sub);
+            part = __dp4a((int)wv, (int)av, 0);
         }
-        const int cnt = (int)(n_blk - b0 < 32 ? n_blk - b0 : 32);
-        #pragma unroll 1
-        for (int k = 0; k < cnt; ++k) {
-            acc = __fadd_rn(acc, __shfl_sync(0xffffffffu, term, k)); /* block order */
+        part += __shfl_xor_sync(0xffffffffu, part, 1);
+        part += __shfl_xor_sync(0xffffffffu, part, 2);
+        part += __shfl_xor_sync(0xffffffffu, part, 4);
+        if (b < n_blk && sub == 0) {
+            sh_terms[(tid >> 5) * n_blk + b] = __fmul_rn((float)part, __fmul_rn(h2f_bits(wr[b].d), h2f_bits(sh_act[b].d)));
         }
     }
-    if (lane == 0) y[r] = acc;
+    __syncwarp();
+    if (lane == 0) {
+        float acc = 0.0f;
+        for (size_t b = 0; b < n_blk; ++b) {
+            acc = __fadd_rn(acc, sh_terms[(tid >> 5) * n_blk + b]);
+        }
+        y[r] = acc;
+    }
 }
 
 /* ---- Q6_K: BIT-EXACT dp4a — warp/row; unpack+transpose, then per-group dp4a ----
@@ -445,7 +459,7 @@ __global__ void k_gemv_q8_0_dp4a(const DevQ8_0Block *w, const DevQ8_0Block *act,
 #define BN_VT_STRIDE 36
 
 template <int ROWS>
-__global__ void k_gemv_q6_k_dp4a(const unsigned char *w, const DevQ8KBlock *act, float *y,
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q6_k_dp4a(const unsigned char *w, const DevQ8KBlock *act, float *y,
                                  size_t n_out, size_t n_blk) {
     extern __shared__ unsigned char sh_raw[];
     const unsigned int pad = (16u - ((unsigned int)(uintptr_t)sh_raw & 15u)) & 15u;
@@ -491,10 +505,10 @@ __global__ void k_gemv_q6_k_dp4a(const unsigned char *w, const DevQ8KBlock *act,
         const DevQ8KBlock &ab = sh_act[blk];
         /* ---- phase 1: unpack + transpose this block ---- */
         {
-            const unsigned int W0 = load_u32_u16(wb + ql_off);
-            const unsigned int W1 = load_u32_u16(wb + ql_off + 4);
-            const unsigned int Q0 = load_u32_u16(wb + qh_off);
-            const unsigned int Q1 = load_u32_u16(wb + qh_off + 4);
+            const unsigned int W0 = load_u32_align(wb + ql_off);
+            const unsigned int W1 = load_u32_align(wb + ql_off + 4);
+            const unsigned int Q0 = load_u32_align(wb + qh_off);
+            const unsigned int Q1 = load_u32_align(wb + qh_off + 4);
             const unsigned int v0 = ((W0 >> nib_shift) & 0x0F0F0F0Fu) |
                                     (((Q0 >> bp) & 0x03030303u) << 4);
             const unsigned int v1 = ((W1 >> nib_shift) & 0x0F0F0F0Fu) |
@@ -577,7 +591,7 @@ __global__ void k_gemv_q6_k_dp4a(const unsigned char *w, const DevQ8KBlock *act,
  *
  * FOLD: EXACTLY matmul.rs:391-403 with __fmul_rn/__fadd_rn/__fsub_rn. */
 template <int ROWS>
-__global__ void k_gemv_q5_k_dp4a(const unsigned char *w, const DevQ8KBlock *act, float *y,
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q5_k_dp4a(const unsigned char *w, const DevQ8KBlock *act, float *y,
                                  size_t n_out, size_t n_blk) {
     extern __shared__ unsigned char sh_raw[];
     const unsigned int pad = (16u - ((unsigned int)(uintptr_t)sh_raw & 15u)) & 15u;
@@ -1213,7 +1227,8 @@ static int gemv_dev_impl(int fmt, const void *dev_w, const void *dev_act, void *
         }
         case BN_CUDA_FMT_Q8_0: {
             n_blk = n_in / 32;
-            size_t shmem = n_blk * sizeof(DevQ8_0ActPadded) + 16;
+            /* + ROWS*n_blk floats: per-warp per-block term staging. */
+            size_t shmem = n_blk * sizeof(DevQ8_0ActPadded) + (size_t)ROWS * n_blk * sizeof(float) + 16;
             if (shmem > 48u * 1024u) { set_err("gemv_dev: n_in too large for shared act staging (48 KiB)"); return -1; }
             unsigned grid = (unsigned)((n_out + ROWS - 1) / ROWS);
             if (mode == BN_CUDA_MODE_EXACT) {
