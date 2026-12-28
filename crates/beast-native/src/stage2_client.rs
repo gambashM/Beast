@@ -490,6 +490,28 @@ pub fn encode_request_with_pre_prev_batch(
             return Err(Stage2Error::Invalid("HCA state: topk32 too long".into()));
         }
     }
+    // m == 1 with a single per_token record must encode as v1
+    // (16-byte HCA sub-header, top-level topk32/cand), never the
+    // 8-byte batch sub-header under an m == 1 header (Mac's
+    // decode_request_batch reads v1 for m == 1).
+    let hca_m1_norm: Option<HcaState> = if m == 1 {
+        hca.map(|h| {
+            if h.per_token.len() == 1 {
+                HcaState {
+                    comp_rows: h.comp_rows.clone(),
+                    comp_dim: h.comp_dim,
+                    topk32: h.per_token[0].topk32.clone(),
+                    cand: h.per_token[0].cand.clone(),
+                    per_token: Vec::new(),
+                }
+            } else {
+                h.clone()
+            }
+        })
+    } else {
+        None
+    };
+    let hca: Option<&HcaState> = hca_m1_norm.as_ref().map(|h| h as &HcaState).or(hca);
     let mut flags = 0u8;
     if hc_residual.is_some() {
         flags |= FLAG_HC_RESIDUAL_PRESENT;
@@ -1590,12 +1612,27 @@ impl Stage2Client {
             });
             pre_prev.extend_from_slice(&p.pre_prev);
         }
-        let hca = HcaState {
-            comp_rows,
-            comp_dim,
-            topk32: Vec::new(),
-            cand: Vec::new(),
-            per_token,
+        // m == 1 must be a byte-identical v1 frame: top-level
+        // topk32/cand + empty per_token (16-byte HCA sub-header).
+        // Mac's decode_request_batch reads the v1 sub-header for m == 1
+        // and rejects the 8-byte batch sub-header as out of range.
+        let hca = if m == 1 {
+            let sel = per_token.into_iter().next().unwrap();
+            HcaState {
+                comp_rows,
+                comp_dim,
+                topk32: sel.topk32,
+                cand: sel.cand,
+                per_token: Vec::new(),
+            }
+        } else {
+            HcaState {
+                comp_rows,
+                comp_dim,
+                topk32: Vec::new(),
+                cand: Vec::new(),
+                per_token,
+            }
         };
         let dtype = WIRE_DTYPE;
         let payload_len = hidden.len() * dtype.bytes_per_elem()
@@ -1847,6 +1884,79 @@ mod tests {
     }
 
     #[test]
+    fn batch_m1_per_token_normalizes_to_v1() {
+        // encode_request_with_pre_prev_batch with m == 1 and
+        // per_token.len() == 1 must emit the v1 16-byte HCA
+        // sub-header (byte-identical to encode_request_with_pre_prev),
+        // never the 8-byte batch sub-header.
+        let hidden = sample_hidden();
+        let hc = sample_hc();
+        let mut hca_batch = sample_hca();
+        hca_batch.per_token = vec![HcaTokenSel {
+            topk32: hca_batch.topk32.clone(),
+            cand: hca_batch.cand.clone(),
+        }];
+        hca_batch.topk32 = Vec::new();
+        hca_batch.cand = Vec::new();
+        let pre_prev: [f32; 4] = [0.6467422, 0.90569234, 0.30016974, 0.87129784];
+        let size =
+            HEADER_LEN + (5120 + 4 * 5120) * 4 + sample_hca().wire_bytes(Dtype::F32) + 16 + 4;
+        let mut v1 = vec![0u8; size];
+        let n1 = encode_request_with_pre_prev(
+            &mut v1,
+            &hidden,
+            Some(&hc),
+            Some(&sample_hca()),
+            Some(&pre_prev),
+            1,
+            5120,
+            4,
+            42,
+            99,
+            Dtype::F32,
+            123,
+        )
+        .unwrap();
+        let mut batch = vec![0u8; size];
+        let n2 = encode_request_with_pre_prev_batch(
+            &mut batch,
+            &hidden,
+            Some(&hc),
+            Some(&hca_batch),
+            Some(&pre_prev[..]),
+            false,
+            1,
+            5120,
+            4,
+            42,
+            99,
+            Dtype::F32,
+            123,
+        )
+        .unwrap();
+        assert_eq!(n1, n2);
+        assert_eq!(
+            &v1[..n1],
+            &batch[..n2],
+            "m=1 per_token frame must equal v1 frame"
+        );
+        // v1 decoder must accept it.
+        let mut h2 = vec![0.0f32; 5120];
+        let mut hc2 = vec![0.0f32; 4 * 5120];
+        let mut got = HcaState::default();
+        let mut p2: [f32; 4] = [0.0; 4];
+        decode_request_with_pre_prev(
+            &batch[..n2],
+            &mut h2,
+            Some(&mut hc2),
+            Some(&mut got),
+            Some(&mut p2),
+        )
+        .unwrap();
+        assert!(got.per_token.is_empty());
+    }
+
+    #[test]
     fn batch_m16_roundtrip_with_and_without_return_all_logits() {
         let (m, n) = (16usize, 5120usize);
         let hidden: Vec<f32> = (0..m * n)
@@ -2018,6 +2128,116 @@ mod tests {
         assert_eq!(all.responses.len(), 16);
         assert_eq!(all.responses[15].selected_token, 115);
         assert_eq!(all.responses[15].position, 31);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_step_batch_m1_tail() {
+        // m == 1 tail chunk (e.g. --prefill-chunk 16 on 33 tokens):
+        // step_batch must emit a v1 frame that both the v1 decoder
+        // (Mac step path) and decode_request_batch accept, for both
+        // return_all_logits values.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_nodelay(true);
+            for return_all in [false, true] {
+                let frame = read_frame(&mut stream).unwrap();
+                let header = Header::decode(&frame).unwrap();
+                assert_eq!(header.m, 1);
+                assert_eq!(header.flags & FLAG_RETURN_ALL_LOGITS != 0, return_all);
+                // v1 decode (the Mac m == 1 path).
+                let mut hidden = vec![0.0f32; 5120];
+                let mut hc = vec![0.0f32; 4 * 5120];
+                let mut hca = HcaState::default();
+                let mut pre_prev: [f32; 4] = [0.0; 4];
+                decode_request_with_pre_prev(
+                    &frame,
+                    &mut hidden,
+                    Some(&mut hc),
+                    Some(&mut hca),
+                    Some(&mut pre_prev),
+                )
+                .unwrap();
+                assert_eq!(hidden[0], 3.0);
+                assert_eq!(hca.topk32, vec![3]);
+                assert_eq!(hca.cand, vec![0]);
+                assert!(hca.per_token.is_empty());
+                assert_eq!(pre_prev, [3.0; 4]);
+                // Batch decode must agree (v1 sub-header branch).
+                let mut hca2 = HcaState::default();
+                let mut pp = vec![0.0f32; 4];
+                decode_request_batch(
+                    &frame,
+                    &mut hidden,
+                    Some(&mut hc),
+                    Some(&mut hca2),
+                    Some(&mut pp),
+                )
+                .unwrap();
+                assert_eq!(hca2, hca);
+                if return_all {
+                    let outputs = vec![TopKResult {
+                        selected_token: 42,
+                        ids: vec![42],
+                        logits: vec![1.0],
+                        logprobs: vec![-0.1],
+                        full_logits: None,
+                    }];
+                    let mut resp = vec![0u8; HEADER_LEN + (4 + 12) + 4];
+                    let n = encode_response_batch(
+                        &mut resp,
+                        &outputs,
+                        header.seq_id,
+                        header.position,
+                        99,
+                        1,
+                    )
+                    .unwrap();
+                    stream.write_all(&resp[..n]).unwrap();
+                } else {
+                    let mut resp = vec![0u8; HEADER_LEN + 4 + 12 + 4];
+                    let n = encode_response_into(
+                        &mut resp,
+                        42,
+                        &[42],
+                        &[1.0],
+                        &[-0.1],
+                        None,
+                        header.seq_id,
+                        header.position,
+                        99,
+                        1,
+                    )
+                    .unwrap();
+                    stream.write_all(&resp[..n]).unwrap();
+                }
+            }
+        });
+        let payload = BatchPayload {
+            hidden: vec![3.0f32; 5120],
+            hc_residual: vec![3.0f32; 4 * 5120],
+            hca: HcaState {
+                comp_rows: vec![3.0f32; 640],
+                comp_dim: 640,
+                topk32: vec![3],
+                cand: vec![0],
+                per_token: Vec::new(),
+            },
+            pre_prev: [3.0; 4],
+        };
+        let mut client = Stage2Client::connect(&addr, 33).unwrap();
+        let single = client
+            .step_batch(std::slice::from_ref(&payload), 32, false)
+            .unwrap();
+        assert_eq!(single.responses.len(), 1);
+        assert_eq!(single.responses[0].selected_token, 42);
+        let all = client.step_batch(&[payload], 32, true).unwrap();
+        assert_eq!(all.responses.len(), 1);
+        assert_eq!(all.responses[0].selected_token, 42);
+        assert_eq!(all.responses[0].position, 32);
         drop(client);
         handle.join().unwrap();
     }
