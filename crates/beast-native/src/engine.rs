@@ -977,6 +977,44 @@ fn pregate_predict_next(
 /// identical bytes, identical `slot_output` (now kernel-dispatched via
 /// `moe::expert_ffn`'s `moe_gemv`, bit-exact). Aggregation stays with
 /// the caller (slot order is load-bearing).
+/// Pure hit test: an expert is a hit iff ALL its gate/up/down keys
+/// are already resident in the slab.
+#[cfg(test)]
+fn expert_all_resident(
+    keys: &[crate::slab::SlabKey],
+    contains: impl Fn(&crate::slab::SlabKey) -> bool,
+) -> bool {
+    !keys.is_empty() && keys.iter().all(contains)
+}
+
+/// Partition expert pairs into (hits, misses) by slab residency, each
+/// with its 3 keys. Misses are sorted by gate disk offset (ascending
+/// expert id implies ascending offset within a tensor) for NVMe
+/// sequential queue efficiency.
+#[cfg(test)]
+type ExpertWithKeys = (usize, Vec<(usize, usize)>, Vec<crate::slab::SlabKey>);
+
+#[cfg(test)]
+fn partition_expert_pairs(
+    pairs: &[(usize, &Vec<(usize, usize)>)],
+    metas: &[(String, u64, u64)],
+    contains: impl Fn(&crate::slab::SlabKey) -> bool,
+) -> (Vec<ExpertWithKeys>, Vec<ExpertWithKeys>) {
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for &(e, list) in pairs {
+        let keys = keys_for_experts(metas, &[e]);
+        let entry = (e, list.clone(), keys);
+        if expert_all_resident(&entry.2, &contains) {
+            hits.push(entry);
+        } else {
+            misses.push(entry);
+        }
+    }
+    misses.sort_by_key(|(_, _, keys)| keys.first().map(|k| k.offset).unwrap_or(u64::MAX));
+    (hits, misses)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn routed_expert_slots(
     w: &mut dyn WeightSource,
@@ -1189,12 +1227,14 @@ fn routed_expert_slots(
             }
         }
         // Next chunk (nt > 1, prefill only): synchronous queue+drain.
-        // Async submission loses the race here — the next chunk's fetch
-        // starts before the worker finishes reading it (measured:
-        // total loads identical, only accounting shifted to misses),
-        // so keep the blocking drain that converts them to hits.
-        // Decode (nt == 1) has a single chunk; its lookahead is the
-        // next-layer router pre-gate above, submitted async.
+        // Pass 3D investigation (2026-12-27): async next-chunk submission
+        // to a dedicated worker was measured neutral-to-worse (390.7 vs
+        // 352.4 ms/tok at nt=33; hit-first completion draining was much
+        // worse, ~3.8 s/tok) because per-layer hit rates are ~0 and the
+        // worker's reads contend with the main thread's QD batch reads.
+        // Keep the blocking drain that converts next-chunk misses to
+        // hits. Decode (nt == 1) has a single chunk; its lookahead is
+        // the next-layer router pre-gate above, submitted async.
         if nt > 1 {
             if let Some(next) = pairs.chunks(EXPERT_BATCH_CHUNK).nth(ci + 1) {
                 let t_drain = std::time::Instant::now();
@@ -3040,6 +3080,40 @@ mod tests {
         assert!(filter_prefetch_keys(&keys, |_| true).is_empty());
         // none resident -> all kept, order preserved
         assert_eq!(filter_prefetch_keys(&keys, |_| false).len(), 5);
+    }
+
+    #[test]
+    fn partition_expert_pairs_hit_ratios_and_order() {
+        let metas = [
+            ("s.gguf".to_string(), 1000u64, 4096u64),
+            ("s.gguf".to_string(), 5000u64, 4096u64),
+            ("s.gguf".to_string(), 9000u64, 4096u64),
+        ];
+        let list: Vec<(usize, usize)> = vec![(0, 0)];
+        let pairs: Vec<(usize, &Vec<(usize, usize)>)> = (0..6).map(|e| (e, &list)).collect();
+        // 0% resident: all misses, ascending gate offset.
+        let (hits, misses) = partition_expert_pairs(&pairs, &metas, |_| false);
+        assert!(hits.is_empty());
+        assert_eq!(misses.len(), 6);
+        let offsets: Vec<u64> = misses.iter().map(|(_, _, ks)| ks[0].offset).collect();
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        // 100% resident: all hits, no misses.
+        let (hits, misses) = partition_expert_pairs(&pairs, &metas, |_| true);
+        assert_eq!(hits.len(), 6);
+        assert!(misses.is_empty());
+        // 50%: all 3 tensors of even experts resident, odd experts miss.
+        let resident: std::collections::HashSet<u64> = (0..6)
+            .step_by(2)
+            .flat_map(|e| [1000, 5000, 9000].map(move |base| base + e as u64 * 4096))
+            .collect();
+        let (hits, misses) =
+            partition_expert_pairs(&pairs, &metas, |k| resident.contains(&k.offset));
+        assert_eq!(hits.len(), 3);
+        assert_eq!(misses.len(), 3);
+        // expert_all_resident requires every key.
+        let keys = keys_for_experts(&metas, &[0]);
+        assert!(!expert_all_resident(&keys, |k| k.offset == 1000));
+        assert!(expert_all_resident(&keys, |_| true));
     }
 
     #[test]

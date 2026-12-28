@@ -979,16 +979,19 @@ struct Staging {
     stats: PrefetchStats,
     /// Keys the worker is currently reading (dedup across batches).
     inflight: HashSet<SlabKey>,
+    /// Per-worker staging cap (pregate worker: 256 MiB; overlap: 4 GiB).
+    cap: usize,
 }
 
 impl Staging {
-    fn new() -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             stats: PrefetchStats::default(),
             inflight: HashSet::new(),
+            cap,
         }
     }
     fn pending(&self, key: &SlabKey) -> bool {
@@ -999,7 +1002,7 @@ impl Staging {
             return false;
         }
         // FIFO eviction inside the staging cache only.
-        while self.bytes + data.len() > PREFETCH_STAGING_CAP_BYTES {
+        while self.bytes + data.len() > self.cap {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
@@ -1008,9 +1011,7 @@ impl Staging {
                 self.stats.staging_evicted += 1;
             }
         }
-        if self.bytes + data.len() > PREFETCH_STAGING_CAP_BYTES
-            && data.len() > PREFETCH_STAGING_CAP_BYTES
-        {
+        if self.bytes + data.len() > self.cap && data.len() > self.cap {
             return false;
         }
         self.bytes += data.len();
@@ -1045,13 +1046,20 @@ pub struct PrefetchWorker {
 
 impl PrefetchWorker {
     pub fn spawn(dir: PathBuf, qd: usize) -> io::Result<Self> {
+        Self::spawn_with_cap(dir, qd, PREFETCH_STAGING_CAP_BYTES)
+    }
+
+    /// Spawn with a custom staging cap (Pass 3D overlap worker: 4 GiB,
+    /// sized to hold one layer's miss set so the drain never evicts
+    /// before the main thread takes it).
+    pub fn spawn_with_cap(dir: PathBuf, qd: usize, cap: usize) -> io::Result<Self> {
         // Queue cap: 1 batch. The worker must never run more than one
         // layer ahead of the consumer — with cap 4 it staged ~4 batches
         // (~720 MB) and FIFO-evicted the current layer's entries
         // (measured staging_evicted ~= completed) before consumption.
         // A full queue drops the submission (best-effort).
         let (tx, rx) = mpsc::sync_channel::<Vec<SlabKey>>(1);
-        let staging = Arc::new(Mutex::new(Staging::new()));
+        let staging = Arc::new(Mutex::new(Staging::new(cap)));
         let staging_thread = staging.clone();
         let handle = std::thread::Builder::new()
             .name("beast-prefetch".into())
