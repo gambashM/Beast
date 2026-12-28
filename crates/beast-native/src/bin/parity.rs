@@ -981,6 +981,10 @@ fn replay2_stage2(
     let chunk = prefill_chunk.max(1);
     let t_prompt = std::time::Instant::now();
     if chunk > 1 && prompt_len > 1 {
+        // Pass 3C: Tensor Core GEMM for batched Stage-1 prefill only
+        // (split mode). Local cold gate / bisect / decode stay on the
+        // bit-exact path. BEAST_NATIVE_EXACT_PREFILL_CUDA=1 disables.
+        beast_ffi::cuda::set_fast_gemm_enabled(true);
         let mut start = 0usize;
         while start < prompt_len {
             let end = (start + chunk).min(prompt_len);
@@ -1027,6 +1031,7 @@ fn replay2_stage2(
             }
             start = end;
         }
+        beast_ffi::cuda::set_fast_gemm_enabled(false);
     } else {
         for (pos, &tok_id) in tokens[..prompt_len].iter().enumerate() {
             let result = step(eng, backend, &mut client, tok_id, pos);

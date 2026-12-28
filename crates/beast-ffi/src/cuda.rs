@@ -576,6 +576,8 @@ pub struct DenseStream {
     /// Pass 3A multi-vec activation staging: `m_tile` contiguous
     /// quantized activations (device ptr, bytes)
     acts_multi: (usize, usize),
+    /// Pass 3C fast FP16 Tensor Core GEMM handle (lazy; None until first use)
+    fast: Option<usize>,
     /// per-CudaFmt: index of the unique input the slot last quantized
     /// (usize::MAX = none/dirty — forces a re-quant)
     act_writer: [usize; 5],
@@ -631,6 +633,7 @@ impl DenseStream {
             dev_x: (0, 0),
             acts: [(0, 0); 5],
             acts_multi: (0, 0),
+            fast: None,
             act_writer: [usize::MAX; 5],
             dev_y: (0, 0),
             y_cap: 0,
@@ -948,6 +951,9 @@ impl DenseStream {
     /// (`gemv_multi_dev` — weight read once per tile instead of once
     /// per token); otherwise the per-item path runs unchanged.
     pub fn run(&mut self, items: &[Item], ys: &mut [&mut [f32]]) -> io::Result<()> {
+        if self.try_run_fast_gemm(items, ys)? {
+            return Ok(());
+        }
         if self.try_run_multi(items, ys)? {
             return Ok(());
         }
@@ -955,6 +961,93 @@ impl DenseStream {
             self.enqueue(it)?;
         }
         self.fetch(ys)
+    }
+
+    /// Pass 3C fast Tensor Core GEMM path for `m >= 4` items sharing one
+    /// weight view. Returns Ok(true) when handled (fetched), Ok(false)
+    /// when not applicable (caller falls back to the exact multi path).
+    /// `BEAST_NATIVE_EXACT_PREFILL_CUDA=1` disables this path.
+    fn try_run_fast_gemm(&mut self, items: &[Item], ys: &mut [&mut [f32]]) -> io::Result<bool> {
+        if items.len() < 4 || ys.len() != items.len() {
+            return Ok(false);
+        }
+        if std::env::var_os("BEAST_NATIVE_EXACT_PREFILL_CUDA").is_some() || !fast_gemm_enabled() {
+            return Ok(false);
+        }
+        let first = tensor_meta_or_err(items[0].w.id)?;
+        if first.n_rows == 0 || !first.n_cols.is_multiple_of(256) {
+            return Ok(false);
+        }
+        for it in items {
+            let m = tensor_meta_or_err(it.w.id)?;
+            if m.ptr != first.ptr
+                || m.n_rows != first.n_rows
+                || m.n_cols != first.n_cols
+                || m.fmt != first.fmt
+                || it.x.len() != first.n_cols
+            {
+                return Ok(false);
+            }
+        }
+        if !imp::stream::fast_gemm_available() {
+            return Ok(false);
+        }
+        if !self.items.is_empty() {
+            return Ok(false);
+        }
+        let fmt = first.fmt;
+        let n_rows = first.n_rows;
+        let n_cols = first.n_cols;
+        let total_out = items.len() * n_rows;
+        if self.y_used + total_out > self.y_cap {
+            let need = (self.y_used + total_out).max(self.y_cap * 2);
+            Self::ensure_dev(&mut self.dev_y, need * 4)?;
+            self.y_cap = need;
+            Self::ensure_pinned(&mut self.pin_y, self.y_cap * 4)?;
+        }
+        // Pre-check input staging so a failure stays clean.
+        let total_in: usize = items.iter().map(|it| it.x.len()).sum();
+        if self.x_used + total_in > self.dev_x.1 / 4 || self.x_used + total_in > self.pin_x.1 / 4 {
+            return Ok(false);
+        }
+        let fast = match self.fast {
+            Some(g) => g,
+            None => {
+                let g = imp::stream::fast_gemm_create()?;
+                self.fast = Some(g);
+                g
+            }
+        };
+        if self.region_t0.is_none() {
+            self.region_t0 = Some(std::time::Instant::now());
+        }
+        for it in items {
+            self.stage_input(it.x, self.x_used)?;
+            self.inputs.push((self.x_used, it.x.len()));
+            self.input_keys.push((it.x.as_ptr() as usize, it.x.len()));
+            self.x_used += it.x.len();
+        }
+        let y_base = self.y_used;
+        let t = std::time::Instant::now();
+        imp::stream::fast_gemm_run(
+            fast,
+            fmt,
+            first.ptr,
+            self.dev_x.0,
+            self.dev_y.0 + y_base * 4,
+            n_rows,
+            n_cols,
+            items.len(),
+            self.stream,
+        )?;
+        STATS[ST_GEMV_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        STATS[ST_CALLS].fetch_add(1, Ordering::Relaxed);
+        for _ in 0..items.len() {
+            self.items
+                .push((y_base + self.items.len() * n_rows, n_rows));
+        }
+        self.y_used += total_out;
+        self.fetch(ys).map(|()| true)
     }
 
     /// Multi-vec fast path for `run`. Returns Ok(true) when handled
@@ -1154,7 +1247,24 @@ impl Drop for DenseStream {
         if self.acts_multi.0 != 0 {
             let _ = imp::free_dev(self.acts_multi.0);
         }
+        if let Some(g) = self.fast {
+            imp::stream::fast_gemm_destroy(g);
+        }
     }
+}
+
+/// Pass 3C fast-GEMM enable flag. Default OFF: only split-mode chunked
+/// prefill (`replay2 --stage2-addr`) turns it on, so the local cold
+/// gate / bisect / nt==1 decode stay bit-exact. `BEAST_NATIVE_EXACT_PREFILL_CUDA=1`
+/// also forces it off.
+static FAST_GEMM_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fast_gemm_enabled(on: bool) {
+    FAST_GEMM_ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn fast_gemm_enabled() -> bool {
+    FAST_GEMM_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Process-wide fused-sub-block executor (created lazily on first use;
@@ -2168,7 +2278,7 @@ mod imp {
     /// honest Unsupported degradation; the GEMV pack is unaffected.
     #[cfg(not(beast_ffi_cuda_stream))]
     pub mod stream {
-        use super::super::{StreamH2dBench, StreamSession, StreamTrial};
+        use super::super::{CudaFmt, StreamH2dBench, StreamSession, StreamTrial};
         use std::io;
 
         pub fn available() -> bool {
@@ -2213,11 +2323,36 @@ mod imp {
         ) -> io::Result<StreamH2dBench> {
             Err(unsupported())
         }
+
+        pub fn fast_gemm_available() -> bool {
+            false
+        }
+
+        pub fn fast_gemm_create() -> io::Result<usize> {
+            Err(unsupported())
+        }
+
+        pub fn fast_gemm_destroy(_g: usize) {}
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn fast_gemm_run(
+            _g: usize,
+            _fmt: CudaFmt,
+            _dev_w: usize,
+            _dev_x: usize,
+            _dev_y: usize,
+            _n_out: usize,
+            _n_in: usize,
+            _m: usize,
+            _stream: usize,
+        ) -> io::Result<()> {
+            Err(unsupported())
+        }
     }
 
     #[cfg(beast_ffi_cuda_stream)]
     pub mod stream {
-        use super::super::{StreamH2dBench, StreamSession, StreamTrial};
+        use super::super::{CudaFmt, StreamH2dBench, StreamSession, StreamTrial};
         use std::ffi::CStr;
         use std::io;
 
@@ -2251,6 +2386,20 @@ mod imp {
             fn bn_stream_session_vram_bytes(s: *const std::ffi::c_void) -> u64;
             fn bn_stream_session_cublas_version(s: *const std::ffi::c_void) -> i32;
             fn bn_stream_session_destroy(s: *mut std::ffi::c_void);
+            fn bn_fast_gemm_available() -> i32;
+            fn bn_fast_gemm_create(out: *mut *mut std::ffi::c_void) -> i32;
+            fn bn_fast_gemm_destroy(g: *mut std::ffi::c_void);
+            fn bn_fast_gemm_run(
+                g: *mut std::ffi::c_void,
+                fmt: i32,
+                dev_w: *const std::ffi::c_void,
+                dev_x: *const f32,
+                dev_y: *mut f32,
+                n_out: usize,
+                n_in: usize,
+                m: i32,
+                stream: *mut std::ffi::c_void,
+            ) -> i32;
             #[allow(clippy::too_many_arguments)]
             fn bn_h2d_bench(
                 block_bytes: usize,
@@ -2395,6 +2544,61 @@ mod imp {
                 gbps,
                 dma_bytes_exact: exact != 0,
             })
+        }
+
+        /// Pass 3C fast GEMM availability (cuBLAS delay-load probe).
+        pub fn fast_gemm_available() -> bool {
+            // SAFETY: no args; cached probe result.
+            unsafe { bn_fast_gemm_available() != 0 }
+        }
+
+        pub fn fast_gemm_create() -> io::Result<usize> {
+            let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `out` is an out-param; C side writes it only on success.
+            if unsafe { bn_fast_gemm_create(&mut out) } != 0 {
+                return Err(last_error());
+            }
+            Ok(out as usize)
+        }
+
+        pub fn fast_gemm_destroy(g: usize) {
+            if g != 0 {
+                // SAFETY: handle created by fast_gemm_create, destroyed once.
+                unsafe { bn_fast_gemm_destroy(g as *mut std::ffi::c_void) };
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn fast_gemm_run(
+            g: usize,
+            fmt: CudaFmt,
+            dev_w: usize,
+            dev_x: usize,
+            dev_y: usize,
+            n_out: usize,
+            n_in: usize,
+            m: usize,
+            stream: usize,
+        ) -> io::Result<()> {
+            // SAFETY: caller-owned device pointers sized for the geometry
+            // (validated by the DenseStream caller); C side re-validates.
+            if unsafe {
+                bn_fast_gemm_run(
+                    g as *mut std::ffi::c_void,
+                    fmt.as_c_fmt(),
+                    dev_w as *const std::ffi::c_void,
+                    dev_x as *const f32,
+                    dev_y as *mut f32,
+                    n_out,
+                    n_in,
+                    m as i32,
+                    stream as *mut std::ffi::c_void,
+                )
+            } != 0
+            {
+                return Err(last_error());
+            }
+            Ok(())
         }
     }
 }
@@ -2664,6 +2868,140 @@ mod multi_tests {
                 ((s >> 24) & 0xff) as u8
             })
             .collect()
+    }
+
+    /// Pass 3C fast Tensor Core GEMM vs exact per-token GEMV: cosine
+    /// >= 0.9999, no NaN/Inf, bounded max_abs/rel_l2 (FP16 rounding).
+    #[test]
+    fn fast_gemm_matches_exact_gemv_within_fp16_tolerance() {
+        if !have_device() || !imp::stream::fast_gemm_available() {
+            return;
+        }
+        for fmt in [
+            CudaFmt::F32,
+            CudaFmt::BF16,
+            CudaFmt::Q8_0,
+            CudaFmt::Q6_K,
+            CudaFmt::Q5_K,
+        ] {
+            for &m in &[4usize, 16, 33, 64, 128] {
+                let (n_out, n_in) = (512usize, 5120usize);
+                let rb = fmt.row_bytes(n_in);
+                let w: Vec<u8> = match fmt {
+                    CudaFmt::F32 => {
+                        let mut v = Vec::with_capacity(n_out * n_in * 4);
+                        for i in 0..n_out * n_in {
+                            v.extend_from_slice(&((((i % 7) as f32 - 3.0) * 0.25).to_le_bytes()));
+                        }
+                        v
+                    }
+                    CudaFmt::BF16 => {
+                        let mut v = Vec::with_capacity(n_out * n_in * 2);
+                        for i in 0..n_out * n_in {
+                            v.extend_from_slice(
+                                &((((i % 7) as f32 - 3.0) * 0.25).to_bits().to_le_bytes()[2..]),
+                            );
+                        }
+                        v
+                    }
+                    _ => {
+                        let mut v = vec![0u8; n_out * rb];
+                        for (i, b) in v.iter_mut().enumerate() {
+                            *b = ((i * 37) % 61) as u8;
+                        }
+                        // Bound scale fields so random bytes stay finite.
+                        for blk in v.chunks_exact_mut(rb / (n_in / fmt.block_elems())) {
+                            match fmt {
+                                CudaFmt::Q8_0 => {
+                                    blk[0..2].copy_from_slice(&0.5f32.to_bits().to_le_bytes()[2..]);
+                                }
+                                CudaFmt::Q6_K => {
+                                    blk[208..210]
+                                        .copy_from_slice(&0.5f32.to_bits().to_le_bytes()[2..]);
+                                }
+                                CudaFmt::Q5_K => {
+                                    blk[0..2].copy_from_slice(&0.5f32.to_bits().to_le_bytes()[2..]);
+                                    blk[2..4]
+                                        .copy_from_slice(&0.25f32.to_bits().to_le_bytes()[2..]);
+                                }
+                                _ => {}
+                            }
+                        }
+                        v
+                    }
+                };
+                let tensor = DeviceTensor::upload(fmt, n_out, n_in, &w).unwrap();
+                let meta = imp::tensor_meta(tensor.id).expect("tensor meta");
+                let xs: Vec<f32> = (0..m * n_in)
+                    .map(|i| (((i * 37) % 23) as f32 - 11.0) * 0.05)
+                    .collect();
+                let mut stream = 0usize;
+                imp::stream_create(&mut stream).unwrap();
+                let mut x_dev = (0usize, 0usize);
+                imp::ensure_dev(&mut x_dev, m * n_in * 4).unwrap();
+                let mut x_pin = (0usize, 0usize);
+                imp::ensure_pinned(&mut x_pin, m * n_in * 4).unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        xs.as_ptr() as *const u8,
+                        x_pin.0 as *mut u8,
+                        m * n_in * 4,
+                    );
+                }
+                imp::h2d_async(x_dev.0, x_pin.0, m * n_in * 4, stream).unwrap();
+                let mut y_fast = (0usize, 0usize);
+                imp::ensure_dev(&mut y_fast, m * n_out * 4).unwrap();
+                let g = imp::stream::fast_gemm_create().unwrap();
+                imp::stream::fast_gemm_run(
+                    g, fmt, meta.ptr, x_dev.0, y_fast.0, n_out, n_in, m, stream,
+                )
+                .unwrap();
+                imp::stream_sync(stream).unwrap();
+                let mut y_pin = (0usize, 0usize);
+                imp::ensure_pinned(&mut y_pin, m * n_out * 4).unwrap();
+                imp::d2h_async(y_pin.0, y_fast.0, m * n_out * 4, stream).unwrap();
+                imp::stream_sync(stream).unwrap();
+                let got: Vec<f32> = unsafe {
+                    std::slice::from_raw_parts(y_pin.0 as *const f32, m * n_out).to_vec()
+                };
+                imp::stream::fast_gemm_destroy(g);
+                // Reference: exact per-token gemv via DeviceTensor.
+                let mut max_abs = 0.0f32;
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for t in 0..m {
+                    let mut want = vec![0.0f32; n_out];
+                    tensor
+                        .gemv(&xs[t * n_in..(t + 1) * n_in], &mut want)
+                        .unwrap();
+                    for (a, b) in got[t * n_out..(t + 1) * n_out].iter().zip(want.iter()) {
+                        assert!(a.is_finite() && b.is_finite(), "{fmt:?} m={m} non-finite");
+                        max_abs = max_abs.max((a - b).abs());
+                        dot += *a as f64 * *b as f64;
+                        na += (*a as f64) * (*a as f64);
+                        nb += (*b as f64) * (*b as f64);
+                    }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                let rel_l2 = ((na + nb - 2.0 * dot) / nb).sqrt();
+                eprintln!("fast_gemm {fmt:?} m={m}: cos={cos} max_abs={max_abs} rel_l2={rel_l2}");
+                assert!(cos >= 0.9999, "{fmt:?} m={m}: cos {cos} max_abs {max_abs}");
+                assert!(
+                    rel_l2 < 1e-2,
+                    "{fmt:?} m={m}: rel_l2 {rel_l2} max_abs {max_abs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_gemm_available_probe() {
+        eprintln!("fast_gemm_available={}", imp::stream::fast_gemm_available());
+        if imp::stream::fast_gemm_available() {
+            let g = imp::stream::fast_gemm_create();
+            eprintln!("fast_gemm_create ok={}", g.is_ok());
+        }
     }
 
     /// DenseStream::run (multi path) vs per-item DeviceTensor::gemv,

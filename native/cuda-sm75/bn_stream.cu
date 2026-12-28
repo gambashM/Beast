@@ -590,3 +590,253 @@ done:
     free(verify);
     return rc;
 }
+
+/* ================================================================== */
+/* Pass 3C: FAST batched GEMM for m > 1 dense projections (EXACT mode  */
+/* off). Dequantizes a row-tile of the resident quantized weight into  */
+/* a reusable FP16 scratch, casts [m,k] activations to FP16, and runs */
+/* cublasGemmEx FP16-TC / FP32 accumulate. Reorder-tolerant (not     */
+/* bit-exact vs the EXACT pack); m == 1 never reaches this path.      */
+/* ================================================================== */
+#define FG_FMT_F32 0
+#define FG_FMT_Q8_0 1
+#define FG_FMT_Q5_K 2
+#define FG_FMT_Q6_K 3
+#define FG_FMT_BF16 4
+#define FG_SCRATCH_BYTES (96u * 1024u * 1024u)
+
+struct bn_fast_gemm {
+    cublasHandle_t handle;
+    void *w16;          /* FP16 weight tile scratch (<= FG_SCRATCH_BYTES) */
+    void *x16;          /* FP16 activations [m][n_in], grown to fit */
+    size_t x16_cap;     /* bytes */
+};
+
+__global__ void fg_dequant_f32(const float *__restrict__ src, __half *__restrict__ dst, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ void fg_dequant_bf16(const unsigned short *__restrict__ src, __half *__restrict__ dst, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(__bfloat162float(*(const __nv_bfloat16 *)(src + i)));
+}
+
+__global__ void fg_dequant_q8_0(const unsigned char *__restrict__ src, __half *__restrict__ dst, size_t nblk) {
+    size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    const unsigned char *p = src + b * 34;
+    unsigned short dbits;
+    std::memcpy(&dbits, p, 2);
+    float d = __half2float(__ushort_as_half(dbits));
+    const int8_t *qs = (const int8_t *)(p + 2);
+    __half out[32];
+    #pragma unroll
+    for (int k = 0; k < 32; k++) out[k] = __float2half_rn(d * (float)qs[k]);
+    __half2 *d2 = (__half2 *)(dst + b * 32);
+    #pragma unroll
+    for (int k = 0; k < 16; k++) d2[k] = *(const __half2 *)(out + 2 * k);
+}
+
+static __device__ inline float fg_fp16(const unsigned char *p) {
+    unsigned short v;
+    std::memcpy(&v, p, 2);
+    return __half2float(__ushort_as_half(v));
+}
+
+__global__ void fg_dequant_q6_k(const unsigned char *__restrict__ src, __half *__restrict__ dst, size_t nblk) {
+    size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    const unsigned char *wb = src + b * 210;
+    float d = fg_fp16(wb + 208);
+    __half *out = dst + b * 256;
+    for (int seg = 0; seg < 2; seg++) {
+        const unsigned char *q4o = wb + seg * 64;
+        const unsigned char *qho = wb + 128 + seg * 32;
+        for (int l = 0; l < 32; l++) {
+            unsigned char lo = q4o[l];
+            unsigned char hi = q4o[l + 32];
+            unsigned char qh = qho[l];
+            /* sub 0..31: low nibble, shift 0 */
+            float v0 = ((float)((lo & 0xF) | (((qh >> 0) & 3u) << 4)) - 32.0f);
+            /* sub 32..63: low nibble of q4o[l+32], shift 2 */
+            float v1 = ((float)((hi & 0xF) | (((qh >> 2) & 3u) << 4)) - 32.0f);
+            /* sub 64..95: high nibble of q4o[l], shift 4 */
+            float v2 = ((float)((lo >> 4) | (((qh >> 4) & 3u) << 4)) - 32.0f);
+            /* sub 96..127: high nibble of q4o[l+32], shift 6 */
+            float v3 = ((float)((hi >> 4) | (((qh >> 6) & 3u) << 4)) - 32.0f);
+            int g0 = seg * 8 + (l >> 4);
+            int g1 = g0 + 2;
+            int g2 = g0 + 1;
+            int g3 = g0 + 3;
+            /* element sub/16 group: sub 0..15 -> g0, 16..31 -> g0+1? */
+            /* sub = l (0..31): group l/16 within 32-block */
+            out[seg * 128 + l] = __float2half_rn(d * (float)(int8_t)wb[192 + seg * 8 + (l / 16)] * v0);
+            out[seg * 128 + 32 + l] = __float2half_rn(d * (float)(int8_t)wb[192 + seg * 8 + (2 + l / 16)] * v1);
+            out[seg * 128 + 64 + l] = __float2half_rn(d * (float)(int8_t)wb[192 + seg * 8 + (4 + l / 16)] * v2);
+            out[seg * 128 + 96 + l] = __float2half_rn(d * (float)(int8_t)wb[192 + seg * 8 + (6 + l / 16)] * v3);
+            (void)g0; (void)g1; (void)g2; (void)g3;
+        }
+    }
+}
+
+static __device__ inline void fg_unpack_k_scales(const unsigned char *scales12, unsigned char scales[8], unsigned char mins[8]) {
+    const uint32_t KM1 = 0x3f3f3f3fu, KM2 = 0x0f0f0f0fu, KM3 = 0x03030303u;
+    uint32_t ut[4];
+    std::memcpy(ut, scales12, 12);
+    ut[3] = ((ut[2] >> 4) & KM2) | (((ut[1] >> 6) & KM3) << 4);
+    uint32_t uaux = ut[1] & KM1;
+    ut[1] = (ut[2] & KM2) | (((ut[0] >> 6) & KM3) << 4);
+    ut[2] = uaux;
+    ut[0] &= KM1;
+    unsigned char bytes[16];
+    for (int i = 0; i < 4; i++) {
+        bytes[4 * i + 0] = (unsigned char)(ut[i] & 0xffu);
+        bytes[4 * i + 1] = (unsigned char)((ut[i] >> 8) & 0xffu);
+        bytes[4 * i + 2] = (unsigned char)((ut[i] >> 16) & 0xffu);
+        bytes[4 * i + 3] = (unsigned char)((ut[i] >> 24) & 0xffu);
+    }
+    std::memcpy(scales, bytes, 8);
+    std::memcpy(mins, bytes + 8, 8);
+}
+
+__global__ void fg_dequant_q5_k(const unsigned char *__restrict__ src, __half *__restrict__ dst, size_t nblk) {
+    size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    const unsigned char *wb = src + b * 176;
+    float dw = fg_fp16(wb);
+    float dminw = fg_fp16(wb + 2);
+    unsigned char scales[8], mins[8];
+    fg_unpack_k_scales(wb + 4, scales, mins);
+    const unsigned char *q4 = wb + 48;
+    const unsigned char *hm = wb + 16;
+    __half *out = dst + b * 256;
+    unsigned m = 1;
+    for (int j = 0; j < 4; j++) {
+        for (int l = 0; l < 32; l++) {
+            float aux = (float)(q4[j * 32 + l] & 0xF);
+            if (hm[l] & m) aux += 16.0f;
+            out[j * 64 + l] = __float2half_rn(dw * (float)scales[j * 2] * aux - dminw * (float)mins[j * 2]);
+        }
+        m <<= 1;
+        for (int l = 0; l < 32; l++) {
+            float aux2 = (float)(q4[j * 32 + l] >> 4);
+            if (hm[l] & m) aux2 += 16.0f;
+            out[j * 64 + 32 + l] = __float2half_rn(dw * (float)scales[j * 2 + 1] * aux2 - dminw * (float)mins[j * 2 + 1]);
+        }
+        m <<= 1;
+    }
+}
+
+int bn_fast_gemm_available(void) { return cublas_load(); }
+
+int bn_fast_gemm_create(bn_fast_gemm **out) {
+    if (!cublas_load()) return -1;
+    bn_fast_gemm *g = (bn_fast_gemm *)std::calloc(1, sizeof(bn_fast_gemm));
+    if (!g) { st_err("fast_gemm: calloc failed"); return -1; }
+    if (g_cb.create(&g->handle) != CUBLAS_STATUS_SUCCESS) {
+        std::free(g);
+        st_err("fast_gemm: cublasCreate failed");
+        return -1;
+    }
+    if (cudaMalloc(&g->w16, FG_SCRATCH_BYTES) != cudaSuccess) {
+        g_cb.destroy(g->handle);
+        std::free(g);
+        st_err("fast_gemm: w16 alloc failed");
+        return -1;
+    }
+    *out = g;
+    return 0;
+}
+
+void bn_fast_gemm_destroy(bn_fast_gemm *g) {
+    if (!g) return;
+    if (g->w16) cudaFree(g->w16);
+    if (g->x16) cudaFree(g->x16);
+    if (g->handle) g_cb.destroy(g->handle);
+    std::free(g);
+}
+
+int bn_fast_gemm_run(bn_fast_gemm *g, int fmt, const void *dev_w, const float *dev_x,
+                     float *dev_y, size_t n_out, size_t n_in, int m, cudaStream_t stream) {
+    if (!g || !dev_w || !dev_x || !dev_y || m < 1 || n_out == 0 || n_in == 0) {
+        st_err("fast_gemm_run: bad args");
+        return -1;
+    }
+    if (g_cb.setstream(g->handle, stream) != CUBLAS_STATUS_SUCCESS) {
+        st_err("fast_gemm_run: cublasSetStream failed");
+        return -1;
+    }
+    /* X cast (once per run). */
+    size_t x_bytes = (size_t)m * n_in * sizeof(__half);
+    if (x_bytes > g->x16_cap) {
+        if (g->x16) cudaFree(g->x16);
+        if (cudaMalloc(&g->x16, x_bytes) != cudaSuccess) {
+            st_err("fast_gemm_run: x16 alloc failed");
+            return -1;
+        }
+        g->x16_cap = x_bytes;
+    }
+    {
+        size_t n = (size_t)m * n_in;
+        fg_dequant_f32<<<((n + 255) / 256), 256, 0, stream>>>(
+            (const float *)dev_x, ( __half *)g->x16, n);
+    }
+    const size_t row_bytes = [&] {
+        switch (fmt) {
+            case FG_FMT_F32: return n_in * 4;
+            case FG_FMT_BF16: return n_in * 2;
+            case FG_FMT_Q8_0: return (n_in / 32) * 34;
+            case FG_FMT_Q5_K: return (n_in / 256) * 176;
+            case FG_FMT_Q6_K: return (n_in / 256) * 210;
+            default: return (size_t)0;
+        }
+    }();
+    if (row_bytes == 0) { st_err("fast_gemm_run: bad fmt"); return -1; }
+    size_t max_rows = FG_SCRATCH_BYTES / (2 * n_in);
+    if (max_rows == 0) { st_err("fast_gemm_run: n_in too large for scratch"); return -1; }
+    const float alpha = 1.0f, beta = 0.0f;
+    for (size_t r0 = 0; r0 < n_out; r0 += max_rows) {
+        size_t rows = (n_out - r0 < max_rows) ? (n_out - r0) : max_rows;
+        const unsigned char *src = (const unsigned char *)dev_w + r0 * row_bytes;
+        __half *dst = (__half *)g->w16;
+        switch (fmt) {
+            case FG_FMT_F32:
+                fg_dequant_f32<<<((rows * n_in + 255) / 256), 256, 0, stream>>>(
+                    (const float *)src, dst, rows * n_in);
+                break;
+            case FG_FMT_BF16:
+                fg_dequant_bf16<<<((rows * n_in + 255) / 256), 256, 0, stream>>>(
+                    (const unsigned short *)src, dst, rows * n_in);
+                break;
+            case FG_FMT_Q8_0:
+                fg_dequant_q8_0<<<((rows * (n_in / 32) + 255) / 256), 256, 0, stream>>>(
+                    src, dst, rows * (n_in / 32));
+                break;
+            case FG_FMT_Q6_K:
+                fg_dequant_q6_k<<<((rows * (n_in / 256) + 255) / 256), 256, 0, stream>>>(
+                    src, dst, rows * (n_in / 256));
+                break;
+            case FG_FMT_Q5_K:
+                fg_dequant_q5_k<<<((rows * (n_in / 256) + 255) / 256), 256, 0, stream>>>(
+                    src, dst, rows * (n_in / 256));
+                break;
+        }
+        /* C[r0..][t] = W_tile[r0..][k] * X[t][k]^T, fp16 TC / fp32 acc.
+         * transa=T on W16 (row-major [rows][k] == col-major [k][rows]),
+         * transb=N on X16 (row-major [m][k] == col-major [k][m]),
+         * ldc = n_out so dev_y is token-major [m][n_out]. */
+        cublasStatus_t st = g_cb.gemmex(
+            g->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)rows, (int)m, (int)n_in,
+            &alpha, dst, CUDA_R_16F, (int)n_in,
+            (__half *)g->x16, CUDA_R_16F, (int)n_in,
+            &beta, dev_y + r0, CUDA_R_32F, (int)n_out,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            std::snprintf(g_st_err, sizeof(g_st_err), "fast_gemm: cublasGemmEx failed: %d", (int)st);
+            return -1;
+        }
+    }
+    return 0;
+}

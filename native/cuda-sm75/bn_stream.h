@@ -139,6 +139,17 @@ int bn_h2d_bench(size_t block_bytes, size_t total_bytes, int trials,
  * (cached). */
 int bn_stream_available(void);
 
+/* ---- Pass 3C: fast batched GEMM for m > 1 dense projections ---- */
+typedef struct bn_fast_gemm bn_fast_gemm;
+int bn_fast_gemm_available(void);
+int bn_fast_gemm_create(bn_fast_gemm **out);
+void bn_fast_gemm_destroy(bn_fast_gemm *g);
+/* fmt: 0=F32, 1=Q8_0, 2=Q5_K, 3=Q6_K, 4=BF16 (BN_CUDA_FMT_* ids).
+ * dev_w: resident quantized weights [n_out][n_in]; dev_x: f32 [m][n_in];
+ * dev_y: f32 [m][n_out] (token-major). Async on `stream`. */
+int bn_fast_gemm_run(bn_fast_gemm *g, int fmt, const void *dev_w, const float *dev_x,
+                     float *dev_y, size_t n_out, size_t n_in, int m, cudaStream_t stream);
+
 /* Thread-local last-error message (never NULL). */
 const char *bn_stream_last_error(void);
 
