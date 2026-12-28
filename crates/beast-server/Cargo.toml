@@ -1,0 +1,20 @@
+[package]
+name = "beast-server"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone OpenAI / Anthropic API server for DeepSeek-V4.1 (Swarm Lane 3, Milestone N4)"
+license = "MIT"
+
+# Self-contained crate for Swarm Lane 3: do not add this to the root
+# workspace until integration. `cargo test --manifest-path
+# crates/beast-server/Cargo.toml -j 4` works standalone.
+[workspace]
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1"
+futures-util = "0.3"
+tokio-stream = "0.1"
