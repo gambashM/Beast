@@ -1031,6 +1031,22 @@ fn routed_expert_slots(
     let nt = sels.len();
     let mut slots: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); cfg.n_expert_used]; nt];
     let groups = moe::group_by_expert(sels);
+    if std::env::var_os("BEAST_NATIVE_MOE_PROFILE").is_some() {
+        let mut hist = [0usize; 4]; // k=1, 2..=4, 5..=8, >8
+        for (_, list) in &groups {
+            hist[match list.len() {
+                1 => 0,
+                2..=4 => 1,
+                5..=8 => 2,
+                _ => 3,
+            }] += 1;
+        }
+        eprintln!(
+            "moe-profile: layer {il} nt={nt} unique_experts={} k_hist[1,2-4,5-8,>8]={hist:?} slots={}",
+            groups.len(),
+            sels.iter().map(|s| s.experts.len()).sum::<usize>()
+        );
+    }
     if groups.is_empty() {
         return Ok(slots);
     }

@@ -506,6 +506,7 @@ pub fn expert_ffn_group(
             .collect();
     }
     // Pre-quantize every token once for gate/up.
+    let t_quant0 = std::time::Instant::now();
     let acts: Vec<crate::quant::ActSoa> = match xs
         .iter()
         .map(|x| crate::quant::quantize_act_soa(x))
@@ -553,7 +554,9 @@ pub fn expert_ffn_group(
             .collect();
         use rayon::prelude::*;
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let use_tile = acts.len() >= 2 && std::env::var_os("BEAST_NATIVE_NO_MOE_TILE").is_none();
+        let use_tile = acts.len() >= 2
+            && std::env::var_os("BEAST_NATIVE_NO_MOE_TILE").is_none()
+            && std::env::var_os("BEAST_NATIVE_EXACT_PREFILL_MOE").is_none();
         ranges.par_iter().enumerate().for_each(|(ci, &(rs, rn))| {
             let mut buf = bufs[ci].lock().unwrap();
             let wslab = &w[rs * rb..(rs + rn) * rb];
@@ -621,19 +624,25 @@ pub fn expert_ffn_group(
             })
             .collect()
     };
-    let (gate_outs, up_outs) = match (
-        proj_group(gate_w, gate_wt, &acts, n_embd, n_ff),
-        proj_group(up_w, up_wt, &acts, n_embd, n_ff),
-    ) {
+    let quant_ns = t_quant0.elapsed().as_nanos() as u64;
+    let t_gate = std::time::Instant::now();
+    let gate_outs = proj_group(gate_w, gate_wt, &acts, n_embd, n_ff);
+    let gate_ns = t_gate.elapsed().as_nanos() as u64;
+    let t_up = std::time::Instant::now();
+    let up_outs = proj_group(up_w, up_wt, &acts, n_embd, n_ff);
+    let up_ns = t_up.elapsed().as_nanos() as u64;
+    let (gate_outs, up_outs) = match (gate_outs, up_outs) {
         (Ok(g), Ok(u)) => (g, u),
         _ => return fallback(),
     };
+    let t_swiglu = std::time::Instant::now();
     let mut acts2: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
     for (g, u) in gate_outs.iter().zip(up_outs.iter()) {
         let mut act = vec![0.0f32; n_ff];
         swiglu_clamp_rows(g, u, clamp_limit, &mut act);
         acts2.push(act);
     }
+    let swiglu_ns = t_swiglu.elapsed().as_nanos() as u64;
     let act_soas: Vec<crate::quant::ActSoa> = match acts2
         .iter()
         .map(|a| crate::quant::quantize_act_soa(a))
@@ -642,7 +651,22 @@ pub fn expert_ffn_group(
         Ok(a) => a,
         Err(_) => return fallback(),
     };
-    match proj_group(down_w, down_wt, &act_soas, n_ff, n_embd) {
+    let t_down = std::time::Instant::now();
+    let down_res = proj_group(down_w, down_wt, &act_soas, n_ff, n_embd);
+    let down_ns = t_down.elapsed().as_nanos() as u64;
+    if std::env::var_os("BEAST_NATIVE_MOE_PROFILE").is_some() {
+        eprintln!(
+            "moe-profile: fmt={:?} k={} n_in={n_embd} n_ff={n_ff} quant={:.1}us gate={:.1}us up={:.1}us swiglu={:.1}us down={:.1}us",
+            gate_wt,
+            xs.len(),
+            quant_ns as f64 / 1e3,
+            gate_ns as f64 / 1e3,
+            up_ns as f64 / 1e3,
+            swiglu_ns as f64 / 1e3,
+            down_ns as f64 / 1e3,
+        );
+    }
+    match down_res {
         Ok(outs) => Ok(outs),
         Err(()) => fallback(),
     }
@@ -1286,7 +1310,7 @@ mod tests {
             QuantType::IQ2_XS,
             QuantType::Q2_K,
         ] {
-            for &k in &[2usize, 3, 4, 8, 17] {
+            for &k in &[1usize, 2, 4, 8, 17, 33] {
                 let mut seed = 4242u64 + k as u64 * 100 + qt as u64;
                 let mut gate = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());
                 let mut up = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());

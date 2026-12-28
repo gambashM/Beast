@@ -666,7 +666,7 @@ static int validate(const uint8_t *w, size_t w_len, const float *ad,
  * token's integer partials and sequential f32 fold identical to M=1
  * (bit-exact). The driver folds blocks sequentially into sumf[TM]. */
 
-#define MULTI_TM 4
+#define MULTI_TM 8
 
 static inline void q8k_blk_iq2_xxs_multi(const uint8_t *wb, const float *ads,
                                          const int8_t *const aqs[MULTI_TM], const int16_t *const abs_[MULTI_TM],
@@ -1352,7 +1352,7 @@ int bn_q8k_expert_gemv_multi(int fmt, const uint8_t *w, size_t w_len,
                              const int16_t *acts_bsums,
                              float *y, size_t n_out, size_t n_in, int m) {
     t_err[0] = '\0';
-    if (m < 2 || m > MULTI_TM) { set_err("multi gemv: m must be 2..4"); return -1; }
+    if (m < 2 || m > MULTI_TM) { set_err("multi gemv: m must be 2..8"); return -1; }
     int bb = bn_q8k_block_bytes(fmt);
     if (bb == 0) { set_err("unsupported quant fmt"); return -1; }
     if (!w || !acts_d || !acts_qs || !acts_bsums || !y) { set_err("null buffer"); return -1; }

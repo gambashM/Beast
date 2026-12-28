@@ -253,7 +253,7 @@ mod imp {
         Ok(())
     }
 
-    /// TM=4 multi-token GEMV: `acts` is m (2..=4) SoA triples, token-major;
+    /// TM=8 multi-token GEMV: `acts` is m (2..=4) SoA triples, token-major;
     /// `ys` is m output slices of length n_out. Bit-identical per token.
     pub fn expert_gemv_q8k_multi(
         fmt: KernelFmt,
@@ -263,10 +263,10 @@ mod imp {
         n_out: usize,
         n_in: usize,
     ) -> io::Result<()> {
-        if acts.len() < 2 || acts.len() > 4 || ys.len() != acts.len() {
+        if acts.len() < 2 || acts.len() > 8 || ys.len() != acts.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "multi gemv: m must be 2..=4",
+                "multi gemv: m must be 2..=8",
             ));
         }
         let nblk = n_in / 256;
