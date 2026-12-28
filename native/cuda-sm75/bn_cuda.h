@@ -114,6 +114,13 @@ int bn_cuda_quant_act(int fmt, const float *host_x, void *dev_act, size_t n_in,
 int bn_cuda_gemv_dev(int fmt, const void *dev_w, const void *dev_act, void *dev_y,
                      size_t n_out, size_t n_in, int mode, bn_cuda_stream stream);
 
+/* Pass 3A multi-vec GEMV (EXACT only): dev_act holds `m` pre-quantized
+ * activations laid out contiguously ([m][act_bytes], act_bytes from
+ * bn_cuda_quant_act_bytes); dev_y is [m][n_out] token-major. The weight
+ * row/block is loaded once and dotted against all m tokens. Returns 0/-1. */
+int bn_cuda_gemv_multi_dev(int fmt, const void *dev_w, const void *dev_act, void *dev_y,
+                           size_t n_out, size_t n_in, int m, int mode, bn_cuda_stream stream);
+
 /* ---- N2-2 Step 2: device-resident weight plumbing ---------------------
  *
  * The Step-2 engine uploads each dense weight ONCE at init (alloc + h2d)

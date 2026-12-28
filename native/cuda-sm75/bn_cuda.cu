@@ -703,6 +703,328 @@ __global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q5_k_dp4a(const unsigned 
     if (lane == 0) y[r] = res;
 }
 /* ------------------------------------------------------------------ */
+/* Pass 3A: MULTI-VEC EXACT GEMV (m > 1, EXACT pack only).
+ * Same per-token math/order as the M=1 kernels above (per-token
+ * sequential f32 folds; int32 dp4a partials are associative), but the
+ * weight row/block is loaded ONCE and dotted against m tokens.
+ * Activations are pre-quantized into a contiguous [m][act_bytes]
+ * staging area; outputs are [m][n_out] (token-major). m <= MMAX
+ * (host picks the tile from the 48 KiB shared budget). FAST mode
+ * falls back to per-token launches in the Rust DenseStream. */
+
+__global__ void k_gemv_f32_multi_exact(const float *w, const float *x, float *y,
+                                       size_t n_out, size_t n_in, int m) {
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_out) return;
+    const float *wr = w + r * n_in;
+    float acc[16];
+    for (int t = 0; t < m; ++t) acc[t] = 0.0f;
+    size_t j = 0;
+    const size_t n4 = n_in & ~(size_t)3;
+    for (; j < n4; j += 4) {
+        const float4 wv = *(const float4 *)(wr + j);
+        for (int t = 0; t < m; ++t) {
+            const float *xt = x + (size_t)t * n_in + j;
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(wv.x, xt[0]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(wv.y, xt[1]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(wv.z, xt[2]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(wv.w, xt[3]));
+        }
+    }
+    for (; j < n_in; ++j) {
+        for (int t = 0; t < m; ++t) {
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(wr[j], x[(size_t)t * n_in + j]));
+        }
+    }
+    for (int t = 0; t < m; ++t) y[(size_t)t * n_out + r] = acc[t];
+}
+
+__global__ void k_gemv_bf16_multi_exact(const unsigned short *w, const float *x, float *y,
+                                        size_t n_out, size_t n_in, int m) {
+    size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_out) return;
+    const unsigned short *wr = w + r * n_in;
+    float acc[16];
+    for (int t = 0; t < m; ++t) acc[t] = 0.0f;
+    size_t j = 0;
+    const size_t n4 = n_in & ~(size_t)3;
+    for (; j < n4; j += 4) {
+        const uint2 wv = *(const uint2 *)(wr + j);
+        for (int t = 0; t < m; ++t) {
+            const float *xt = x + (size_t)t * n_in + j;
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(bf16_bits_to_f32((unsigned short)(wv.x & 0xffffu)), xt[0]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(bf16_bits_to_f32((unsigned short)(wv.x >> 16)), xt[1]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(bf16_bits_to_f32((unsigned short)(wv.y & 0xffffu)), xt[2]));
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(bf16_bits_to_f32((unsigned short)(wv.y >> 16)), xt[3]));
+        }
+    }
+    for (; j < n_in; ++j) {
+        for (int t = 0; t < m; ++t) {
+            acc[t] = __fadd_rn(acc[t], __fmul_rn(bf16_bits_to_f32(wr[j]), x[(size_t)t * n_in + j]));
+        }
+    }
+    for (int t = 0; t < m; ++t) y[(size_t)t * n_out + r] = acc[t];
+}
+
+template <int ROWS, int MMAX>
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q8_0_multi_dp4a(
+    const DevQ8_0Block *w, const DevQ8_0Block *act, float *y,
+    size_t n_out, size_t n_blk, int m) {
+    extern __shared__ unsigned char sh_raw[];
+    const unsigned int pad = (16u - ((unsigned int)(uintptr_t)sh_raw & 15u)) & 15u;
+    DevQ8_0ActPadded *sh_act = (DevQ8_0ActPadded *)(sh_raw + pad);
+    const int tid = threadIdx.x, nthreads = blockDim.x;
+    for (size_t idx = (size_t)tid; idx < (size_t)m * n_blk; idx += (size_t)nthreads) {
+        const size_t t = idx / n_blk, b = idx % n_blk;
+        DevQ8_0ActPadded p;
+        p.d = act[t * n_blk + b].d;
+        p.pad = 0;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) p.qs[k] = act[t * n_blk + b].qs[k];
+        sh_act[idx] = p;
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    const size_t r = (size_t)blockIdx.x * ROWS + (tid >> 5);
+    if (r >= n_out) return;
+    const DevQ8_0Block *wr = w + r * n_blk;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    float *sh_terms = (float *)(sh_raw + pad + (size_t)MMAX * n_blk * sizeof(DevQ8_0ActPadded));
+    for (size_t b0 = 0; b0 < n_blk; b0 += 4) {
+        const size_t b = b0 + (size_t)grp;
+        if (b < n_blk) {
+            const unsigned int wv = load_u32_align((const unsigned char *)(wr[b].qs + 4 * sub));
+            for (int t = 0; t < m; ++t) {
+                const unsigned int av = *(const unsigned int *)(sh_act[t * n_blk + b].qs + 4 * sub);
+                int part = __dp4a((int)wv, (int)av, 0);
+                part += __shfl_xor_sync(0xffffffffu, part, 1);
+                part += __shfl_xor_sync(0xffffffffu, part, 2);
+                part += __shfl_xor_sync(0xffffffffu, part, 4);
+                if (sub == 0) {
+                    sh_terms[((size_t)t * ROWS + (tid >> 5)) * n_blk + b] =
+                        __fmul_rn((float)part, __fmul_rn(h2f_bits(wr[b].d), h2f_bits(sh_act[t * n_blk + b].d)));
+                }
+            }
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        for (int t = 0; t < m; ++t) {
+            float acc = 0.0f;
+            for (size_t b = 0; b < n_blk; ++b) {
+                acc = __fadd_rn(acc, sh_terms[((size_t)t * ROWS + (tid >> 5)) * n_blk + b]);
+            }
+            y[(size_t)t * n_out + r] = acc;
+        }
+    }
+}
+
+template <int ROWS, int MMAX>
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q6_k_multi_dp4a(
+    const unsigned char *w, const DevQ8KBlock *act, float *y,
+    size_t n_out, size_t n_blk, int m) {
+    extern __shared__ unsigned char sh_raw[];
+    const unsigned int pad = (16u - ((unsigned int)(uintptr_t)sh_raw & 15u)) & 15u;
+    DevQ8KBlock *sh_act = (DevQ8KBlock *)(sh_raw + pad);
+    const int tid = threadIdx.x, nthreads = blockDim.x;
+    {
+        const unsigned int *gsrc = (const unsigned int *)act;
+        unsigned int *s = (unsigned int *)(sh_raw + pad);
+        const size_t n_u32 = (size_t)m * n_blk * (sizeof(DevQ8KBlock) / 4);
+        for (size_t i = (size_t)tid; i < n_u32; i += (size_t)nthreads) s[i] = gsrc[i];
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    const size_t r = (size_t)blockIdx.x * ROWS + (tid >> 5);
+    if (r >= n_out) return;
+    const unsigned char *wr = w + r * n_blk * 210;
+    const int warp = tid >> 5;
+    unsigned char *sh_vt = sh_raw + pad + (size_t)MMAX * n_blk * sizeof(DevQ8KBlock)
+                           + (size_t)warp * (2 * 8 * BN_VT_STRIDE);
+    unsigned char *sh_q8t = sh_vt + 8 * BN_VT_STRIDE;
+    const int j2 = lane >> 4;
+    const int c32 = (lane >> 2) & 3;
+    const int ll0 = (lane & 3) << 3;
+    const int ql_off = (j2 << 6) + ((c32 & 1) << 5) + ll0;
+    const int qh_off = 128 + (j2 << 5) + ll0;
+    const unsigned int nib_shift = (unsigned int)((c32 >> 1) << 2);
+    const unsigned int bp = (unsigned int)(c32 << 1);
+    const int l = lane & 7;
+    const int s = lane >> 3;
+    float sums_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t blk = 0; blk < n_blk; ++blk) {
+        const unsigned char *wb = wr + blk * 210;
+        /* phase 1: weight unpack -> sh_vt (token-independent, once) */
+        {
+            const unsigned int W0 = load_u32_align(wb + ql_off);
+            const unsigned int W1 = load_u32_align(wb + ql_off + 4);
+            const unsigned int Q0 = load_u32_align(wb + qh_off);
+            const unsigned int Q1 = load_u32_align(wb + qh_off + 4);
+            const unsigned int v0 = ((W0 >> nib_shift) & 0x0F0F0F0Fu) |
+                                    (((Q0 >> bp) & 0x03030303u) << 4);
+            const unsigned int v1 = ((W1 >> nib_shift) & 0x0F0F0F0Fu) |
+                                    (((Q1 >> bp) & 0x03030303u) << 4);
+            unsigned char *rv = sh_vt + lane;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                rv[e * BN_VT_STRIDE] = (unsigned char)(v0 >> (8 * e));
+                rv[(e + 4) * BN_VT_STRIDE] = (unsigned char)(v1 >> (8 * e));
+            }
+        }
+        __syncwarp();
+        for (int t = 0; t < m; ++t) {
+            const DevQ8KBlock &ab = sh_act[t * n_blk + blk];
+            /* per-token act transpose -> sh_q8t */
+            {
+                const unsigned int q0 = *(const unsigned int *)(ab.qs + (lane << 3));
+                const unsigned int q1 = *(const unsigned int *)(ab.qs + (lane << 3) + 4);
+                unsigned char *rq = sh_q8t + lane;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    rq[e * BN_VT_STRIDE] = (unsigned char)(q0 >> (8 * e));
+                    rq[(e + 4) * BN_VT_STRIDE] = (unsigned char)(q1 >> (8 * e));
+                }
+            }
+            __syncwarp();
+            int acc_i = 0;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int j = s + (g << 2);
+                const unsigned int v16 = *(const unsigned short *)(sh_vt + l * BN_VT_STRIDE + 2 * j);
+                const unsigned int q16 = *(const unsigned short *)(sh_q8t + l * BN_VT_STRIDE + 2 * j);
+                int sp = __dp4a((int)v16, (int)q16, 0);
+                sp = __dp4a((int)0x0000E0E0u, (int)q16, sp);
+                const int scale = (int)(signed char)wb[192 + j];
+                acc_i += scale * sp;
+            }
+            acc_i += __shfl_down_sync(0xffffffffu, acc_i, 8);
+            acc_i += __shfl_down_sync(0xffffffffu, acc_i, 16);
+            const float d = __fmul_rn(h2f_bits(*(const unsigned short *)(wb + 208)), ab.d);
+            if (lane < 8) {
+                sums_l[t] = __fadd_rn(sums_l[t], __fmul_rn(d, (float)acc_i));
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        float res = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = __shfl_sync(0xffffffffu, sums_l[t], k);
+            res = __fadd_rn(res, v);
+        }
+        if (lane == 0) y[(size_t)t * n_out + r] = res;
+    }
+}
+
+template <int ROWS, int MMAX>
+__global__ void __launch_bounds__(ROWS * 32, 6) k_gemv_q5_k_multi_dp4a(
+    const unsigned char *w, const DevQ8KBlock *act, float *y,
+    size_t n_out, size_t n_blk, int m) {
+    extern __shared__ unsigned char sh_raw[];
+    const unsigned int pad = (16u - ((unsigned int)(uintptr_t)sh_raw & 15u)) & 15u;
+    DevQ8KBlock *sh_act = (DevQ8KBlock *)(sh_raw + pad);
+    const int tid = threadIdx.x, nthreads = blockDim.x;
+    {
+        const unsigned int *gsrc = (const unsigned int *)act;
+        unsigned int *s = (unsigned int *)(sh_raw + pad);
+        const size_t n_u32 = (size_t)m * n_blk * (sizeof(DevQ8KBlock) / 4);
+        for (size_t i = (size_t)tid; i < n_u32; i += (size_t)nthreads) s[i] = gsrc[i];
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    const size_t r = (size_t)blockIdx.x * ROWS + (tid >> 5);
+    if (r >= n_out) return;
+    const unsigned char *wr = w + r * n_blk * 176;
+    const int warp = tid >> 5;
+    unsigned char *sh_vt = sh_raw + pad + (size_t)MMAX * n_blk * sizeof(DevQ8KBlock)
+                           + (size_t)warp * (2 * 8 * BN_VT_STRIDE);
+    unsigned char *sh_q8t = sh_vt + 8 * BN_VT_STRIDE;
+    const int _j = lane >> 3;
+    const int c = (lane >> 2) & 1;
+    const int ll0 = (lane & 3) << 3;
+    const int q4_off = 48 + (_j << 5) + ll0;
+    const int hm_off = 16 + ll0;
+    const unsigned int bp = (unsigned int)((_j << 1) + c);
+    const int l = lane & 7;
+    const int s = lane >> 3;
+    float sums_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t blk = 0; blk < n_blk; ++blk) {
+        const unsigned char *wb = wr + blk * 176;
+        {
+            const unsigned int W0 = *(const unsigned int *)(wb + q4_off);
+            const unsigned int W1 = *(const unsigned int *)(wb + q4_off + 4);
+            const unsigned int Q0 = *(const unsigned int *)(wb + hm_off);
+            const unsigned int Q1 = *(const unsigned int *)(wb + hm_off + 4);
+            const unsigned int v0 = ((W0 >> (4 * c)) & 0x0F0F0F0Fu) |
+                                    (((Q0 >> bp) & 0x01010101u) << 4);
+            const unsigned int v1 = ((W1 >> (4 * c)) & 0x0F0F0F0Fu) |
+                                    (((Q1 >> bp) & 0x01010101u) << 4);
+            unsigned char *rv = sh_vt + lane;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                rv[e * BN_VT_STRIDE] = (unsigned char)(v0 >> (8 * e));
+                rv[(e + 4) * BN_VT_STRIDE] = (unsigned char)(v1 >> (8 * e));
+            }
+        }
+        __syncwarp();
+        for (int t = 0; t < m; ++t) {
+            const DevQ8KBlock &ab = sh_act[t * n_blk + blk];
+            {
+                const unsigned int q0 = *(const unsigned int *)(ab.qs + (lane << 3));
+                const unsigned int q1 = *(const unsigned int *)(ab.qs + (lane << 3) + 4);
+                unsigned char *rq = sh_q8t + lane;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    rq[e * BN_VT_STRIDE] = (unsigned char)(q0 >> (8 * e));
+                    rq[(e + 4) * BN_VT_STRIDE] = (unsigned char)(q1 >> (8 * e));
+                }
+            }
+            __syncwarp();
+            int acc_i = 0;
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int j = s + (g << 2);
+                const unsigned int v32 = *(const unsigned int *)(sh_vt + l * BN_VT_STRIDE + 4 * j);
+                const unsigned int q32 = *(const unsigned int *)(sh_q8t + l * BN_VT_STRIDE + 4 * j);
+                const int sp = __dp4a((int)v32, (int)q32, 0);
+                const int scale = (int)unpack_k_scale_byte(wb + 4, j);
+                acc_i += scale * sp;
+            }
+            acc_i += __shfl_down_sync(0xffffffffu, acc_i, 8);
+            acc_i += __shfl_down_sync(0xffffffffu, acc_i, 16);
+            int mpart = 0;
+            if (lane < 16) {
+                const int minsV = (int)unpack_k_scale_byte(wb + 4, 8 + (lane >> 1));
+                mpart = (int)ab.bsums[lane] * minsV;
+            }
+            int sumi = mpart;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sumi += __shfl_down_sync(0xffffffffu, sumi, o);
+            const unsigned int dd = *(const unsigned int *)wb;
+            const float d = __fmul_rn(h2f_bits((unsigned short)dd), ab.d);
+            const float dmin = __fmul_rn(h2f_bits((unsigned short)(dd >> 16)), ab.d);
+            if (lane < 8) {
+                sums_l[t] = __fadd_rn(sums_l[t], __fmul_rn(d, (float)acc_i));
+            }
+            if (lane == 0) {
+                sumf[t] = __fsub_rn(sumf[t], __fmul_rn(dmin, (float)sumi));
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        float res = sumf[t];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = __shfl_sync(0xffffffffu, sums_l[t], k);
+            res = __fadd_rn(res, v);
+        }
+        if (lane == 0) y[(size_t)t * n_out + r] = res;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* N3-1 Step 2 (G1v2 DEFAULT): FAST dp4a+bsums GEMV kernel pack.       */
 /*                                                                     */
 /* Reconstruction of the N2-2 Step-1 fast pack (source of the 342 GB/s  */
@@ -1273,6 +1595,73 @@ static int gemv_dev_impl(int fmt, const void *dev_w, const void *dev_act, void *
     }
     CUDA_CHECK(cudaGetLastError());
     return 0;
+}
+
+static int gemv_multi_dev_impl(int fmt, const void *dev_w, const void *dev_act, void *dev_y,
+                               size_t n_out, size_t n_in, int m, int mode, cudaStream_t s) {
+    if (mode != BN_CUDA_MODE_EXACT) { set_err("gemv_multi_dev: EXACT only"); return -1; }
+    if (m < 1 || m > 16) { set_err("gemv_multi_dev: m out of range"); return -1; }
+    const int ROWS = 8;
+    size_t n_blk;
+    switch (fmt) {
+        case BN_CUDA_FMT_F32: {
+            unsigned grid = (unsigned)((n_out + 127) / 128);
+            k_gemv_f32_multi_exact<<<grid, 128, 0, s>>>((const float *)dev_w, (const float *)dev_act, (float *)dev_y, n_out, n_in, m);
+            break;
+        }
+        case BN_CUDA_FMT_BF16: {
+            unsigned grid = (unsigned)((n_out + 127) / 128);
+            k_gemv_bf16_multi_exact<<<grid, 128, 0, s>>>((const unsigned short *)dev_w, (const float *)dev_act, (float *)dev_y, n_out, n_in, m);
+            break;
+        }
+        case BN_CUDA_FMT_Q8_0: {
+            n_blk = n_in / 32;
+            size_t tile = (m <= 2) ? 2 : 4;
+            size_t shmem = (size_t)tile * n_blk * sizeof(DevQ8_0ActPadded)
+                           + (size_t)tile * ROWS * n_blk * sizeof(float) + 16;
+            if (shmem > 48u * 1024u) { set_err("gemv_multi_dev: Q8_0 shared budget"); return -1; }
+            unsigned grid = (unsigned)((n_out + ROWS - 1) / ROWS);
+            if (m <= 2) {
+                k_gemv_q8_0_multi_dp4a<ROWS, 2><<<grid, ROWS * 32, shmem, s>>>((const DevQ8_0Block *)dev_w, (const DevQ8_0Block *)dev_act, (float *)dev_y, n_out, n_blk, m);
+            } else {
+                k_gemv_q8_0_multi_dp4a<ROWS, 4><<<grid, ROWS * 32, shmem, s>>>((const DevQ8_0Block *)dev_w, (const DevQ8_0Block *)dev_act, (float *)dev_y, n_out, n_blk, m);
+            }
+            break;
+        }
+        case BN_CUDA_FMT_Q6_K:
+        case BN_CUDA_FMT_Q5_K: {
+            n_blk = n_in / 256;
+            size_t tile = (m <= 2) ? 2 : 4;
+            size_t shmem = (size_t)tile * n_blk * sizeof(DevQ8KBlock)
+                           + (size_t)ROWS * 2 * 8 * BN_VT_STRIDE + 16;
+            if (shmem > 48u * 1024u) { set_err("gemv_multi_dev: K shared budget"); return -1; }
+            unsigned grid = (unsigned)((n_out + ROWS - 1) / ROWS);
+            if (fmt == BN_CUDA_FMT_Q6_K) {
+                if (m <= 2) {
+                    k_gemv_q6_k_multi_dp4a<ROWS, 2><<<grid, ROWS * 32, shmem, s>>>((const unsigned char *)dev_w, (const DevQ8KBlock *)dev_act, (float *)dev_y, n_out, n_blk, m);
+                } else {
+                    k_gemv_q6_k_multi_dp4a<ROWS, 4><<<grid, ROWS * 32, shmem, s>>>((const unsigned char *)dev_w, (const DevQ8KBlock *)dev_act, (float *)dev_y, n_out, n_blk, m);
+                }
+            } else {
+                if (m <= 2) {
+                    k_gemv_q5_k_multi_dp4a<ROWS, 2><<<grid, ROWS * 32, shmem, s>>>((const unsigned char *)dev_w, (const DevQ8KBlock *)dev_act, (float *)dev_y, n_out, n_blk, m);
+                } else {
+                    k_gemv_q5_k_multi_dp4a<ROWS, 4><<<grid, ROWS * 32, shmem, s>>>((const unsigned char *)dev_w, (const DevQ8KBlock *)dev_act, (float *)dev_y, n_out, n_blk, m);
+                }
+            }
+            break;
+        }
+        default: set_err("gemv_multi_dev: bad fmt"); return -1;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
+int bn_cuda_gemv_multi_dev(int fmt, const void *dev_w, const void *dev_act, void *dev_y,
+                           size_t n_out, size_t n_in, int m, int mode, bn_cuda_stream stream) {
+    if (!dev_w || !dev_act || !dev_y) { set_err("gemv_multi_dev: null ptr"); return -1; }
+    if (mode != BN_CUDA_MODE_FAST && mode != BN_CUDA_MODE_EXACT) { set_err("gemv_multi_dev: bad mode"); return -1; }
+    return gemv_multi_dev_impl(fmt, dev_w, dev_act, dev_y, n_out, n_in, m, mode, (cudaStream_t)stream);
 }
 
 int bn_cuda_gemv_dev(int fmt, const void *dev_w, const void *dev_act, void *dev_y,

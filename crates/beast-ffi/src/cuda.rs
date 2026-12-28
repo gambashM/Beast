@@ -573,6 +573,9 @@ pub struct DenseStream {
     dev_x: (usize, usize),
     /// per-CudaFmt quantized-activation slots (bytes)
     acts: [(usize, usize); 5],
+    /// Pass 3A multi-vec activation staging: `m_tile` contiguous
+    /// quantized activations (device ptr, bytes)
+    acts_multi: (usize, usize),
     /// per-CudaFmt: index of the unique input the slot last quantized
     /// (usize::MAX = none/dirty — forces a re-quant)
     act_writer: [usize; 5],
@@ -627,6 +630,7 @@ impl DenseStream {
             pin_y: (0, 0),
             dev_x: (0, 0),
             acts: [(0, 0); 5],
+            acts_multi: (0, 0),
             act_writer: [usize::MAX; 5],
             dev_y: (0, 0),
             y_cap: 0,
@@ -646,6 +650,7 @@ impl DenseStream {
         for i in 0..s.acts.len() {
             Self::ensure_dev(&mut s.acts[i], ACT_CAP)?;
         }
+        Self::ensure_dev(&mut s.acts_multi, 256 * 1024)?;
         Ok(s)
     }
 
@@ -938,12 +943,123 @@ impl DenseStream {
     }
 
     /// Sugar: enqueue every item, then fetch (one H2D + launches + one D2H +
-    /// one sync).
+    /// one sync). Pass 3A: when every item shares one weight view and the
+    /// kernel mode is EXACT, items are executed in multi-vec tiles
+    /// (`gemv_multi_dev` — weight read once per tile instead of once
+    /// per token); otherwise the per-item path runs unchanged.
     pub fn run(&mut self, items: &[Item], ys: &mut [&mut [f32]]) -> io::Result<()> {
+        if self.try_run_multi(items, ys)? {
+            return Ok(());
+        }
         for it in items {
             self.enqueue(it)?;
         }
         self.fetch(ys)
+    }
+
+    /// Multi-vec fast path for `run`. Returns Ok(true) when handled
+    /// (fetched), Ok(false) when not applicable (caller falls back to
+    /// per-item enqueue). Never partially launches before deciding.
+    fn try_run_multi(&mut self, items: &[Item], ys: &mut [&mut [f32]]) -> io::Result<bool> {
+        if std::env::var_os("BEAST_NATIVE_NO_MULTI_GEMV").is_some() {
+            return Ok(false);
+        }
+        if items.len() < 2 || ys.len() != items.len() {
+            return Ok(false);
+        }
+        let first = tensor_meta_or_err(items[0].w.id)?;
+        if first.n_rows == 0 {
+            return Ok(false);
+        }
+        for it in items {
+            let m = tensor_meta_or_err(it.w.id)?;
+            if m.ptr != first.ptr
+                || m.n_rows != first.n_rows
+                || m.n_cols != first.n_cols
+                || m.fmt != first.fmt
+                || it.x.len() != first.n_cols
+            {
+                return Ok(false);
+            }
+        }
+        if kernel_mode_for(first.fmt) != MODE_EXACT {
+            return Ok(false);
+        }
+        let fmt = first.fmt;
+        let n_rows = first.n_rows;
+        let n_cols = first.n_cols;
+        let tile = multi_tile(fmt, n_cols);
+        if tile < 2 {
+            return Ok(false);
+        }
+        if !self.items.is_empty() {
+            // Region already carries pending launches; the multi path
+            // needs a clean region (grow + acts_multi only at start).
+            return Ok(false);
+        }
+        let total_out = items.len() * n_rows;
+        if self.y_used + total_out > self.y_cap {
+            // Region empty here (checked above): grow dev_y/pin_y.
+            let need = (self.y_used + total_out).max(self.y_cap * 2);
+            Self::ensure_dev(&mut self.dev_y, need * 4)?;
+            self.y_cap = need;
+            Self::ensure_pinned(&mut self.pin_y, self.y_cap * 4)?;
+        }
+        let act_bytes = quant_act_bytes_or_err(fmt, n_cols)?;
+        if tile * act_bytes > self.acts_multi.1 {
+            Self::ensure_dev(&mut self.acts_multi, tile * act_bytes)?;
+        }
+        if self.region_t0.is_none() {
+            self.region_t0 = Some(std::time::Instant::now());
+        }
+        // Stage all inputs (single H2D per input into dev_x, as before).
+        // Pre-check capacity so a fallback stays clean (nothing staged).
+        let total_in: usize = items.iter().map(|it| it.x.len()).sum();
+        if self.x_used + total_in > self.dev_x.1 / 4 || self.x_used + total_in > self.pin_x.1 / 4 {
+            return Ok(false);
+        }
+        for it in items {
+            self.stage_input(it.x, self.x_used)?;
+            self.inputs.push((self.x_used, it.x.len()));
+            self.input_keys.push((it.x.as_ptr() as usize, it.x.len()));
+            self.x_used += it.x.len();
+        }
+        let mut y_base = self.y_used;
+        for tile_start in (0..items.len()).step_by(tile) {
+            let count = tile.min(items.len() - tile_start);
+            for j in 0..count {
+                let (x_off, _) = self.inputs[tile_start + j];
+                let t = std::time::Instant::now();
+                imp::quant_act_dev(
+                    fmt,
+                    self.dev_x.0 + x_off * 4,
+                    self.acts_multi.0 + j * act_bytes,
+                    n_cols,
+                    self.stream,
+                )?;
+                STATS[ST_QUANT_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t = std::time::Instant::now();
+            imp::gemv_multi_dev(
+                fmt,
+                first.ptr,
+                self.acts_multi.0,
+                self.dev_y.0 + y_base * 4,
+                n_rows,
+                n_cols,
+                count,
+                MODE_EXACT,
+                self.stream,
+            )?;
+            STATS[ST_GEMV_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            STATS[ST_CALLS].fetch_add(1, Ordering::Relaxed);
+            for _ in 0..count {
+                self.items.push((y_base, n_rows));
+                y_base += n_rows;
+            }
+            self.y_used += count * n_rows;
+        }
+        self.fetch(ys).map(|()| true)
     }
 
     /// Sync the stream without fetching (diagnostics / overlap barriers).
@@ -1035,6 +1151,9 @@ impl Drop for DenseStream {
                 slot.1 = 0;
             }
         }
+        if self.acts_multi.0 != 0 {
+            let _ = imp::free_dev(self.acts_multi.0);
+        }
     }
 }
 
@@ -1053,6 +1172,30 @@ pub fn with_dense_stream<T>(f: impl FnOnce(&mut DenseStream) -> io::Result<T>) -
         *g = Some(DenseStream::new()?);
     }
     f(g.as_mut().expect("dense stream initialized"))
+}
+
+/// Largest multi-vec tile fitting the 48 KiB shared budget for
+/// `fmt`/`n_in` (Pass 3A kernels); 1 = multi path inapplicable.
+fn multi_tile(fmt: CudaFmt, n_in: usize) -> usize {
+    match fmt {
+        CudaFmt::F32 | CudaFmt::BF16 => 16,
+        CudaFmt::Q8_0 => {
+            let n_blk = n_in / 32;
+            let mut m = 4usize;
+            while m > 1 && m * n_blk * 36 + m * 8 * n_blk * 4 + 16 > 48 * 1024 {
+                m /= 2;
+            }
+            m
+        }
+        CudaFmt::Q5_K | CudaFmt::Q6_K => {
+            let n_blk = n_in / 256;
+            let mut m = 4usize;
+            while m > 1 && m * n_blk * 292 + 8 * 2 * 8 * 36 + 16 > 48 * 1024 {
+                m /= 2;
+            }
+            m
+        }
+    }
 }
 
 /// CudaFmt -> slot index (0..4).
@@ -1264,6 +1407,17 @@ mod imp {
             dev_y: *mut std::ffi::c_void,
             n_out: usize,
             n_in: usize,
+            mode: i32,
+            stream: *mut std::ffi::c_void,
+        ) -> i32;
+        fn bn_cuda_gemv_multi_dev(
+            fmt: i32,
+            dev_w: *const std::ffi::c_void,
+            dev_act: *const std::ffi::c_void,
+            dev_y: *mut std::ffi::c_void,
+            n_out: usize,
+            n_in: usize,
+            m: i32,
             mode: i32,
             stream: *mut std::ffi::c_void,
         ) -> i32;
@@ -1975,6 +2129,39 @@ mod imp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_multi_dev(
+        fmt: CudaFmt,
+        dev_w: usize,
+        dev_act: usize,
+        dev_y: usize,
+        n_out: usize,
+        n_in: usize,
+        m: usize,
+        mode: i32,
+        stream: usize,
+    ) -> io::Result<()> {
+        // SAFETY: same ownership contract as gemv_dev; dev_act holds m
+        // contiguous quantized activations, dev_y is [m][n_out].
+        if unsafe {
+            bn_cuda_gemv_multi_dev(
+                fmt.as_c_fmt(),
+                dev_w as *const std::ffi::c_void,
+                dev_act as *const std::ffi::c_void,
+                dev_y as *mut std::ffi::c_void,
+                n_out,
+                n_in,
+                m as i32,
+                mode,
+                stream as *mut std::ffi::c_void,
+            )
+        } != 0
+        {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
     // ---- N2-2 Step 3: streamed-prefill prototype (bn_stream.cu) ----
 
     /// The stream lib object was NOT compiled (bn_stream.cu missing/failed):
@@ -2392,6 +2579,24 @@ mod imp {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_multi_dev(
+        _fmt: CudaFmt,
+        _dev_w: usize,
+        _dev_act: usize,
+        _dev_y: usize,
+        _n_out: usize,
+        _n_in: usize,
+        _m: usize,
+        _mode: i32,
+        _stream: usize,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CUDA kernel lib not built",
+        ))
+    }
+
     pub mod stream {
         // super::super = the cuda.rs root (this stub mod is nested inside the
         // no-CUDA-lib `mod imp`; the types live at the crate-root cuda module —
@@ -2443,6 +2648,194 @@ mod imp {
             _trials: usize,
         ) -> io::Result<StreamH2dBench> {
             Err(unsupported())
+        }
+    }
+}
+
+#[cfg(test)]
+mod multi_tests {
+    use super::*;
+
+    fn lcg_bytes(n: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 24) & 0xff) as u8
+            })
+            .collect()
+    }
+
+    /// DenseStream::run (multi path) vs per-item DeviceTensor::gemv,
+    /// hc_fn shape (F32, n_in=20480, n_out=24, nt=33).
+    #[test]
+    fn dense_stream_run_multi_matches_gemv() {
+        if !have_device() {
+            return;
+        }
+        let (n_out, n_in, nt) = (24usize, 20480usize, 33usize);
+        let mut w = Vec::with_capacity(n_out * n_in * 4);
+        for i in 0..n_out * n_in {
+            w.extend_from_slice(&((((i % 7) as f32 - 3.0) * 0.25).to_le_bytes()));
+        }
+        let tensor = DeviceTensor::upload(CudaFmt::F32, n_out, n_in, &w).unwrap();
+        let xs: Vec<f32> = (0..nt * n_in)
+            .map(|i| (((i * 37) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let mut outs_run: Vec<f32> = vec![0.0; nt * n_out];
+        with_dense_stream(|s| {
+            let items: Vec<Item> = (0..nt)
+                .map(|t| Item {
+                    w: &tensor,
+                    x: &xs[t * n_in..(t + 1) * n_in],
+                })
+                .collect();
+            let mut outs: Vec<&mut [f32]> = outs_run.chunks_mut(n_out).collect();
+            s.run(&items, &mut outs)
+        })
+        .unwrap();
+        for t in 0..nt {
+            let mut want = vec![0.0f32; n_out];
+            tensor
+                .gemv(&xs[t * n_in..(t + 1) * n_in], &mut want)
+                .unwrap();
+            assert_eq!(
+                &outs_run[t * n_out..(t + 1) * n_out],
+                &want[..],
+                "token {t}: DenseStream::run != gemv"
+            );
+        }
+    }
+
+    /// Bit-exact: gemv_multi_dev vs gemv_dev per token, EXACT.
+    #[test]
+    fn multi_dev_bit_exact_vs_single() {
+        if !have_device() {
+            return;
+        }
+        for (n_out, n_in, m) in [
+            (17usize, 512usize, 4usize),
+            (512usize, 5120usize, 4usize),
+            (512usize, 5120usize, 3usize),
+            (512usize, 5120usize, 2usize),
+            (128usize, 2048usize, 4usize),
+            (24usize, 20480usize, 16usize),
+            (24usize, 20480usize, 2usize),
+        ] {
+            run_multi_case(n_out, n_in, m);
+        }
+    }
+
+    fn run_multi_case(n_out: usize, n_in: usize, m: usize) {
+        for fmt in [
+            CudaFmt::F32,
+            CudaFmt::BF16,
+            CudaFmt::Q8_0,
+            CudaFmt::Q5_K,
+            CudaFmt::Q6_K,
+        ] {
+            if multi_tile(fmt, n_in) < m {
+                continue; // shared budget: DenseStream falls back
+            }
+            let rb = fmt.row_bytes(n_in);
+            let w: Vec<u8> = match fmt {
+                CudaFmt::F32 => {
+                    let mut v = Vec::with_capacity(n_out * n_in * 4);
+                    for i in 0..n_out * n_in {
+                        v.extend_from_slice(&((((i % 7) as f32 - 3.0) * 0.25).to_le_bytes()));
+                    }
+                    v
+                }
+                CudaFmt::BF16 => {
+                    let mut v = Vec::with_capacity(n_out * n_in * 2);
+                    for i in 0..n_out * n_in {
+                        // small bf16 values via f32 bits >> 16
+                        v.extend_from_slice(
+                            &((((i % 7) as f32 - 3.0) * 0.25).to_bits().to_le_bytes()[2..]),
+                        );
+                    }
+                    v
+                }
+                _ => lcg_bytes(n_out * rb, 1234),
+            };
+            let tensor = DeviceTensor::upload(fmt, n_out, n_in, &w).unwrap();
+            let meta = imp::tensor_meta(tensor.id).expect("tensor meta");
+            let mut stream = 0usize;
+            imp::stream_create(&mut stream).unwrap();
+            let act_bytes = imp::quant_act_bytes(fmt, n_in);
+            let mut act_buf = (0usize, 0usize);
+            imp::ensure_dev(&mut act_buf, m * act_bytes).unwrap();
+            let mut y_multi = (0usize, 0usize);
+            imp::ensure_dev(&mut y_multi, m * n_out * 4).unwrap();
+            let mut y_single = (0usize, 0usize);
+            imp::ensure_dev(&mut y_single, n_out * 4).unwrap();
+            // Host inputs: stage into dev_x-like buffer via quant_act_dev
+            // needs a DEVICE f32 source; use a pinned+dev copy via h2d.
+            let xs: Vec<f32> = (0..m * n_in)
+                .map(|i| (((i * 37) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let mut x_dev = (0usize, 0usize);
+            imp::ensure_dev(&mut x_dev, m * n_in * 4).unwrap();
+            let mut x_pin = (0usize, 0usize);
+            imp::ensure_pinned(&mut x_pin, m * n_in * 4).unwrap();
+            // SAFETY: test-owned pinned/dev buffers sized above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    xs.as_ptr() as *const u8,
+                    x_pin.0 as *mut u8,
+                    m * n_in * 4,
+                );
+            }
+            imp::h2d_async(x_dev.0, x_pin.0, m * n_in * 4, stream).unwrap();
+            for t in 0..m {
+                imp::quant_act_dev(
+                    fmt,
+                    x_dev.0 + t * n_in * 4,
+                    act_buf.0 + t * act_bytes,
+                    n_in,
+                    stream,
+                )
+                .unwrap();
+            }
+            imp::gemv_multi_dev(
+                fmt, meta.ptr, act_buf.0, y_multi.0, n_out, n_in, m, MODE_EXACT, stream,
+            )
+            .unwrap();
+            imp::stream_sync(stream).unwrap();
+            // Read multi outputs back via pinned copy.
+            let mut y_pin = (0usize, 0usize);
+            imp::ensure_pinned(&mut y_pin, m * n_out * 4).unwrap();
+            imp::d2h_async(y_pin.0, y_multi.0, m * n_out * 4, stream).unwrap();
+            imp::stream_sync(stream).unwrap();
+            let got: Vec<f32> =
+                unsafe { std::slice::from_raw_parts(y_pin.0 as *const f32, m * n_out).to_vec() };
+            // Reference: single gemv per token (quantized act already
+            // staged per token above).
+            for t in 0..m {
+                imp::gemv_dev(
+                    fmt,
+                    meta.ptr,
+                    act_buf.0 + t * act_bytes,
+                    y_single.0,
+                    n_out,
+                    n_in,
+                    MODE_EXACT,
+                    stream,
+                )
+                .unwrap();
+                imp::stream_sync(stream).unwrap();
+                imp::d2h_async(y_pin.0, y_single.0, n_out * 4, stream).unwrap();
+                imp::stream_sync(stream).unwrap();
+                let want: Vec<f32> =
+                    unsafe { std::slice::from_raw_parts(y_pin.0 as *const f32, n_out).to_vec() };
+                for (g, w) in got[t * n_out..(t + 1) * n_out].iter().zip(want.iter()) {
+                    assert!(
+                        g == w || (g.is_nan() && w.is_nan()),
+                        "{:?} token {t}: multi {g} != single {w}",
+                        fmt
+                    );
+                }
+            }
         }
     }
 }
