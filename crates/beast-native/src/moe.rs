@@ -1275,6 +1275,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "micro-bench: run with --ignored --nocapture"]
+    fn bench_expert_ffn_group_iq2_xxs() {
+        let (n_embd, n_ff) = (5120usize, 2304usize);
+        let qt = QuantType::IQ2_XXS;
+        let mut seed = 12345u64;
+        let mut fill = |n: usize| -> Vec<u8> {
+            let mut v = vec![0u8; n];
+            for b in v.iter_mut() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (seed >> 40) as u8;
+            }
+            for blk in v.chunks_exact_mut(qt.block_bytes()) {
+                blk[0..2].copy_from_slice(&crate::quant::f32_to_fp16(0.5).to_le_bytes());
+            }
+            v
+        };
+        let gate = fill(n_ff * (n_embd / 256) * qt.block_bytes());
+        let up = fill(n_ff * (n_embd / 256) * qt.block_bytes());
+        let down = fill(n_embd * (n_ff / 256) * qt.block_bytes());
+        for &k in &[1usize, 4, 8, 32] {
+            let xs: Vec<Vec<f32>> = (0..k).map(|_| rand_f32(n_embd, &mut seed)).collect();
+            let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+            // warm
+            let _ = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+            let t0 = std::time::Instant::now();
+            let reps = if k == 1 { 20 } else { 5 };
+            for _ in 0..reps {
+                let _ = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            let gb = (gate.len() + up.len() + down.len()) as f64 / 1e9;
+            eprintln!(
+                "bench IQ2_XXS k={k}: {ms:.1} ms/call ({:.1} ms/tok, {:.1} GB/s weights)",
+                ms / k as f64,
+                gb * 1e3 / ms
+            );
+        }
+    }
+
+    #[test]
     fn expert_ffn_group_all_formats_bit_exact() {
         // TM=4 tiled multi-token path vs per-token expert_ffn, all six
         // kernel formats, k = 2, 3, 4, 8, 17 (tile + remainder paths).
