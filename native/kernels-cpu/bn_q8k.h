@@ -102,6 +102,13 @@ int bn_q8k_expert_gemv(int fmt, const uint8_t *w, size_t w_len,
                        const int16_t *act_bsums,
                        float *y, size_t n_out, size_t n_in);
 
+/* Pass 3B TM=4 multi-token GEMV: activations token-major, y token-major
+ * [m][n_out]. Bit-identical to bn_q8k_expert_gemv per token. m in 2..4. */
+int bn_q8k_expert_gemv_multi(int fmt, const uint8_t *w, size_t w_len,
+                             const float *acts_d, const int8_t *acts_qs,
+                             const int16_t *acts_bsums,
+                             float *y, size_t n_out, size_t n_in, int m);
+
 /* ---- N3-2 Step 2: dense Q6_K (14) / Q5_K (13) GEMV, Q8_K activations ----
  * Same contract as bn_q8k_expert_gemv but for the dense formats: `fmt` must
  * be 13 or 14; `act_d`/`act_qs`/`act_bsums` are the Q8_K activation of x

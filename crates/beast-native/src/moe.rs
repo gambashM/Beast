@@ -553,21 +553,43 @@ pub fn expert_ffn_group(
             .collect();
         use rayon::prelude::*;
         let failed = std::sync::atomic::AtomicBool::new(false);
+        let use_tile = acts.len() >= 2 && std::env::var_os("BEAST_NATIVE_NO_MOE_TILE").is_none();
         ranges.par_iter().enumerate().for_each(|(ci, &(rs, rn))| {
             let mut buf = bufs[ci].lock().unwrap();
-            for (ti, act) in acts.iter().enumerate() {
-                if beast_ffi::expert_gemv_q8k(
-                    fmt,
-                    &w[rs * rb..(rs + rn) * rb],
-                    &act.0,
-                    &act.1,
-                    &act.2,
-                    &mut buf[ti],
-                )
-                .is_err()
-                {
-                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            let wslab = &w[rs * rb..(rs + rn) * rb];
+            let mut ti = 0usize;
+            while ti < acts.len() {
+                let take = if use_tile {
+                    (acts.len() - ti).min(4)
+                } else {
+                    1
+                };
+                if take >= 2 {
+                    let tile_acts: Vec<(Vec<f32>, Vec<i8>, Vec<i16>)> =
+                        acts[ti..ti + take].to_vec();
+                    let mut tile_outs: Vec<&mut [f32]> =
+                        buf[ti..ti + take].iter_mut().map(|v| &mut v[..]).collect();
+                    if beast_ffi::expert_gemv_q8k_multi(
+                        fmt,
+                        wslab,
+                        &tile_acts,
+                        &mut tile_outs,
+                        rn,
+                        n_in,
+                    )
+                    .is_err()
+                    {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    let act = &acts[ti];
+                    if beast_ffi::expert_gemv_q8k(fmt, wslab, &act.0, &act.1, &act.2, &mut buf[ti])
+                        .is_err()
+                    {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
+                ti += take;
             }
         });
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1225,6 +1247,61 @@ mod tests {
             )
             .unwrap();
             assert_eq!(got, &want);
+        }
+    }
+
+    #[test]
+    fn expert_ffn_group_all_formats_bit_exact() {
+        // TM=4 tiled multi-token path vs per-token expert_ffn, all six
+        // kernel formats, k = 2, 3, 4, 8, 17 (tile + remainder paths).
+        fn bound_scales(qt: QuantType, w: &mut [u8]) {
+            let bb = qt.block_bytes();
+            let d_bits = crate::quant::f32_to_fp16(0.5).to_le_bytes();
+            let dmin_bits = crate::quant::f32_to_fp16(0.25).to_le_bytes();
+            for blk in w.chunks_exact_mut(bb) {
+                if qt == QuantType::Q2_K {
+                    blk[80..82].copy_from_slice(&d_bits);
+                    blk[82..84].copy_from_slice(&dmin_bits);
+                } else {
+                    blk[0..2].copy_from_slice(&d_bits);
+                }
+            }
+        }
+        fn fill(seed: &mut u64, n: usize) -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    *seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (*seed >> 40) as u8
+                })
+                .collect()
+        }
+        let (n_embd, n_ff) = (512usize, 256usize);
+        for qt in [
+            QuantType::IQ2_S,
+            QuantType::IQ2_XXS,
+            QuantType::IQ3_XXS,
+            QuantType::IQ1_S,
+            QuantType::IQ2_XS,
+            QuantType::Q2_K,
+        ] {
+            for &k in &[2usize, 3, 4, 8, 17] {
+                let mut seed = 4242u64 + k as u64 * 100 + qt as u64;
+                let mut gate = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());
+                let mut up = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());
+                let mut down = fill(&mut seed, n_embd * (n_ff / 256) * qt.block_bytes());
+                bound_scales(qt, &mut gate);
+                bound_scales(qt, &mut up);
+                bound_scales(qt, &mut down);
+                let xs: Vec<Vec<f32>> = (0..k).map(|_| rand_f32(n_embd, &mut seed)).collect();
+                let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+                let grouped = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+                for (got, x) in grouped.iter().zip(xs.iter()) {
+                    let want = expert_ffn(qt, &gate, qt, &up, qt, &down, x, 10.0).unwrap();
+                    assert_eq!(got, &want, "{qt:?} k={k}");
+                }
+            }
         }
     }
 

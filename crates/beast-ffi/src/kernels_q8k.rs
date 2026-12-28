@@ -65,6 +65,19 @@ pub fn expert_gemv_q8k(
     imp::expert_gemv_q8k(fmt, w, act_d, act_qs, act_bsums, y)
 }
 
+/// Pass 3B TM=4 multi-token GEMV (m in 2..=4). `acts`: m SoA triples;
+/// `ys`: m output slices. Bit-identical per token to `expert_gemv_q8k`.
+pub fn expert_gemv_q8k_multi(
+    fmt: KernelFmt,
+    w: &[u8],
+    acts: &[(Vec<f32>, Vec<i8>, Vec<i16>)],
+    ys: &mut [&mut [f32]],
+    n_out: usize,
+    n_in: usize,
+) -> io::Result<()> {
+    imp::expert_gemv_q8k_multi(fmt, w, acts, ys, n_out, n_in)
+}
+
 /// N3-2 Step 2: dense Q6_K/Q5_K GEMV with Q8_K activations (GGUF indices
 /// 14/13). `w`/`act_d`/`act_qs`/`act_bsums` as in `expert_gemv_q8k`; the
 /// block size derives from `fmt` (Q6_K=210, Q5_K=176). Bit-identical to
@@ -107,6 +120,18 @@ mod imp {
             y: *mut f32,
             n_out: usize,
             n_in: usize,
+        ) -> i32;
+        fn bn_q8k_expert_gemv_multi(
+            fmt: i32,
+            w: *const u8,
+            w_len: usize,
+            acts_d: *const f32,
+            acts_qs: *const i8,
+            acts_bsums: *const i16,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+            m: i32,
         ) -> i32;
         fn bn_q8k_dense_gemv(
             fmt: i32,
@@ -224,6 +249,82 @@ mod imp {
         };
         if rc != 0 {
             return Err(last_error());
+        }
+        Ok(())
+    }
+
+    /// TM=4 multi-token GEMV: `acts` is m (2..=4) SoA triples, token-major;
+    /// `ys` is m output slices of length n_out. Bit-identical per token.
+    pub fn expert_gemv_q8k_multi(
+        fmt: KernelFmt,
+        w: &[u8],
+        acts: &[(Vec<f32>, Vec<i8>, Vec<i16>)],
+        ys: &mut [&mut [f32]],
+        n_out: usize,
+        n_in: usize,
+    ) -> io::Result<()> {
+        if acts.len() < 2 || acts.len() > 4 || ys.len() != acts.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multi gemv: m must be 2..=4",
+            ));
+        }
+        let nblk = n_in / 256;
+        if !n_in.is_multiple_of(256) || n_out == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multi gemv: bad geometry",
+            ));
+        }
+        let mut all_d: Vec<f32> = Vec::with_capacity(acts.len() * nblk);
+        let mut all_qs: Vec<i8> = Vec::with_capacity(acts.len() * nblk * 256);
+        let mut all_bs: Vec<i16> = Vec::with_capacity(acts.len() * nblk * 16);
+        for (d, qs, bs) in acts {
+            if d.len() != nblk || qs.len() != nblk * 256 || bs.len() != nblk * 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multi gemv: act shape mismatch",
+                ));
+            }
+            all_d.extend_from_slice(d);
+            all_qs.extend_from_slice(qs);
+            all_bs.extend_from_slice(bs);
+        }
+        if ys.iter().any(|y| y.len() != n_out) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multi gemv: y shape mismatch",
+            ));
+        }
+        let row_bytes = nblk * fmt.block_bytes();
+        if w.len() != n_out * row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multi gemv: w shape mismatch",
+            ));
+        }
+        // SAFETY: caller-owned slices outlive the call; lengths validated.
+        // The C kernel writes one contiguous [m][n_out] buffer.
+        let mut flat = vec![0.0f32; acts.len() * n_out];
+        let rc = unsafe {
+            bn_q8k_expert_gemv_multi(
+                fmt.as_i32(),
+                w.as_ptr(),
+                w.len(),
+                all_d.as_ptr(),
+                all_qs.as_ptr(),
+                all_bs.as_ptr(),
+                flat.as_mut_ptr(),
+                n_out,
+                n_in,
+                acts.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        for (t, y) in ys.iter_mut().enumerate() {
+            y.copy_from_slice(&flat[t * n_out..(t + 1) * n_out]);
         }
         Ok(())
     }
@@ -366,6 +467,20 @@ mod imp {
         _act_qs: &[i8],
         _act_bsums: &[i16],
         _y: &mut [f32],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Q8_K VNNI/VBMI kernel lib not built; use the scalar path",
+        ))
+    }
+
+    pub fn expert_gemv_q8k_multi(
+        _fmt: KernelFmt,
+        _w: &[u8],
+        _acts: &[(Vec<f32>, Vec<i8>, Vec<i16>)],
+        _ys: &mut [&mut [f32]],
+        _n_out: usize,
+        _n_in: usize,
     ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
