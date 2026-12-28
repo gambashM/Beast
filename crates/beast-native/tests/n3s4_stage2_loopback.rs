@@ -30,6 +30,7 @@ fn sample_hca() -> HcaState {
         comp_dim: 640,
         topk32: (0..512u32).map(|i| 511 - i).collect(),
         cand: vec![0, 7, 63],
+        per_token: Vec::new(),
     }
 }
 

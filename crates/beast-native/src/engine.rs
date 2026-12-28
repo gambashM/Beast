@@ -2108,6 +2108,16 @@ pub struct Stage2Payload {
     pub pre_prev: [f32; 4],
 }
 
+/// Convert a single-token capture to a batched-ship payload.
+pub fn to_batch_payload(p: &Stage2Payload) -> crate::stage2_client::BatchPayload {
+    crate::stage2_client::BatchPayload {
+        hidden: p.hidden.clone(),
+        hc_residual: p.hc_residual.clone(),
+        hca: p.hca.clone(),
+        pre_prev: p.pre_prev,
+    }
+}
+
 /// Split-forward mode for `run_forward_at_inner_ex`: ship to a live
 /// Stage-2 client, or capture the payload for the bisect diagnostic.
 enum Split<'a> {

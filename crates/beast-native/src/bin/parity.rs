@@ -975,43 +975,54 @@ fn replay2_stage2(
     let mut inter_step_ms: Vec<f64> = Vec::new();
     let mut t_decode: Option<std::time::Instant> = None;
     // Prompt: `--prefill-chunk` > 1 computes Stage-1 in batched chunks
-    // (forward_stage1_batch) and ships each captured payload nt=1 on
-    // the wire; chunk == 1 is the legacy per-token path.
+    // (forward_stage1_batch) and ships ONE BMT1 batch frame per chunk
+    // (FLAG_RETURN_ALL_LOGITS=0; only the last token's record returns).
+    // chunk == 1 (or single-token prompt) is the legacy nt=1 path.
     let chunk = prefill_chunk.max(1);
     let t_prompt = std::time::Instant::now();
-    if chunk > 1 {
+    if chunk > 1 && prompt_len > 1 {
         let mut start = 0usize;
         while start < prompt_len {
             let end = (start + chunk).min(prompt_len);
+            let t_stage1 = std::time::Instant::now();
             let payloads =
                 match eng.forward_stage1_batch(backend, &tokens[start..end], start, start_layer) {
                     Ok(p) => p,
                     Err(e) => return report_err(&e),
                 };
-            for (i, payload) in payloads.into_iter().enumerate() {
-                let pos = start + i;
-                let result = client.step_with_pre_prev(
-                    &payload.hidden,
-                    Some(&payload.hc_residual),
-                    Some(&payload.hca),
-                    pos,
-                    Some(&payload.pre_prev),
-                );
-                last_step_returned = Some(std::time::Instant::now());
-                match result {
-                    Ok(r) => {
-                        if pos + 1 == prompt_len {
-                            if r.full_logits.is_some() {
-                                first_full_logits = r.full_logits.clone();
-                            }
-                            pending = Some(r);
-                            t_decode = Some(std::time::Instant::now());
+            let stage1_ms = t_stage1.elapsed().as_secs_f64() * 1e3;
+            let batch: Vec<beast_native::stage2_client::BatchPayload> = payloads
+                .iter()
+                .map(beast_native::engine::to_batch_payload)
+                .collect();
+            let m = batch.len();
+            match client.step_batch(&batch, start, false) {
+                Ok(resp) => {
+                    let last = resp
+                        .responses
+                        .into_iter()
+                        .next_back()
+                        .expect("batch response");
+                    eprintln!(
+                        "stage2: prefill chunk start={start} m={m} stage1_ms={stage1_ms:.3} lan_rtt_ms={:.3} stage2_compute_ms={:.3} stage2_serialize_ms={:.3} total_ms={:.3} token={}",
+                        resp.rtt_us as f64 / 1e3,
+                        last.t_compute_us as f64 / 1e3,
+                        last.t_serialize_us as f64 / 1e3,
+                        stage1_ms + resp.rtt_us as f64 / 1e3,
+                        last.selected_token,
+                    );
+                    last_step_returned = Some(std::time::Instant::now());
+                    if end == prompt_len {
+                        if last.full_logits.is_some() {
+                            first_full_logits = last.full_logits.clone();
                         }
+                        pending = Some(last);
+                        t_decode = Some(std::time::Instant::now());
                     }
-                    Err(e) => {
-                        eprintln!("beast-native-parity: stage2 ship pos {pos}: {e}");
-                        return 2;
-                    }
+                }
+                Err(e) => {
+                    eprintln!("beast-native-parity: stage2 batch ship start={start} m={m}: {e}");
+                    return 2;
                 }
             }
             start = end;
@@ -1101,11 +1112,17 @@ fn replay2_stage2(
     if let Some(t0) = t_decode {
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let n = gen_ids.len().max(1) as f64;
+        // Decode forward passes = generated tokens minus the pending
+        // prefill response (its step already ran during prefill).
+        let passes = gen_ids.len().saturating_sub(1).max(1) as f64;
         eprintln!(
-            "stage2: decode wall-clock {wall_ms:.1} ms over {} generated token(s) = {:.1} ms/tok ({:.3} tok/s); inter_step_ms={inter_step_ms:?}",
+            "stage2: decode wall-clock {wall_ms:.1} ms over {} generated token(s) = {:.1} ms/tok ({:.3} TG tok/s); decode forward passes {} = {:.1} ms/pass ({:.3} tok/s); inter_step_ms={inter_step_ms:?}",
             gen_ids.len(),
             wall_ms / n,
             1000.0 / (wall_ms / n),
+            gen_ids.len().saturating_sub(1),
+            wall_ms / passes,
+            1000.0 / (wall_ms / passes),
         );
     }
     if let Some(full) = &first_full_logits {

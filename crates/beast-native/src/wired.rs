@@ -520,6 +520,7 @@ impl WiredBackend {
             comp_dim,
             topk32,
             cand,
+            per_token: Vec::new(),
         }))
     }
 
