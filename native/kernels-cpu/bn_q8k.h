@@ -109,6 +109,29 @@ int bn_q8k_expert_gemv_multi(int fmt, const uint8_t *w, size_t w_len,
                              const int16_t *acts_bsums,
                              float *y, size_t n_out, size_t n_in, int m);
 
+/* Pass 3F relaxed-fold dequant-once tile + vertical AVX-512 FP32 GEMM.
+ * FP32 activations (no Q8_K activation quantization), dequantized weights.
+ * Returns 0 on success, -1 on invalid input / unsupported geometry.
+ * Relaxed: FMA reordering vs the bit-exact TM=8 kernel, so outputs are
+ * only required to meet cos >= 0.9999 / rel_l2 < 1e-3 vs the m==1 path.
+ * Geometry: n_in multiple of 256, n_out multiple of 32, m >= 1. */
+int bn_q8k_gemm_dequant(int fmt, const uint8_t *w, size_t w_len,
+                        const float *acts, float *y,
+                        size_t n_out, size_t n_in, int m);
+
+/* CPUID probe for the Pass 3F FP32 GEMM: AVX512F + OS ZMM state only. */
+int bn_q8k_have_avx512f(void);
+
+/* Pass 3F BF16 dpbf16 GEMM: same geometry as bn_q8k_gemm_dequant except
+ * n_out need not be a multiple of 32. BF16 weights + activations
+ * (relaxed numerics; cos/rel_l2 gate vs the m==1 path). */
+int bn_q8k_gemm_bf16(int fmt, const uint8_t *w, size_t w_len,
+                     const float *acts, float *y,
+                     size_t n_out, size_t n_in, int m);
+
+/* CPUID probe for the Pass 3F BF16 GEMM: AVX512F + AVX512_BF16 + ZMM. */
+int bn_q8k_have_avx512_bf16(void);
+
 /* ---- N3-2 Step 2: dense Q6_K (14) / Q5_K (13) GEMV, Q8_K activations ----
  * Same contract as bn_q8k_expert_gemv but for the dense formats: `fmt` must
  * be 13 or 14; `act_d`/`act_qs`/`act_bsums` are the Q8_K activation of x

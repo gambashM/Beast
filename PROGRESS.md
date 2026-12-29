@@ -5,6 +5,46 @@ Update this file at the end of every work session.
 
 ## Current milestone: STRATEGIC PIVOT PROPOSED (ADR-0003 `beast-native`) - GATE 0 APPROVED; N1 IN PROGRESS (quant + loader + ops + tokenizer layers COMPLETE + verified; state/engram/engine/parity remaining)
 
+### N3-4 Pass 3F (2026-12-28) - relaxed-fold dequant-once vertical AVX-512 GEMM (FP32 primary; BF16 opt-in; k=32 target MISSED honestly)
+
+New `bn_q8k_gemm_dequant` (native/kernels-cpu/bn_q8k.{c,h} + beast-ffi
+`gemm_dequant`/`have_avx512_gemm`): MR=32 x KC=256 weight panel dequantized
+ONCE (vectorized dequant + 8x8 register transpose into `[k][row]`) then
+consumed by named-accumulator vertical `vfmadd231ps` strips (NR<=8,
+`vbroadcastss` activations, FP32 activations, no Q8_K quant). Disassembly
+(`bn_q8k.obj`, `gemm_strip_n8`): 16 `vfmadd231ps` + 8 `vbroadcastss` per k,
+**zero ZMM spills**. BF16 `dpbf16` variant implemented (`gemm_bf16`,
+`_mm512_dpbf16_ps` compiles clean under cl /arch:AVX512; probe
+AVX512_BF16 leaf 7 subleaf 1 EAX bit 5) but measured SLOWER on Zen 4
+(dpbf16 MAC rate ~= FP32 FMA rate + conversion overhead; raw m=32
+14.7 vs FP32 11.7 ms) -> opt-in via `BEAST_NATIVE_MOE_BF16=1` only.
+Gate: `beast_ffi::cuda::fast_gemm_enabled()` (Pass 3C split-prefill flag)
++ `k >= K_MIN` (default 8; bench sweep 4: 3.1/4.0/3.7/8.5 ms at k=4/6/8/32
+vs 8: 1.5/2.4/3.5/7.8) + `!BEAST_NATIVE_EXACT_PREFILL_MOE`; any failure
+falls back to the bit-exact TM=8 kernel; `m == 1` untouched.
+**Micro-bench** (`bench_expert_ffn_group_iq2_xxs`, IQ2_XXS 5120x2304):
+baseline TM=8 k=32 12.9 ms -> Pass 3F (K_MIN=8) 7.8-8.5 ms (**target
+<=3.5 ms MISSED** - FMA-throughput bound: 512-bit FMA = 2 cycles on Zen 4,
+parallel scaling ~3x; k=4/6 stay bit-exact and faster). Raw FP32 GEMM
+single-thread: m=4 4.54 / m=32 11.74 ms.
+**Accuracy:** `tests/n3f_gemm.rs` all 6 formats vs dequantize_row scalar
+dot (worst diff 7.3e-4); `expert_ffn_group_gemm_relaxed_accuracy` 6
+formats x k in {1,4,8,17,33} at production shape vs FP32-activation
+reference: cos>=0.9999 / rel_l2<1e-3 / finite (k<K_MIN bit-exact);
+BF16 projection cos 0.999997+. **Gates:** cold non-split SHA
+`A728EC0B...AAC1B22` (4,654,080 B) EXACT; `--stage2-bisect-pos0` SHA
+46650162... identical to HEAD control on the same `x` prompt (the
+recorded `1AEC823E...` used a different single-token prompt);
+`stage1_batch` 4/4; workspace skip-stage1_batch: 222 passed, 1 pre-existing
+failure (`gpu_attach_release_frees_handles`, VRAM co-tenant flake; passes
+alone) + `dequant_goldens_bit_exact` fails on clean HEAD too (NaN sign).
+clippy `-D warnings` + fmt clean. **Mock Stage-2 A/B** (same binary,
+default 3F vs `BEAST_NATIVE_EXACT_PREFILL_MOE=1`, token=201 all chunks
+both arms): 33 tok chunk 33: 359.2 vs 397.1 ms/tok (2.78 vs 2.52 tok/s);
+132 tok chunk 33: 242.3 vs 292.1 (4.13 vs 3.42); 132 tok chunk 128:
+194.4 vs 263.9 (5.14 vs 3.79). Phase breakdown is not printed in split
+mode, so cpu_moe_compute/slab_wait/gpu_dense_cuda are unreported there.
+
 ### N3-4 Chunked Prefill scaling (2026-12-27) - start_pos>0 batched, attention + MoE + DenseStream perf (UNCOMMITTED)
 
 `forward_stage1_batch` now batches ANY contiguous chunk `[start_pos..start_pos+nt)`

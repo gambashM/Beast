@@ -49,8 +49,8 @@ pub use kernels::{expert_gemv, expert_mgemm, have_avx512, KernelFmt};
 // lacks VBMI+VNNI (a STRICTER probe than have_avx512).
 mod kernels_q8k;
 pub use kernels_q8k::{
-    dense_gemv_q8_0, dense_gemv_q8k_act, expert_gemv_q8k, expert_gemv_q8k_multi,
-    have_q8k_vbmi_vnni, pin_q8k_worker,
+    dense_gemv_q8_0, dense_gemv_q8k_act, expert_gemv_q8k, expert_gemv_q8k_multi, gemm_bf16,
+    gemm_dequant, have_avx512_bf16, have_avx512_gemm, have_q8k_vbmi_vnni, pin_q8k_worker,
 };
 
 // N2-2 Step 1: the RTX 2070 sm_75 dense quant-GEMV pack (native/cuda-sm75).

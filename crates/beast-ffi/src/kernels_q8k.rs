@@ -78,6 +78,45 @@ pub fn expert_gemv_q8k_multi(
     imp::expert_gemv_q8k_multi(fmt, w, acts, ys, n_out, n_in)
 }
 
+/// Pass 3F relaxed-fold dequant-once vertical AVX-512 FP32 GEMM.
+/// `w`: `n_out` rows x `n_in` cols (n_in multiple of 256, n_out multiple
+/// of 32). `xs`: `m` FP32 activation rows, token-major. `ys`: `m` output
+/// slices of length `n_out`. Relaxed numerics (FMA reorder): callers must
+/// meet cos >= 0.9999 / rel_l2 < 1e-3 vs the bit-exact path.
+pub fn gemm_dequant(
+    fmt: KernelFmt,
+    w: &[u8],
+    xs: &[&[f32]],
+    ys: &mut [&mut [f32]],
+    n_out: usize,
+    n_in: usize,
+) -> io::Result<()> {
+    imp::gemm_dequant(fmt, w, xs, ys, n_out, n_in)
+}
+
+/// True when this CPU+OS can run the Pass 3F FP32 GEMM (AVX512F + ZMM).
+pub fn have_avx512_gemm() -> bool {
+    imp::have_avx512_gemm()
+}
+
+/// Pass 3F BF16 `dpbf16` GEMM: same inputs as `gemm_dequant` but
+/// n_out need not be a multiple of 32. BF16 weights + activations.
+pub fn gemm_bf16(
+    fmt: KernelFmt,
+    w: &[u8],
+    xs: &[&[f32]],
+    ys: &mut [&mut [f32]],
+    n_out: usize,
+    n_in: usize,
+) -> io::Result<()> {
+    imp::gemm_bf16(fmt, w, xs, ys, n_out, n_in)
+}
+
+/// True when this CPU+OS can run the Pass 3F BF16 GEMM (AVX512_BF16).
+pub fn have_avx512_bf16() -> bool {
+    imp::have_avx512_bf16()
+}
+
 /// N3-2 Step 2: dense Q6_K/Q5_K GEMV with Q8_K activations (GGUF indices
 /// 14/13). `w`/`act_d`/`act_qs`/`act_bsums` as in `expert_gemv_q8k`; the
 /// block size derives from `fmt` (Q6_K=210, Q5_K=176). Bit-identical to
@@ -133,6 +172,28 @@ mod imp {
             n_in: usize,
             m: i32,
         ) -> i32;
+        fn bn_q8k_gemm_dequant(
+            fmt: i32,
+            w: *const u8,
+            w_len: usize,
+            acts: *const f32,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+            m: i32,
+        ) -> i32;
+        fn bn_q8k_have_avx512f() -> i32;
+        fn bn_q8k_gemm_bf16(
+            fmt: i32,
+            w: *const u8,
+            w_len: usize,
+            acts: *const f32,
+            y: *mut f32,
+            n_out: usize,
+            n_in: usize,
+            m: i32,
+        ) -> i32;
+        fn bn_q8k_have_avx512_bf16() -> i32;
         fn bn_q8k_dense_gemv(
             fmt: i32,
             w: *const u8,
@@ -329,6 +390,131 @@ mod imp {
         Ok(())
     }
 
+    pub fn have_avx512_gemm() -> bool {
+        // SAFETY: no args; returns a constant probe result.
+        unsafe { bn_q8k_have_avx512f() != 0 }
+    }
+
+    pub fn have_avx512_bf16() -> bool {
+        // SAFETY: no args; returns a constant probe result.
+        unsafe { bn_q8k_have_avx512_bf16() != 0 }
+    }
+
+    pub fn gemm_bf16(
+        fmt: KernelFmt,
+        w: &[u8],
+        xs: &[&[f32]],
+        ys: &mut [&mut [f32]],
+        n_out: usize,
+        n_in: usize,
+    ) -> io::Result<()> {
+        if xs.is_empty() || ys.len() != xs.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_bf16: xs/ys empty or length mismatch",
+            ));
+        }
+        if n_in == 0 || !n_in.is_multiple_of(256) || n_out == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_bf16: n_in must be a multiple of 256",
+            ));
+        }
+        if xs.iter().any(|x| x.len() != n_in) || ys.iter().any(|y| y.len() != n_out) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_bf16: activation/output length mismatch",
+            ));
+        }
+        let row_bytes = (n_in / 256) * fmt.block_bytes();
+        if w.len() != n_out * row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_bf16: w length mismatch",
+            ));
+        }
+        // SAFETY: caller-owned slices outlive the call; lengths validated.
+        let flat: Vec<f32> = xs.iter().flat_map(|x| x.iter().copied()).collect();
+        let mut flat_out = vec![0.0f32; xs.len() * n_out];
+        let rc = unsafe {
+            bn_q8k_gemm_bf16(
+                fmt.as_i32(),
+                w.as_ptr(),
+                w.len(),
+                flat.as_ptr(),
+                flat_out.as_mut_ptr(),
+                n_out,
+                n_in,
+                xs.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        for (t, y) in ys.iter_mut().enumerate() {
+            y.copy_from_slice(&flat_out[t * n_out..(t + 1) * n_out]);
+        }
+        Ok(())
+    }
+
+    pub fn gemm_dequant(
+        fmt: KernelFmt,
+        w: &[u8],
+        xs: &[&[f32]],
+        ys: &mut [&mut [f32]],
+        n_out: usize,
+        n_in: usize,
+    ) -> io::Result<()> {
+        if xs.is_empty() || ys.len() != xs.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_dequant: xs/ys empty or length mismatch",
+            ));
+        }
+        if n_in == 0 || !n_in.is_multiple_of(256) || n_out == 0 || !n_out.is_multiple_of(32) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_dequant: n_in must be a multiple of 256, n_out of 32",
+            ));
+        }
+        if xs.iter().any(|x| x.len() != n_in) || ys.iter().any(|y| y.len() != n_out) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_dequant: activation/output length mismatch",
+            ));
+        }
+        let row_bytes = (n_in / 256) * fmt.block_bytes();
+        if w.len() != n_out * row_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gemm_dequant: w length mismatch",
+            ));
+        }
+        // SAFETY: caller-owned slices outlive the call; lengths validated.
+        // The C kernel writes one contiguous [m][n_out] buffer.
+        let flat: Vec<f32> = xs.iter().flat_map(|x| x.iter().copied()).collect();
+        let mut flat_out = vec![0.0f32; xs.len() * n_out];
+        let rc = unsafe {
+            bn_q8k_gemm_dequant(
+                fmt.as_i32(),
+                w.as_ptr(),
+                w.len(),
+                flat.as_ptr(),
+                flat_out.as_mut_ptr(),
+                n_out,
+                n_in,
+                xs.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(last_error());
+        }
+        for (t, y) in ys.iter_mut().enumerate() {
+            y.copy_from_slice(&flat_out[t * n_out..(t + 1) * n_out]);
+        }
+        Ok(())
+    }
+
     fn check_q8k_act(act_d: &[f32], act_qs: &[i8], act_bsums: &[i16]) -> io::Result<usize> {
         let nblk = act_d.len();
         if nblk == 0 {
@@ -485,6 +671,42 @@ mod imp {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Q8_K VNNI/VBMI kernel lib not built; use the scalar path",
+        ))
+    }
+
+    pub fn have_avx512_gemm() -> bool {
+        false
+    }
+
+    pub fn have_avx512_bf16() -> bool {
+        false
+    }
+
+    pub fn gemm_bf16(
+        _fmt: KernelFmt,
+        _w: &[u8],
+        _xs: &[&[f32]],
+        _ys: &mut [&mut [f32]],
+        _n_out: usize,
+        _n_in: usize,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Pass 3F BF16 GEMM kernel lib not built; use the bit-exact path",
+        ))
+    }
+
+    pub fn gemm_dequant(
+        _fmt: KernelFmt,
+        _w: &[u8],
+        _xs: &[&[f32]],
+        _ys: &mut [&mut [f32]],
+        _n_out: usize,
+        _n_in: usize,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Pass 3F GEMM kernel lib not built; use the bit-exact path",
         ))
     }
 
