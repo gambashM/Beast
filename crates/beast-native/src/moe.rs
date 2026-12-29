@@ -450,14 +450,17 @@ pub fn expert_ffn(
 }
 
 /// Pass 3F K_MIN: groups with `k < K_MIN` stay on the bit-exact TM=8 path
-/// (zero tile-dequant overhead for small-k experts). Default 8 (bench
-/// sweep 2026-12-28: K_MIN=8 gives 1.5/2.4/3.5/7.8 ms at k=4/6/8/32 vs
-/// 3.1/4.0/3.7/8.5 for K_MIN=4); override with `BEAST_NATIVE_MOE_KMIN`.
+/// (zero tile-dequant overhead for small-k experts). Default 28 (crossover
+/// bench 2026-12-29, IQ2_XXS 5120x2304, GEMM vs TM=8 via
+/// BEAST_NATIVE_EXACT_PREFILL_MOE): k=8 4.6 vs 2.7, k=12 4.6 vs 4.5,
+/// k=16 5.8 vs 5.7, k=24 8.5 vs 8.5, k=28 8.1 vs 8.6, k=32 8.8 vs 9.6
+/// ms/call - GEMM only wins at k>=28); override with
+/// `BEAST_NATIVE_MOE_KMIN`.
 fn moe_kmin() -> usize {
     std::env::var("BEAST_NATIVE_MOE_KMIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
+        .unwrap_or(28)
         .max(1)
 }
 
@@ -536,8 +539,31 @@ fn proj_gemm_group(
     Ok(outs)
 }
 
+/// Expand one activation row to its Q8_K-quantized VALUES (`qs[j] * d[blk]`,
+/// the exact dequantized form of the production Q8_K activation). The
+/// Pass 3F GEMM dots dequantized weights against these values, so it
+/// reproduces the production m==1 integer dots to FMA-reorder only
+/// (~1e-6). Feeding raw FP32 activations instead deviates by the full
+/// Q8_K quantization error (up to ~8% rel on Q2_K FFN outputs) and flips
+/// routers chaotically over 33 layers (live LAN verification, 2026-12-29).
+fn quantize_act_values(x: &[f32]) -> Result<Vec<f32>, ()> {
+    let (d, qs, _bsums) = crate::quant::quantize_act_soa(x).map_err(|_| ())?;
+    if qs.len() != x.len() || d.is_empty() || !x.len().is_multiple_of(256) {
+        return Err(());
+    }
+    let mut out = vec![0.0f32; x.len()];
+    for (blk, &scale) in d.iter().enumerate() {
+        for j in 0..256 {
+            out[blk * 256 + j] = qs[blk * 256 + j] as f32 * scale;
+        }
+    }
+    Ok(out)
+}
+
 /// Pass 3F whole-FFN group attempt: gate/up/down via `proj_gemm_group`,
-/// swiglu_clamp between. Err(()) -> caller falls back to bit-exact.
+/// swiglu_clamp between. Activations are Q8_K-quantized once (see
+/// `quantize_act_values`) so the GEMM matches the m==1 path to FMA
+/// reorder. Err(()) -> caller falls back to bit-exact.
 #[allow(clippy::too_many_arguments)]
 fn expert_ffn_group_gemm(
     gate_wt: QuantType,
@@ -551,16 +577,25 @@ fn expert_ffn_group_gemm(
     n_ff: usize,
     clamp_limit: f32,
 ) -> Result<Vec<Vec<f32>>, ()> {
-    let gate_outs = proj_gemm_group(gate_w, gate_wt, xs, n_embd, n_ff)?;
-    let up_outs = proj_gemm_group(up_w, up_wt, xs, n_embd, n_ff)?;
+    let qxs: Vec<Vec<f32>> = xs
+        .iter()
+        .map(|x| quantize_act_values(x))
+        .collect::<Result<_, _>>()?;
+    let qrefs: Vec<&[f32]> = qxs.iter().map(|v| v.as_slice()).collect();
+    let gate_outs = proj_gemm_group(gate_w, gate_wt, &qrefs, n_embd, n_ff)?;
+    let up_outs = proj_gemm_group(up_w, up_wt, &qrefs, n_embd, n_ff)?;
     let mut acts2: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
     for (g, u) in gate_outs.iter().zip(up_outs.iter()) {
         let mut act = vec![0.0f32; n_ff];
         swiglu_clamp_rows(g, u, clamp_limit, &mut act);
         acts2.push(act);
     }
-    let acts2_refs: Vec<&[f32]> = acts2.iter().map(|v| v.as_slice()).collect();
-    proj_gemm_group(down_w, down_wt, &acts2_refs, n_ff, n_embd)
+    let qacts2: Vec<Vec<f32>> = acts2
+        .iter()
+        .map(|a| quantize_act_values(a))
+        .collect::<Result<_, _>>()?;
+    let qrefs2: Vec<&[f32]> = qacts2.iter().map(|v| v.as_slice()).collect();
+    proj_gemm_group(down_w, down_wt, &qrefs2, n_ff, n_embd)
 }
 
 /// One expert's UNWEIGHTED FFN for a GROUP of tokens (all routed to the
@@ -686,16 +721,18 @@ pub fn expert_ffn_group(
             .collect();
         use rayon::prelude::*;
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let use_tile = acts.len() >= 2
-            && std::env::var_os("BEAST_NATIVE_NO_MOE_TILE").is_none()
-            && std::env::var_os("BEAST_NATIVE_EXACT_PREFILL_MOE").is_none();
+        // Kill-switch separation: BEAST_NATIVE_EXACT_PREFILL_MOE disables
+        // ONLY the Pass 3F GEMM (see moe_gemm_enabled) and falls back to
+        // this bit-exact TM=8 kernel. BEAST_NATIVE_NO_MOE_TILE alone
+        // forces TM=1 (per-token gemv).
+        let use_tile = acts.len() >= 2 && std::env::var_os("BEAST_NATIVE_NO_MOE_TILE").is_none();
         ranges.par_iter().enumerate().for_each(|(ci, &(rs, rn))| {
             let mut buf = bufs[ci].lock().unwrap();
             let wslab = &w[rs * rb..(rs + rn) * rb];
             let mut ti = 0usize;
             while ti < acts.len() {
                 let take = if use_tile {
-                    (acts.len() - ti).min(4)
+                    (acts.len() - ti).min(8)
                 } else {
                     1
                 };
@@ -1456,6 +1493,56 @@ mod tests {
 
     #[test]
     #[ignore = "micro-bench: run with --ignored --nocapture"]
+    fn bench_kmin_crossover_iq2_xxs() {
+        // GEMM (K_MIN=8, fast flag on) vs bit-exact TM=8
+        // (BEAST_NATIVE_EXACT_PREFILL_MOE=1 disables only Pass 3F).
+        let _flag_guard = GEMM_FLAG_LOCK.lock().unwrap();
+        beast_ffi::cuda::set_fast_gemm_enabled(true);
+        let (n_embd, n_ff) = (5120usize, 2304usize);
+        let qt = QuantType::IQ2_XXS;
+        let mut seed = 12345u64;
+        let mut fill = |n: usize| -> Vec<u8> {
+            let mut v = vec![0u8; n];
+            for b in v.iter_mut() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (seed >> 40) as u8;
+            }
+            for blk in v.chunks_exact_mut(qt.block_bytes()) {
+                blk[0..2].copy_from_slice(&crate::quant::f32_to_fp16(0.5).to_le_bytes());
+            }
+            v
+        };
+        let gate = fill(n_ff * (n_embd / 256) * qt.block_bytes());
+        let up = fill(n_ff * (n_embd / 256) * qt.block_bytes());
+        let down = fill(n_embd * (n_ff / 256) * qt.block_bytes());
+        std::env::set_var("BEAST_NATIVE_MOE_KMIN", "8");
+        for &k in &[8usize, 12, 16, 24, 28, 32] {
+            let xs: Vec<Vec<f32>> = (0..k).map(|_| rand_f32(n_embd, &mut seed)).collect();
+            let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+            for arm in ["GEMM", "TM8"] {
+                if arm == "TM8" {
+                    std::env::set_var("BEAST_NATIVE_EXACT_PREFILL_MOE", "1");
+                } else {
+                    std::env::remove_var("BEAST_NATIVE_EXACT_PREFILL_MOE");
+                }
+                let _ = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..5 {
+                    let _ = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+                eprintln!("crossover k={k} {arm}: {ms:.1} ms/call");
+            }
+        }
+        std::env::remove_var("BEAST_NATIVE_MOE_KMIN");
+        std::env::remove_var("BEAST_NATIVE_EXACT_PREFILL_MOE");
+        beast_ffi::cuda::set_fast_gemm_enabled(false);
+    }
+
+    #[test]
+    #[ignore = "micro-bench: run with --ignored --nocapture"]
     fn bench_kmin_sweep_iq2_xxs() {
         let _flag_guard = GEMM_FLAG_LOCK.lock().unwrap();
         beast_ffi::cuda::set_fast_gemm_enabled(true);
@@ -1496,15 +1583,11 @@ mod tests {
         beast_ffi::cuda::set_fast_gemm_enabled(false);
     }
 
-    /// Pass 3F relaxed GEMM vs FP32-activation reference: all 6 kernel
+    /// Pass 3F GEMM vs production m==1 `expert_ffn`: all 6 kernel
     /// formats x k in {1,4,8,17,33} at production shape (5120 x 2304).
-    /// The reference dequantizes weights (dequantize_row) and dots in
-    /// FP32 - the same math the GEMM computes, so this isolates GEMM
-    /// error (FMA reorder only): cos>=0.9999 / rel_l2<1e-3 / finite.
-    /// k<K_MIN must stay bit-exact vs the m==1 Q8_K path. A loose
-    /// cos>=0.999 check vs the Q8_K expert_ffn documents the separate
-    /// activation-quantization gap (by design: the GEMM consumes FP32
-    /// activations, no Q8_K quant).
+    /// The GEMM consumes Q8_K-quantized activation values, so it must
+    /// match the m==1 path to FMA-reorder only: cos>=0.9999 /
+    /// rel_l2<5e-3 / finite. k<K_MIN must stay bit-exact.
     #[test]
     fn expert_ffn_group_gemm_relaxed_accuracy() {
         let _flag_guard = GEMM_FLAG_LOCK.lock().unwrap();
@@ -1533,44 +1616,6 @@ mod tests {
                     })
                     .collect()
             }
-            fn proj_fp32_ref(
-                qt: QuantType,
-                w: &[u8],
-                n_out: usize,
-                n_in: usize,
-                x: &[f32],
-            ) -> Vec<f32> {
-                let rb = n_in / 256 * qt.block_bytes();
-                let mut deq = vec![0.0f32; n_in];
-                let mut out = vec![0.0f32; n_out];
-                for r in 0..n_out {
-                    crate::quant::dequantize_row(qt, &w[r * rb..(r + 1) * rb], &mut deq).unwrap();
-                    let mut sum = 0.0f32;
-                    for (a, b) in deq.iter().zip(x.iter()) {
-                        sum += a * b;
-                    }
-                    out[r] = sum;
-                }
-                out
-            }
-            #[allow(clippy::too_many_arguments)]
-            fn ffn_fp32_ref(
-                gate_wt: QuantType,
-                gate_w: &[u8],
-                up_wt: QuantType,
-                up_w: &[u8],
-                down_wt: QuantType,
-                down_w: &[u8],
-                x: &[f32],
-                n_ff: usize,
-                n_embd: usize,
-            ) -> Vec<f32> {
-                let g = proj_fp32_ref(gate_wt, gate_w, n_ff, n_embd, x);
-                let u = proj_fp32_ref(up_wt, up_w, n_ff, n_embd, x);
-                let mut act = vec![0.0f32; n_ff];
-                swiglu_clamp_rows(&g, &u, 10.0, &mut act);
-                proj_fp32_ref(down_wt, down_w, n_embd, n_ff, &act)
-            }
             let (n_embd, n_ff) = (5120usize, 2304usize);
             for qt in [
                 QuantType::IQ2_S,
@@ -1598,7 +1643,10 @@ mod tests {
                             let want = expert_ffn(qt, &gate, qt, &up, qt, &down, x, 10.0).unwrap();
                             assert_eq!(got, &want, "{qt:?} k={k} must be bit-exact");
                         } else {
-                            let want = ffn_fp32_ref(qt, &gate, qt, &up, qt, &down, x, n_ff, n_embd);
+                            // GEMM consumes Q8_K-quantized activation
+                            // values, so it must match the production
+                            // m==1 Q8_K path to FMA-reorder only.
+                            let want = expert_ffn(qt, &gate, qt, &up, qt, &down, x, 10.0).unwrap();
                             let (mut dot, mut gn, mut wn) = (0.0f64, 0.0f64, 0.0f64);
                             let mut err = 0.0f64;
                             for (&a, &b) in got.iter().zip(want.iter()) {
@@ -1610,17 +1658,7 @@ mod tests {
                             let cos = dot / (gn.sqrt() * wn.sqrt()).max(1e-30);
                             let rel = err.sqrt() / wn.sqrt().max(1e-30);
                             assert!(cos >= 0.9999, "{qt:?} k={k} cos {cos} < 0.9999");
-                            assert!(rel < 1e-3, "{qt:?} k={k} rel_l2 {rel} >= 1e-3");
-                            // Loose sanity vs the Q8_K m==1 exact path.
-                            let q8 = expert_ffn(qt, &gate, qt, &up, qt, &down, x, 10.0).unwrap();
-                            let (mut d2, mut g2, mut w2) = (0.0f64, 0.0f64, 0.0f64);
-                            for (&a, &b) in got.iter().zip(q8.iter()) {
-                                d2 += a as f64 * b as f64;
-                                g2 += (a as f64) * (a as f64);
-                                w2 += (b as f64) * (b as f64);
-                            }
-                            let cos_q8 = d2 / (g2.sqrt() * w2.sqrt()).max(1e-30);
-                            assert!(cos_q8 >= 0.999, "{qt:?} k={k} cos vs Q8_K exact {cos_q8}");
+                            assert!(rel < 5e-3, "{qt:?} k={k} rel_l2 {rel} >= 5e-3");
                         }
                     }
                 }

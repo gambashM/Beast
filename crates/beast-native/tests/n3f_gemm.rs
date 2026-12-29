@@ -192,6 +192,221 @@ fn bench_gemm_bf16_raw() {
     }
 }
 
+/// Direct parity: bn_q8k_gemm_dequant vs production bit-exact m==1
+/// bn_q8k_expert_gemv (via quantize_act_soa), all 6 formats, both
+/// production shapes, k in {8,9,12,15,16,17,32,33}. GEMM consumes FP32
+/// activations, production quantizes to Q8_K first, so tolerance is
+/// quantization-level (cos >= 0.9995), not bit-exact.
+#[test]
+fn gemm_dequant_matches_production_m1() {
+    if !beast_ffi::have_avx512_gemm() || !beast_ffi::have_q8k_vbmi_vnni() {
+        eprintln!("skip: AVX512 GEMM / VBMI+VNNI unavailable");
+        return;
+    }
+    fn bound_scales(qt: QuantType, w: &mut [u8], d: f32) {
+        let bb = qt.block_bytes();
+        let d_bits = beast_native::quant::f32_to_fp16(d).to_le_bytes();
+        let dmin_bits = beast_native::quant::f32_to_fp16(d / 2.0).to_le_bytes();
+        for blk in w.chunks_exact_mut(bb) {
+            if qt == QuantType::Q2_K {
+                blk[80..82].copy_from_slice(&d_bits);
+                blk[82..84].copy_from_slice(&dmin_bits);
+            } else {
+                blk[0..2].copy_from_slice(&d_bits);
+            }
+        }
+    }
+    for (n_out, n_in) in [(2304usize, 5120usize), (5120, 2304)] {
+        for qt in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ1_S,
+            QuantType::Q2_K,
+        ] {
+            let fmt = KernelFmt::from_quant_index(qt as i32).unwrap();
+            for &k in &[8usize, 9, 12, 15, 16, 17, 32, 33] {
+                let mut seed = 1000u64 + qt as u64 * 1000 + k as u64;
+                let mut w = fill(&mut seed, n_out * (n_in / 256) * qt.block_bytes());
+                bound_scales(qt, &mut w, 0.5);
+                let xs: Vec<Vec<f32>> = (0..k)
+                    .map(|_| (0..n_in).map(|_| prand(&mut seed)).collect())
+                    .collect();
+                let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+                let mut ys: Vec<Vec<f32>> = vec![vec![0.0; n_out]; k];
+                let mut yrefs: Vec<&mut [f32]> = ys.iter_mut().map(|v| &mut v[..]).collect();
+                beast_ffi::gemm_dequant(fmt, &w, &refs, &mut yrefs, n_out, n_in)
+                    .expect("gemm_dequant");
+                for (t, x) in xs.iter().enumerate() {
+                    let act = beast_native::quant::quantize_act_soa(x).unwrap();
+                    let mut want = vec![0.0f32; n_out];
+                    beast_ffi::expert_gemv_q8k(fmt, &w, &act.0, &act.1, &act.2, &mut want)
+                        .expect("production m==1 gemv");
+                    let (mut dot, mut gn, mut wn) = (0.0f64, 0.0f64, 0.0f64);
+                    let mut err = 0.0f64;
+                    let mut worst = 0.0f32;
+                    for (&a, &b) in ys[t].iter().zip(want.iter()) {
+                        assert!(a.is_finite());
+                        dot += a as f64 * b as f64;
+                        gn += (a as f64) * (a as f64);
+                        wn += (b as f64) * (b as f64);
+                        err += ((a - b) as f64).powi(2);
+                        worst = worst.max((a - b).abs());
+                    }
+                    let cos = dot / (gn.sqrt() * wn.sqrt()).max(1e-30);
+                    let rel = err.sqrt() / wn.sqrt().max(1e-30);
+                    assert!(
+                        cos >= 0.9995,
+                        "{qt:?} {n_out}x{n_in} k={k} t={t}: cos {cos} < 0.9995 (rel {rel}, worst_abs {worst})"
+                    );
+                    assert!(
+                        rel < 1e-2,
+                        "{qt:?} {n_out}x{n_in} k={k} t={t}: rel_l2 {rel}"
+                    );
+                }
+            }
+        }
+        eprintln!("shape {n_out}x{n_in}: all formats/k ok");
+    }
+}
+
+static FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// FFN-level parity: expert_ffn_group (Pass 3F enabled) vs production
+/// per-token expert_ffn (m==1 Q8_K path), all 6 formats, production
+/// shapes, k in {8,9,12,15,16,17,32,33}. Prints cos/rel per case.
+#[test]
+fn ffn_group_gemm_matches_expert_ffn() {
+    use beast_native::moe::{expert_ffn, expert_ffn_group};
+    let _guard = FLAG_LOCK.lock().unwrap();
+    beast_ffi::cuda::set_fast_gemm_enabled(true);
+    std::env::set_var("BEAST_NATIVE_MOE_KMIN", "8");
+    let result = std::panic::catch_unwind(|| {
+        fn bound_scales(qt: QuantType, w: &mut [u8], d: f32) {
+            let bb = qt.block_bytes();
+            let d_bits = beast_native::quant::f32_to_fp16(d).to_le_bytes();
+            let dmin_bits = beast_native::quant::f32_to_fp16(d / 2.0).to_le_bytes();
+            for blk in w.chunks_exact_mut(bb) {
+                if qt == QuantType::Q2_K {
+                    blk[80..82].copy_from_slice(&d_bits);
+                    blk[82..84].copy_from_slice(&dmin_bits);
+                } else {
+                    blk[0..2].copy_from_slice(&d_bits);
+                }
+            }
+        }
+        let (n_embd, n_ff) = (5120usize, 2304usize);
+        for qt in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_S,
+            QuantType::IQ3_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ1_S,
+            QuantType::Q2_K,
+        ] {
+            for &k in &[8usize, 9, 12, 15, 16, 17, 32, 33] {
+                let mut seed = 777u64 + qt as u64 * 1000 + k as u64;
+                let mut gate = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());
+                let mut up = fill(&mut seed, n_ff * (n_embd / 256) * qt.block_bytes());
+                let mut down = fill(&mut seed, n_embd * (n_ff / 256) * qt.block_bytes());
+                bound_scales(qt, &mut gate, 0.01);
+                bound_scales(qt, &mut up, 0.01);
+                bound_scales(qt, &mut down, 0.01);
+                let xs: Vec<Vec<f32>> = (0..k)
+                    .map(|_| (0..n_embd).map(|_| prand(&mut seed)).collect())
+                    .collect();
+                let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+                let grouped = expert_ffn_group(qt, &gate, qt, &up, qt, &down, &refs, 10.0).unwrap();
+                for (t, (got, x)) in grouped.iter().zip(xs.iter()).enumerate() {
+                    let want = expert_ffn(qt, &gate, qt, &up, qt, &down, x, 10.0).unwrap();
+                    let (mut dot, mut gn, mut wn) = (0.0f64, 0.0f64, 0.0f64);
+                    let mut err = 0.0f64;
+                    for (&a, &b) in got.iter().zip(want.iter()) {
+                        dot += a as f64 * b as f64;
+                        gn += (a as f64) * (a as f64);
+                        wn += (b as f64) * (b as f64);
+                        err += ((a - b) as f64).powi(2);
+                    }
+                    let cos = dot / (gn.sqrt() * wn.sqrt()).max(1e-30);
+                    let rel = err.sqrt() / wn.sqrt().max(1e-30);
+                    eprintln!("{qt:?} k={k} t={t}: cos={cos:.6} rel={rel:.6}");
+                    assert!(cos >= 0.9995, "{qt:?} k={k} t={t} cos {cos}");
+                    assert!(rel < 5e-3, "{qt:?} k={k} t={t} rel {rel}");
+                }
+            }
+        }
+    });
+    beast_ffi::cuda::set_fast_gemm_enabled(false);
+    result.unwrap();
+}
+
+/// Mixed-format FFN parity (real census pattern: gate/up one format,
+/// down another), production shapes, k in {8, 9, 16, 17, 32, 33}.
+#[test]
+fn ffn_group_gemm_mixed_formats_matches_expert_ffn() {
+    use beast_native::moe::{expert_ffn, expert_ffn_group};
+    let _guard = FLAG_LOCK.lock().unwrap();
+    beast_ffi::cuda::set_fast_gemm_enabled(true);
+    std::env::set_var("BEAST_NATIVE_MOE_KMIN", "8");
+    let result = std::panic::catch_unwind(|| {
+        fn bound_scales(qt: QuantType, w: &mut [u8], d: f32) {
+            let bb = qt.block_bytes();
+            let d_bits = beast_native::quant::f32_to_fp16(d).to_le_bytes();
+            let dmin_bits = beast_native::quant::f32_to_fp16(d / 2.0).to_le_bytes();
+            for blk in w.chunks_exact_mut(bb) {
+                if qt == QuantType::Q2_K {
+                    blk[80..82].copy_from_slice(&d_bits);
+                    blk[82..84].copy_from_slice(&dmin_bits);
+                } else {
+                    blk[0..2].copy_from_slice(&d_bits);
+                }
+            }
+        }
+        let (n_embd, n_ff) = (5120usize, 2304usize);
+        let pairs: [(QuantType, QuantType); 4] = [
+            (QuantType::IQ2_S, QuantType::IQ2_XXS),
+            (QuantType::IQ1_S, QuantType::IQ2_XS),
+            (QuantType::IQ2_XXS, QuantType::IQ2_S),
+            (QuantType::IQ3_XXS, QuantType::IQ2_S),
+        ];
+        for (gu, dn) in pairs {
+            for &k in &[8usize, 9, 16, 17, 32, 33] {
+                let mut seed = 4242u64 + gu as u64 * 7919 + dn as u64 * 104729 + k as u64;
+                let mut gate = fill(&mut seed, n_ff * (n_embd / 256) * gu.block_bytes());
+                let mut up = fill(&mut seed, n_ff * (n_embd / 256) * gu.block_bytes());
+                let mut down = fill(&mut seed, n_embd * (n_ff / 256) * dn.block_bytes());
+                bound_scales(gu, &mut gate, 0.01);
+                bound_scales(gu, &mut up, 0.01);
+                bound_scales(dn, &mut down, 0.01);
+                let xs: Vec<Vec<f32>> = (0..k)
+                    .map(|_| (0..n_embd).map(|_| prand(&mut seed)).collect())
+                    .collect();
+                let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+                let grouped = expert_ffn_group(gu, &gate, gu, &up, dn, &down, &refs, 10.0).unwrap();
+                for (t, (got, x)) in grouped.iter().zip(xs.iter()).enumerate() {
+                    let want = expert_ffn(gu, &gate, gu, &up, dn, &down, x, 10.0).unwrap();
+                    let (mut dot, mut gn, mut wn) = (0.0f64, 0.0f64, 0.0f64);
+                    let mut err = 0.0f64;
+                    for (&a, &b) in got.iter().zip(want.iter()) {
+                        dot += a as f64 * b as f64;
+                        gn += (a as f64) * (a as f64);
+                        wn += (b as f64) * (b as f64);
+                        err += ((a - b) as f64).powi(2);
+                    }
+                    let cos = dot / (gn.sqrt() * wn.sqrt()).max(1e-30);
+                    let rel = err.sqrt() / wn.sqrt().max(1e-30);
+                    eprintln!("gu={gu:?} dn={dn:?} k={k} t={t}: cos={cos:.6} rel={rel:.6}");
+                    assert!(cos >= 0.9995, "gu={gu:?} dn={dn:?} k={k} t={t} cos {cos}");
+                    assert!(rel < 5e-3, "gu={gu:?} dn={dn:?} k={k} t={t} rel {rel}");
+                }
+            }
+        }
+    });
+    beast_ffi::cuda::set_fast_gemm_enabled(false);
+    result.unwrap();
+}
+
 fn prand(seed: &mut u64) -> f32 {
     *seed = seed
         .wrapping_mul(6364136223846793005)

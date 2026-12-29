@@ -5,6 +5,36 @@ Update this file at the end of every work session.
 
 ## Current milestone: STRATEGIC PIVOT PROPOSED (ADR-0003 `beast-native`) - GATE 0 APPROVED; N1 IN PROGRESS (quant + loader + ops + tokenizer layers COMPLETE + verified; state/engram/engine/parity remaining)
 
+### N3-4 Pass 3F FIX (2026-12-29) - root cause: FP32 activations, not a dequant bug
+
+Live LAN verification of `3479556` vs Mac `beast-stage2` failed parity at
+`--prefill-chunk 33` (cos 0.677 vs Pass 3C 0.993, token flip at pos 33).
+Diagnosis: GEMM math is exact - `bn_q8k_gemm_dequant` matches a FP32
+dequantize_row reference to 1e-6 on all 6 formats at production shapes
+(`dbg_q2k_outlier`: got-vs-fp32ref cos 1.000000; the Q2_K FFN outlier
+rel 0.078 is entirely fp32ref-vs-Q8_K). The bug was feeding **raw FP32
+activations**: the GEMM deviated from the m==1 path by the full Q8_K
+quantization error (up to ~8% rel on Q2_K), flipping routers chaotically
+over 33 layers (Pass 3C's FP16 activations have ~4x smaller error, hence
+its pass). **Fix:** `quantize_act_values` expands the production Q8_K
+SoA once to `qs[j]*d[blk]` and the GEMM dots dequantized weights against
+those values, reproducing m==1 integer dots to FMA-reorder only.
+Also: `BEAST_NATIVE_EXACT_PREFILL_MOE=1` now disables ONLY Pass 3F and
+falls back to bit-exact **TM=8** (`take` min(4)->min(8);
+`NO_MOE_TILE` alone still forces TM=1). K_MIN raised 8 -> **28**
+(crossover bench GEMM vs TM=8: k=8 4.6 vs 2.7, k=12 4.6 vs 4.5,
+k=16 5.8 vs 5.7, k=24 8.5 vs 8.5, k=28 8.1 vs 8.6, k=32 8.8 vs 9.6 ms).
+**Verification:** new parity tests vs production m==1
+`bn_q8k_expert_gemv`/`expert_ffn` (all 6 formats, 2304x5120 + 5120x2304,
+k in {8,9,12,15,16,17,32,33}, same + mixed gate/up-down formats:
+cos>=0.9999, rel<5e-3) all pass; cold SHA `A728EC0B...AAC1B22`
+(4,654,080 B) EXACT; bisect 46650162... == HEAD control; `stage1_batch`
+4/4; workspace skip-stage1_batch green except pre-existing
+`dequant_goldens_bit_exact` (fails on HEAD) and one GPU co-tenant flake.
+Mock Stage-2 A/B (3F vs TM=8, token 201 all chunks both arms):
+33tok/33: 370.2 vs 359.1 ms/tok; 132tok/33: 251.5 vs 249.1;
+132tok/128: 196.9 vs 207.6 (5.08 vs 4.82 tok/s, +5.1%).
+
 ### N3-4 Pass 3F (2026-12-28) - relaxed-fold dequant-once vertical AVX-512 GEMM (FP32 primary; BF16 opt-in; k=32 target MISSED honestly)
 
 New `bn_q8k_gemm_dequant` (native/kernels-cpu/bn_q8k.{c,h} + beast-ffi
